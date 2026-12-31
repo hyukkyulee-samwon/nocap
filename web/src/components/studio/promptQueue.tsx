@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { Paperclip, SendHorizontal, X } from 'lucide-react';
 import type { HarnessThreadSummary } from '../../types';
+import { waitingApproval } from './approvalFollowup';
 import { flattenTurn, type ComposedTurn } from './ComposerExtras';
 
 /* ---------- Follow-up prompts queued while a turn runs ---------- */
@@ -15,6 +16,8 @@ export interface QueuedTurn {
   held?: boolean;
   /** "Send now" while a turn was running: send as soon as the thread is idle, however that turn ended. */
   forced?: boolean;
+  /** Sent before the running turn's ID arrived. Deliver into that turn as soon as it is known. */
+  awaitingTurn?: boolean;
   sending?: boolean;
 }
 export type QueuedTurns = Record<string, QueuedTurn[]>;
@@ -62,14 +65,19 @@ export function takeQueueText(key: string): string {
 }
 const queueText = (items: QueuedTurn[] | undefined) => (items ?? []).map(q => (q.plan ? '/plan ' : '') + flattenTurn(q.turn)).join('\n\n');
 
+/** Only input submitted while waiting for the ID can join this running turn. */
+export const queueCanSteer = (head: QueuedTurn, thread: HarnessThreadSummary) =>
+  !waitingApproval(thread) && !!head.awaitingTurn && !head.held && !head.forced && !!thread.active_turn_id
+  && head.after.epoch === thread.epoch && head.after.seq === (thread.last_completed_seq ?? 0);
+
 /** Whether the head of a queue may go out now that its thread is idle. */
-export const queueReleased = (head: QueuedTurn, thread: HarnessThreadSummary) => !!head.forced
-  || (!head.held && thread.status !== 'error' && thread.epoch === head.after.epoch && (thread.last_completed_seq ?? 0) > head.after.seq);
+export const queueReleased = (head: QueuedTurn, thread: HarnessThreadSummary) => !waitingApproval(thread) && (!!head.forced
+  || (!head.held && thread.status !== 'error' && !thread.interrupted_reason && !thread.last_error && thread.epoch === head.after.epoch && (thread.last_completed_seq ?? 0) > head.after.seq));
 
 const stripBtn = 'te-key inline-flex min-h-5 shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 py-px text-[11px] font-medium text-[var(--ink-secondary)] enabled:hover:text-[var(--ink)] disabled:cursor-default disabled:opacity-45';
 
-export function QueuedPromptStrip({ items, active, ko, privacy, readOnly, onSendNow, onCancel }: {
-  items: QueuedTurn[]; active: boolean; ko: boolean; privacy: boolean; readOnly: boolean; onSendNow: (id: number) => void; onCancel: (id: number) => void;
+export function QueuedPromptStrip({ items, active, steering, ko, privacy, readOnly, approvalPending, onSendNow, onCancel }: {
+  items: QueuedTurn[]; active: boolean; steering?: boolean; ko: boolean; privacy: boolean; readOnly: boolean; approvalPending?: boolean; onSendNow: (id: number) => void; onCancel: (id: number) => void;
 }) {
   // "Send now" can put an entry in front of the one being sent, so look for `sending` anywhere in the queue.
   const head = items[0], moving = items.some(q => q.sending) || !!head?.forced || (active && !head?.held);
@@ -86,7 +94,7 @@ export function QueuedPromptStrip({ items, active, ko, privacy, readOnly, onSend
       <span className="min-w-0 flex-1 truncate text-[var(--ink)]" title={privacy ? undefined : text}>{text}</span>
       {files > 0 && <span className="inline-flex shrink-0 items-center gap-0.5 font-mono-num text-[10.5px] text-[var(--ink-muted)]" title={ko ? `첨부 ${files}개` : `${files} attachment${files === 1 ? '' : 's'}`}><Paperclip size={11} aria-hidden="true"/>{files}</span>}
       {!readOnly && <>
-        <button type="button" disabled={going} onClick={() => onSendNow(q.id)} className={stripBtn} aria-label={`${sendLabel} #${i + 1}`} title={active ? (ko ? '실행 중인 턴을 중단하고 바로 보냅니다' : 'Stops the running turn and sends this') : sendLabel}><SendHorizontal size={11} aria-hidden="true"/><span className="@max-xs:hidden">{sendLabel}</span></button>
+        {!approvalPending && <button type="button" disabled={going} onClick={() => onSendNow(q.id)} className={stripBtn} aria-label={`${sendLabel} #${i + 1}`} title={steering ? (ko ? '진행 중인 작업에 보내기' : 'Send to current task') : active ? (ko ? '실행 중인 턴을 중단하고 바로 보냅니다' : 'Stops the running turn and sends this') : sendLabel}><SendHorizontal size={11} aria-hidden="true"/><span className="@max-xs:hidden">{sendLabel}</span></button>}
         <button type="button" disabled={q.sending} onClick={() => onCancel(q.id)} className={stripBtn} aria-label={`${cancelLabel} #${i + 1}`} title={cancelLabel}><X size={11} aria-hidden="true"/><span className="@max-xs:hidden">{cancelLabel}</span></button>
       </>}
     </li>;

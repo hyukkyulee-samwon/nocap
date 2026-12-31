@@ -7,14 +7,15 @@ use crate::harness::worktree::{self, create_worktree, remove_worktree_force};
 use crate::models::ProviderKind;
 use crate::vault::redact_secrets_in_text;
 use chrono::{Duration as ChronoDuration, Utc};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -46,6 +47,10 @@ const AGY_SCRUB_ENV: &[&str] = &[
 
 const CLAUDE_BOT_SETTINGS: &str =
     r#"{"disableRemoteControl":true,"remoteControlAtStartup":false}"#;
+const AGY_BOT_SETTINGS_READ_ONLY: &str =
+    r#"{"showHeadlessSessions":false,"permissions":{"deny":["write_file(*)"]}}"#;
+const AGY_BOT_SETTINGS_WORKTREE: &str =
+    r#"{"showHeadlessSessions":false}"#;
 const MAX_SUMMARY_CHARS: usize = 280;
 const MAX_DIFF_STORED_BYTES: usize = 32_768;
 const MAX_DIFF_PREVIEW_BYTES: usize = 4_096;
@@ -191,25 +196,25 @@ pub fn build_cli_invocation(
             args
         }
         ProviderKind::Antigravity => {
-            let agy_mode = match mode {
-                BotPermissionMode::ReadOnly => "plan",
-                BotPermissionMode::WorktreeWrite => "accept-edits",
+            let agy_settings = match mode {
+                BotPermissionMode::ReadOnly => AGY_BOT_SETTINGS_READ_ONLY,
+                BotPermissionMode::WorktreeWrite => AGY_BOT_SETTINGS_WORKTREE,
             };
             let mut args = vec![
-                "-p".to_owned(),
                 "--output-format".to_owned(),
-                "text".to_owned(),
+                "stream-json".to_owned(),
                 "--mode".to_owned(),
-                agy_mode.to_owned(),
+                "auto".to_owned(),
+                "--sandbox".to_owned(),
+                format!("--settings={agy_settings}"),
             ];
-            if mode == BotPermissionMode::ReadOnly {
-                args.push("--sandbox".to_owned());
-            }
             if let Some(m) = model {
                 args.push("--model".to_owned());
                 args.push(m.to_owned());
             }
-            args.push("--".to_owned());
+            // `agy`'s Go flag parser consumes the argument immediately following `-p` as its
+            // string value (including leading-dash prompts), leaving `prompt` as the final argv item.
+            args.push("-p".to_owned());
             args.push(prompt.to_owned());
             args
         }
@@ -450,7 +455,7 @@ pub(super) async fn execute_bot_run_inner(
     let effective_cwd = worktree_ctx
         .as_ref()
         .map_or(cwd_str.as_str(), |wt| wt.exec_cwd.as_str());
-    let args = build_cli_invocation(
+    let mut args = build_cli_invocation(
         req.provider,
         req.bot.permission_mode,
         req.bot.model.as_deref(),
@@ -458,7 +463,29 @@ pub(super) async fn execute_bot_run_inner(
         &req.bot.prompt,
     );
 
-    let mut cmd = Command::new(&cli.bin);
+    let is_real_agy_bin = req.provider == ProviderKind::Antigravity
+        && cli.bin.file_name().is_some_and(|n| n == "agy");
+    let use_macos_agy_seatbelt = cfg!(target_os = "macos")
+        && is_real_agy_bin
+        && req.bot.permission_mode == BotPermissionMode::ReadOnly
+        && Path::new("/usr/bin/sandbox-exec").is_file();
+
+    let mut cmd = if use_macos_agy_seatbelt {
+        // Run `agy` with an embedded server inside an XNU kernel Seatbelt profile that physically
+        // denies `file-write*` on the workspace (`EPERM`), allowing fast read-only shell tools
+        // (`rg`, `find`, `git log`) without hitting headless tool-confirmation deadlocks.
+        args.retain(|a| a != "--sandbox");
+        let profile = build_macos_agy_readonly_seatbelt(&canon_cwd, extra_store_dir, &home_dirs());
+        let mut sb = Command::new("/usr/bin/sandbox-exec");
+        sb.arg("-p").arg(profile).arg(&cli.bin);
+        sb.args(["--no-server", "--dangerously-skip-permissions"]);
+        sb
+    } else {
+        Command::new(&cli.bin)
+    };
+    if is_real_agy_bin && timeout_dur >= Duration::from_secs(5) {
+        cmd.arg(format!("--print-timeout={}s", timeout_dur.as_secs()));
+    }
     // Override a custom config.toml provider as well as the environment.
     if let Some((_, url)) = proxy_env.iter().find(|(key, _)| *key == "OPENAI_BASE_URL") {
         cmd.args(["-c", r#"model_provider="openai""#, "-c"])
@@ -528,11 +555,22 @@ pub(super) async fn execute_bot_run_inner(
     let stdout_capture = Arc::new(StreamCapture::new(max_output_bytes));
     let stderr_capture = Arc::new(StreamCapture::new(max_output_bytes));
 
+    let agy_print_timed_out = Arc::new(AtomicBool::new(false));
+    let agy_headless_denied = Arc::new(AtomicBool::new(false));
+    let is_antigravity = req.provider == ProviderKind::Antigravity;
+
     let stdout_task = tokio::spawn({
         let capture = Arc::clone(&stdout_capture);
+        let err_capture = Arc::clone(&stderr_capture);
+        let timed_out_flag = Arc::clone(&agy_print_timed_out);
+        let denied_flag = Arc::clone(&agy_headless_denied);
         async move {
             if let Some(pipe) = stdout_pipe {
-                read_bounded_stream(pipe, capture).await;
+                if is_antigravity {
+                    read_agy_stream_json(pipe, capture, err_capture, timed_out_flag, denied_flag).await;
+                } else {
+                    read_bounded_stream(pipe, capture).await;
+                }
             }
         }
     });
@@ -551,7 +589,12 @@ pub(super) async fn execute_bot_run_inner(
         Cancelled,
     }
 
-    let sleep = tokio::time::sleep(timeout_dur);
+    let outer_timeout = if is_real_agy_bin && timeout_dur >= Duration::from_secs(5) {
+        timeout_dur.saturating_add(Duration::from_secs(3))
+    } else {
+        timeout_dur
+    };
+    let sleep = tokio::time::sleep(outer_timeout);
     tokio::pin!(sleep);
 
     let wait_res = tokio::select! {
@@ -607,6 +650,14 @@ pub(super) async fn execute_bot_run_inner(
             );
         }
         WaitResult::TimedOut => {
+            #[cfg(unix)]
+            if let Some(guard) = pgid_guard.as_ref() {
+                guard.terminate_now();
+            }
+            let grace = (timeout_dur / 4).min(Duration::from_millis(1200));
+            if !grace.is_zero() {
+                let _ = tokio::time::timeout(grace, child.wait()).await;
+            }
             #[cfg(unix)]
             if let Some(guard) = pgid_guard.as_mut() {
                 guard.kill_now();
@@ -677,6 +728,28 @@ pub(super) async fn execute_bot_run_inner(
         max_output_bytes,
     );
     let mut total_redactions = stdout_hits.saturating_add(stderr_hits) as usize;
+
+    // `agy --print-timeout` exits on its own (code 3) right before our outer sleep expires.
+    if req.provider == ProviderKind::Antigravity
+        && matches!(outcome, BotRunOutcome::Failed | BotRunOutcome::Success)
+        && (agy_print_timed_out.load(Ordering::Acquire)
+            || stderr_text.contains("print timeout after ")
+            || stderr_text.contains("\"reason\":\"print_timeout\""))
+    {
+        outcome = BotRunOutcome::TimedOut;
+        transient_failure = true;
+    }
+
+    // `agy -p` exits 0 when headless mode auto-denies an unpromptable tool permission and produces no output.
+    if req.provider == ProviderKind::Antigravity
+        && outcome == BotRunOutcome::Success
+        && (agy_headless_denied.load(Ordering::Acquire)
+            || output_redacted.trim_start().starts_with("agy: no output produced")
+            || (stdout_text.trim().is_empty() && stderr_text.contains("agy: no output produced")))
+    {
+        outcome = BotRunOutcome::Failed;
+        transient_failure = false;
+    }
 
     if outcome == BotRunOutcome::Failed && let Some(m) = subscription && let Some(id) = &req.account_id
         && stderr_text.lines().any(subscription_limit_diagnostic) {
@@ -1269,8 +1342,19 @@ impl ProcessGroupGuard {
         Self { pgid, armed: pgid > 0 }
     }
 
-    fn kill_now(&mut self) {
+    fn terminate_now(&self) {
         if self.armed && self.pgid > 0 {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            unsafe {
+                kill(-self.pgid, 15);
+            }
+        }
+    }
+
+    fn kill_now(&mut self) {
+        if self.pgid > 0 {
             self.armed = false;
             unsafe extern "C" {
                 fn kill(pid: i32, sig: i32) -> i32;
@@ -1290,7 +1374,222 @@ impl ProcessGroupGuard {
 #[cfg(unix)]
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        self.kill_now();
+        if self.armed {
+            self.kill_now();
+        }
+    }
+}
+
+fn seatbelt_escape(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+/// XNU Seatbelt profile for `Antigravity` (`agy`) read-only bot runs: denies `file-write*`
+/// everywhere by default (`~/.ssh`, `~/.codex`, `~/.claude`, `~/Library/Application Support/nocap`,
+/// and the entire disk), allowing writes strictly to transient temp directories and `agy` CLI's own
+/// runtime state/keychain paths, then explicitly re-denying `canon_cwd` and `extra_store_dir`
+/// (in case either lives under `/private/tmp`).
+///
+/// Reads stay open except for credentials `agy` never needs (its own login is in `~/.gemini` or the
+/// Keychain): SSH, AWS and GnuPG keys, and nocap's account store.
+fn build_macos_agy_readonly_seatbelt(
+    canon_cwd: &Path,
+    extra_store_dir: Option<&Path>,
+    homes: &[PathBuf],
+) -> String {
+    let mut profile = String::from(
+        "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n  (subpath \"/dev\")\n  (subpath \"/private/tmp\")\n  (subpath \"/private/var/tmp\")\n  (subpath \"/private/var/folders\")",
+    );
+    for home in homes {
+        let canon_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.clone());
+        for rel in [".gemini/antigravity-cli", ".gemini/sandbox", "Library/Caches", "Library/Keychains"] {
+            let p = seatbelt_escape(&canon_home.join(rel));
+            profile.push_str(&format!("\n  (subpath \"{p}\")"));
+        }
+    }
+    profile.push_str(")\n");
+    let escaped_cwd = seatbelt_escape(canon_cwd);
+    profile.push_str(&format!("(deny file-write* (subpath \"{escaped_cwd}\"))\n"));
+    if let Some(extra) = extra_store_dir {
+        let canon_extra = canonicalize_with_existing_ancestor(extra);
+        if !canon_extra.as_os_str().is_empty() {
+            let escaped = seatbelt_escape(&canon_extra);
+            profile.push_str(&format!("(deny file-write* (subpath \"{escaped}\"))\n"));
+            profile.push_str(&format!("(deny file-read* (subpath \"{escaped}\"))\n"));
+        }
+    }
+    for home in homes {
+        for rel in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            "Library/Application Support/nocap",
+            "Library/Application Support/token-radar",
+        ] {
+            // Seatbelt matches resolved paths, so a symlinked `~/.ssh` must be denied at its target.
+            let p = seatbelt_escape(&canonicalize_with_existing_ancestor(&home.join(rel)));
+            profile.push_str(&format!("(deny file-read* (subpath \"{p}\"))\n"));
+        }
+    }
+    profile
+}
+
+/// Incremental NDJSON reader for `agy --output-format stream-json`: streams `agent_response`
+/// prose deltas directly into `stdout_capture` (ignoring raw 64KB `tool_info.output` blobs),
+/// preserves a compact progress trail if a run times out before emitting prose, and passes
+/// plain-text lines through verbatim so mock shell scripts in tests work unchanged.
+async fn read_agy_stream_json<R: AsyncRead + Unpin>(
+    reader: R,
+    stdout_capture: Arc<StreamCapture>,
+    stderr_capture: Arc<StreamCapture>,
+    timed_out_flag: Arc<AtomicBool>,
+    denied_flag: Arc<AtomicBool>,
+) {
+    const MAX_LINE_BYTES: usize = 256 * 1024;
+    const MAX_BREADCRUMBS: usize = 12;
+    let mut lines = BufReader::new(reader);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut saw_prose = false;
+    let mut saw_plain_text = false;
+    let mut breadcrumbs: VecDeque<String> = VecDeque::with_capacity(MAX_BREADCRUMBS);
+
+    loop {
+        line_buf.clear();
+        let mut overflowed = false;
+        loop {
+            let available = match lines.fill_buf().await {
+                Ok([]) => break,
+                Ok(buf) => buf,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                let take_len = nl_pos + 1;
+                if !overflowed {
+                    let room = MAX_LINE_BYTES.saturating_sub(line_buf.len());
+                    if take_len <= room {
+                        line_buf.extend_from_slice(&available[..take_len]);
+                    } else {
+                        overflowed = true;
+                    }
+                }
+                lines.consume(take_len);
+                break;
+            }
+            let len = available.len();
+            if !overflowed {
+                let room = MAX_LINE_BYTES.saturating_sub(line_buf.len());
+                if len <= room {
+                    line_buf.extend_from_slice(available);
+                } else {
+                    overflowed = true;
+                }
+            }
+            lines.consume(len);
+        }
+
+        if line_buf.is_empty() && !overflowed {
+            break;
+        }
+        if overflowed {
+            continue;
+        }
+
+        let line = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.is_empty() {
+            // Blank lines between events mean nothing; inside plain text they separate paragraphs.
+            if saw_plain_text {
+                stdout_capture.push(&line_buf);
+            }
+            continue;
+        }
+        if trimmed.first().copied() != Some(b'{') {
+            stdout_capture.push(&line_buf);
+            saw_prose = true;
+            saw_plain_text = true;
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+            stdout_capture.push(&line_buf);
+            saw_prose = true;
+            saw_plain_text = true;
+            continue;
+        };
+        let Some(event) = val.get("event").and_then(serde_json::Value::as_str) else {
+            stdout_capture.push(&line_buf);
+            saw_prose = true;
+            saw_plain_text = true;
+            continue;
+        };
+
+        match event {
+            "step_update" => {
+                if let Some(step) = val.get("step_update") {
+                    let step_type = step.get("step_type").and_then(serde_json::Value::as_str).unwrap_or("");
+                    if step_type == "agent_response" {
+                        if let Some(delta) = step.get("text_delta").and_then(serde_json::Value::as_str)
+                            && !delta.is_empty()
+                        {
+                            stdout_capture.push(delta.as_bytes());
+                            saw_prose = true;
+                        }
+                    } else if step_type == "tool"
+                        && step.get("state").and_then(serde_json::Value::as_str) == Some("ACTIVE")
+                        && let Some(tool) = step.get("tool_name").and_then(serde_json::Value::as_str)
+                    {
+                        let idx = step.get("step_index").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                        if breadcrumbs.len() >= MAX_BREADCRUMBS {
+                            breadcrumbs.pop_front();
+                        }
+                        breadcrumbs.push_back(format!("[step {idx}] {tool}"));
+                    }
+                }
+            }
+            "result" => {
+                if let Some(res) = val.get("result") {
+                    if !saw_prose
+                        && let Some(resp) = res.get("response").and_then(serde_json::Value::as_str)
+                        && !resp.trim().is_empty()
+                    {
+                        stdout_capture.push(resp.as_bytes());
+                        if !resp.ends_with('\n') {
+                            stdout_capture.push(b"\n");
+                        }
+                        saw_prose = true;
+                    }
+                    if res.get("finished_reason").and_then(serde_json::Value::as_str) == Some("print_timeout") {
+                        timed_out_flag.store(true, Ordering::Release);
+                    }
+                    if let Some(err_str) = res.get("error").and_then(serde_json::Value::as_str)
+                        && !err_str.trim().is_empty()
+                    {
+                        stderr_capture.push(err_str.as_bytes());
+                        stderr_capture.push(b"\n");
+                    }
+                    if !saw_prose
+                        && res
+                            .get("denied_actions")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|arr| !arr.is_empty())
+                    {
+                        denied_flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_prose && !breadcrumbs.is_empty() {
+        let mut note = String::from("[Antigravity tool progress before exit]\n");
+        for crumb in breadcrumbs {
+            note.push_str(&crumb);
+            note.push('\n');
+        }
+        stdout_capture.push(note.as_bytes());
     }
 }
 
@@ -2834,15 +3133,15 @@ mod tests {
         assert_eq!(
             agy_ro,
             vec![
-                "-p",
                 "--output-format",
-                "text",
+                "stream-json",
                 "--mode",
-                "plan",
+                "auto",
                 "--sandbox",
+                r#"--settings={"showHeadlessSessions":false,"permissions":{"deny":["write_file(*)"]}}"#,
                 "--model",
                 "gemini-4-neon-high",
-                "--",
+                "-p",
                 "summarize diff",
             ]
         );
@@ -2853,11 +3152,17 @@ mod tests {
             BotPermissionMode::WorktreeWrite,
             Some("--inject-flag"), // flag-like model must be rejected
             "/repo",
-            "edit readme",
+            "- edit readme",
         );
-        assert!(agy_wt.contains(&"accept-edits".to_owned()));
-        assert!(!agy_wt.contains(&"--sandbox".to_owned()));
+        assert!(agy_wt.contains(&"auto".to_owned()));
+        assert!(agy_wt.contains(&"--sandbox".to_owned()));
+        assert!(agy_wt.contains(&r#"--settings={"showHeadlessSessions":false}"#.to_owned()));
+        assert!(!agy_wt.iter().any(|a| a.contains("write_file(*)")));
         assert!(!agy_wt.contains(&"--model".to_owned()));
+        assert_eq!(
+            agy_wt.get(agy_wt.len() - 2..),
+            Some(["-p".to_owned(), "- edit readme".to_owned()].as_slice())
+        );
     }
 
     #[tokio::test]
@@ -4009,6 +4314,131 @@ exit 0
                 is_sensitive_rel_path(sensitive),
                 "expected '{sensitive}' to be classified as sensitive"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_stream_json_extracts_prose_deltas_ignores_tool_blobs_and_preserves_timeout_breadcrumbs() {
+        let huge_blob = "X".repeat(80_000);
+        let stream = format!(
+            "{{\"event\":\"init\",\"conversation_id\":\"c1\"}}\n\
+             {{\"event\":\"step_update\",\"step_update\":{{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"tool_info\":{{\"output\":\"{huge_blob}\"}}}}}}\n\
+             {{\"event\":\"step_update\",\"step_update\":{{\"step_index\":2,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"High: \"}}}}\n\
+             {{\"event\":\"step_update\",\"step_update\":{{\"step_index\":2,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"SQLi in app.py:42\\n\"}}}}\n\
+             {{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"High: SQLi in app.py:42\\n\"}}}}\n"
+        );
+        let out = Arc::new(StreamCapture::new(65_536));
+        let err = Arc::new(StreamCapture::new(65_536));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let denied = Arc::new(AtomicBool::new(false));
+        read_agy_stream_json(
+            stream.as_bytes(),
+            Arc::clone(&out),
+            Arc::clone(&err),
+            Arc::clone(&timed_out),
+            Arc::clone(&denied),
+        )
+        .await;
+        assert_eq!(String::from_utf8(out.take()).unwrap(), "High: SQLi in app.py:42\n");
+        assert!(!out.truncated());
+        assert!(!timed_out.load(Ordering::Acquire));
+        assert!(!denied.load(Ordering::Acquire));
+
+        // Tool-only timeout stream records breadcrumbs + print_timeout flag instead of 0 bytes
+        let timeout_stream = "{\"event\":\"step_update\",\"step_update\":{\"step_index\":4,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\"}}\n\
+            {\"event\":\"result\",\"result\":{\"finished_reason\":\"print_timeout\"}}\n";
+        let out2 = Arc::new(StreamCapture::new(65_536));
+        let err2 = Arc::new(StreamCapture::new(65_536));
+        let timed_out2 = Arc::new(AtomicBool::new(false));
+        let denied2 = Arc::new(AtomicBool::new(false));
+        read_agy_stream_json(
+            timeout_stream.as_bytes(),
+            Arc::clone(&out2),
+            Arc::clone(&err2),
+            Arc::clone(&timed_out2),
+            Arc::clone(&denied2),
+        )
+        .await;
+        let text2 = String::from_utf8(out2.take()).unwrap();
+        assert!(text2.contains("[step 4] read_file"));
+        assert!(timed_out2.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn agy_blank_lines_between_events_do_not_hide_the_response_or_denied_actions() {
+        async fn read(stream: &str) -> (String, bool) {
+            let out = Arc::new(StreamCapture::new(65_536));
+            let err = Arc::new(StreamCapture::new(65_536));
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let denied = Arc::new(AtomicBool::new(false));
+            read_agy_stream_json(stream.as_bytes(), Arc::clone(&out), err, timed_out, Arc::clone(&denied)).await;
+            (String::from_utf8(out.take()).unwrap(), denied.load(Ordering::Acquire))
+        }
+
+        for blank in ["\n", "\r\n"] {
+            let answered = format!("{blank}{{\"event\":\"init\"}}{blank}{blank}{{\"event\":\"result\",\"result\":{{\"response\":\"All clear\"}}}}{blank}");
+            assert_eq!(read(&answered).await, ("All clear\n".to_owned(), false), "{blank:?}");
+
+            let refused = format!("{blank}{{\"event\":\"result\",\"result\":{{\"response\":\"\",\"denied_actions\":[\"run_command\"]}}}}{blank}");
+            assert_eq!(read(&refused).await, (String::new(), true), "{blank:?}");
+        }
+
+        // Plain text keeps its paragraphs.
+        assert_eq!(read("\nfirst\n\nsecond\n").await.0, "first\n\nsecond\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_seatbelt_hides_credentials_but_not_the_project_or_agy_login() {
+        let dir = TempDir::new("agy-seatbelt");
+        let home = dir.path().join("home");
+        let project = home.join("project");
+        let store = dir.path().join("custom-store");
+        let ssh_target = home.join("dotfiles/ssh");
+        let nocap = "Library/Application Support/nocap";
+        let write = |path: PathBuf| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "content").unwrap();
+            path
+        };
+        let readable = [write(project.join("README.md")), write(home.join(".gemini/oauth_creds.json"))];
+        let mut hidden = vec![
+            write(ssh_target.join("id_ed25519")),
+            write(home.join(".aws/credentials")),
+            write(home.join(".gnupg/secring.gpg")),
+            write(home.join(nocap).join("store.json")),
+            write(store.join("store.json")),
+        ];
+        std::os::unix::fs::symlink(&ssh_target, home.join(".ssh")).unwrap();
+        hidden.push(home.join(".ssh/id_ed25519"));
+
+        let profile = build_macos_agy_readonly_seatbelt(&project, Some(&store), std::slice::from_ref(&home));
+        for denied in [ssh_target, home.join(".aws"), home.join(".gnupg"), home.join(nocap), store] {
+            let rule = format!("(deny file-read* (subpath \"{}\"))", denied.display());
+            assert!(profile.contains(&rule), "missing {rule} in {profile}");
+        }
+        assert!(profile.contains(&format!("(deny file-write* (subpath \"{}\"))", project.display())));
+
+        let sandboxed = |program: &str, path: &Path| {
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, program])
+                .arg(path)
+                .output()
+                .is_ok_and(|out| out.status.success())
+        };
+        // Seatbelt cannot be nested, so there is nothing to run when the tests are sandboxed themselves.
+        let can_sandbox = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if cfg!(target_os = "macos") && can_sandbox {
+            for path in &readable {
+                assert!(sandboxed("/bin/cat", path), "{} must stay readable", path.display());
+            }
+            for path in &hidden {
+                assert!(!sandboxed("/bin/cat", path), "{} must be hidden", path.display());
+            }
+            assert!(!sandboxed("/usr/bin/touch", &project.join("new.txt")));
         }
     }
 }

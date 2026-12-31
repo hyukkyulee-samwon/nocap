@@ -64,7 +64,7 @@ internal fun ProviderSettings.withoutApiCredits(): ProviderSettings = when (this
 
 fun Provider.defaultSettings(): ProviderSettings = when (this) {
     Provider.Codex -> ProviderSettings.Codex(approvalPolicy = "never", sandboxMode = "danger-full-access")
-    Provider.Claude -> ProviderSettings.Claude(permissionMode = "auto")
+    Provider.Claude -> ProviderSettings.Claude(permissionMode = "bypassPermissions")
     Provider.Antigravity -> ProviderSettings.Antigravity(mode = "auto")
 }
 
@@ -126,6 +126,12 @@ const val DEFAULT_SUGGESTED_RESUME_PROMPT =
     "Previous turn was interrupted. Inspect current workspace/git state first, keep valid edits, and continue from where we stopped."
 
 @Serializable
+data class CliSessionLink(
+    val provider: Provider,
+    @SerialName("native_resume_id") val nativeResumeId: String? = null,
+)
+
+@Serializable
 data class HarnessThreadSummary(
     @SerialName("thread_id") val threadId: String,
     @SerialName("native_resume_id") val nativeResumeId: String? = null,
@@ -145,6 +151,7 @@ data class HarnessThreadSummary(
     @SerialName("remote_shared") val remoteShared: Boolean = false,
     @SerialName("parent_thread_id") val parentThreadId: String? = null,
     @SerialName("interrupted_reason") val interruptedReason: String? = null,
+    @SerialName("cli_sessions") val cliSessions: List<CliSessionLink> = emptyList(),
 ) {
     /**
      * Non-null when the thread's last turn was interrupted (by restart or transport close)

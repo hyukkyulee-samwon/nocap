@@ -208,8 +208,11 @@ impl RemoteBridge for LiveBridge {
 }
 
 fn find_real_codex() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home).join(".bun/bin/codex");
+        if path.is_file() { return Some(path); }
+    }
     for candidate in [
-        "/Users/example/.bun/bin/codex",
         "/opt/homebrew/bin/codex",
         "/usr/local/bin/codex",
     ] {

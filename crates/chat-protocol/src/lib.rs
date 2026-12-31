@@ -46,6 +46,22 @@ wire_enum! {
     pub enum MobileAlertCategory { SessionDone, ApprovalNeeded, QuotaReset }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSearchScope {
+    #[default]
+    All,
+    Overview,
+    Title,
+    Project,
+    User,
+    Assistant,
+}
+
+impl SessionSearchScope {
+    pub fn messages(self) -> bool { matches!(self, Self::All | Self::User | Self::Assistant) }
+}
+
 impl Provider {
     pub fn as_str(&self) -> &'static str {
         match self { Self::Codex => "codex", Self::Claude => "claude", Self::Antigravity => "antigravity" }
@@ -177,6 +193,12 @@ wire! {
         pub provider: Provider, pub native_resume_id: Option<String>, pub settings: ProviderSettings, pub model: Option<String>,
         /// The last chat item this CLI knows of. It is told what came after before its next turn.
         pub seen_item_id: Option<String>,
+        /// RFC3339 timestamp of the native session when nocap last observed or left it.
+        pub last_seen_at: Option<String>,
+        /// Message count of the native session at `last_seen_at`, when known.
+        pub last_seen_message_count: Option<u32>,
+        /// True once unlinked from its native session due to external divergence or manual detach.
+        #[serde(default, skip_serializing_if = "is_false")] pub detached: bool,
     }
     #[derive(Eq)]
     pub struct HarnessThreadSummary {
@@ -188,6 +210,12 @@ wire! {
         pub api_credit_route: Option<ApiCreditRouteInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub parent_thread_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub interrupted_reason: Option<String>,
+        /// RFC3339 timestamp of the current CLI's native session when nocap last synced via archive load or completed turn.
+        pub native_synced_at: Option<String>,
+        /// Message count of the current CLI's native session at `native_synced_at`, when loaded from archive.
+        pub native_synced_message_count: Option<u32>,
+        /// True once detached from its original native session.
+        #[serde(default, skip_serializing_if = "is_false")] pub detached_from_native: bool,
         /// The CLIs that had this chat before. An entry for `provider` itself means it has not been told yet what it missed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")] pub cli_sessions: Vec<CliSession>,
     }
@@ -257,6 +285,7 @@ impl std::fmt::Debug for ApprovalResolution {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HarnessEventPayload {
@@ -374,6 +403,7 @@ wire! {
     }
     #[derive(Eq)]
     pub struct RemoteSessionSearchQuery {
+        #[serde(default)] pub scope: SessionSearchScope,
         pub q: String,
         #[serde(default)] pub provider: Option<HarnessProvider>,
         #[serde(default)] pub limit: Option<usize>,
@@ -452,7 +482,10 @@ pub enum WsClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")] settings: Option<ProviderSettings>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")] attachments: Vec<AttachmentRef>,
     },
-    SteerTurn { command_id: String, thread_id: String, expected_turn_id: String, prompt: String },
+    SteerTurn {
+        command_id: String, thread_id: String, expected_turn_id: String, prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] attachments: Vec<AttachmentRef>,
+    },
     InterruptTurn { command_id: String, thread_id: String, #[serde(default, skip_serializing_if = "Option::is_none")] turn_id: Option<String> },
     ResolveApproval { command_id: String, approval_id: String, resolution: ApprovalResolution },
     UpdateSettings { command_id: String, thread_id: String, settings: ProviderSettings },
@@ -1043,6 +1076,10 @@ impl OrderedThreadState {
                 };
                 if terminal == "completed" {
                     thread.last_completed_seq = Some(seq);
+                    if thread.settings.api_credit_account_id().is_none() {
+                        thread.native_synced_at = Some(timestamp);
+                        thread.native_synced_message_count = None;
+                    }
                 }
                 if error.as_deref() == Some("transport_closed") {
                     thread.interrupted_reason = Some("transport_closed".into());
@@ -1178,7 +1215,8 @@ mod tests {
                 pending_approval_count: 0, epoch: epoch.into(), last_seq: 0, last_completed_seq: None,
                 updated_at: "2026-12-05T00:00:00Z".into(), model: None, last_error: None,
                 remote_shared: false, api_credit_route: None, parent_thread_id: None,
-                interrupted_reason: None, cli_sessions: vec![],
+                interrupted_reason: None, native_synced_at: None, native_synced_message_count: None,
+                detached_from_native: false, cli_sessions: vec![],
             },
             items: Vec::new(), pending_approvals: Vec::new(), latest_diff: None,
             latest_plan: Vec::new(), token_usage: None, rate_limit: None, account_switched: false,
@@ -1793,6 +1831,31 @@ mod tests {
         })).unwrap();
         assert_eq!(legacy, WsClientMsg::WatchSession { provider: Provider::Claude, session_id: "sess-1".into(), supports_delta: false });
         assert!(to_value(&legacy).unwrap().get("supports_delta").is_none());
+
+        // Backward-compatible SteerTurn deserialization without attachments and round-trip with attachments.
+        let legacy_steer: WsClientMsg = from_value(json!({
+            "op": "steer_turn",
+            "command_id": "c1",
+            "thread_id": "t1",
+            "expected_turn_id": "turn-1",
+            "prompt": "redirect"
+        })).unwrap();
+        assert_eq!(legacy_steer, WsClientMsg::SteerTurn {
+            command_id: "c1".into(),
+            thread_id: "t1".into(),
+            expected_turn_id: "turn-1".into(),
+            prompt: "redirect".into(),
+            attachments: vec![],
+        });
+        assert!(to_value(&legacy_steer).unwrap().get("attachments").is_none());
+        let att_steer = WsClientMsg::SteerTurn {
+            command_id: "c2".into(),
+            thread_id: "t1".into(),
+            expected_turn_id: "turn-1".into(),
+            prompt: "see screenshot".into(),
+            attachments: vec![AttachmentRef { path: "/tmp/shot.png".into(), mime: Some("image/png".into()) }],
+        };
+        assert_eq!(from_value::<WsClientMsg>(to_value(&att_steer).unwrap()).unwrap(), att_steer);
     }
 
     #[test]

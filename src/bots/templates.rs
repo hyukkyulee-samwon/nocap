@@ -1,7 +1,6 @@
 use super::models::{
     ActiveHours, BotPermissionMode, BotSchedule, BotScheduleKind, BotTemplate, CreateBotRequest,
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_QUOTA_AGE_SECS, DEFAULT_TIMEOUT_SECS, QuotaGatePolicy,
-    QuotaTriggerMode,
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_QUOTA_AGE_SECS, QuotaGatePolicy, QuotaTriggerMode,
 };
 
 fn cron_schedule(expr: &str, start_hour: u8, end_hour: u8) -> BotSchedule {
@@ -52,6 +51,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             default_permission: BotPermissionMode::ReadOnly,
             default_schedule: cron_schedule("0 9,14,18 * * 1-5", 8, 20),
             default_gate: conservative_gate(20.0, 15.0, 4),
+            default_timeout_secs: 900,
             prompt_en: "Operate strictly in read-only mode: do not edit, create, delete, or stage any files, and never print secret values.\n\
 1. Detect the repository's primary build and test manifests (e.g., Cargo.toml, package.json, pyproject.toml, build.gradle, Makefile).\n\
 2. Run fast, non-mutating compile/typecheck and unit-test verification commands appropriate for this workspace (avoid release builds, package installs, or network mutations).\n\
@@ -70,6 +70,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             default_permission: BotPermissionMode::ReadOnly,
             default_schedule: cron_schedule("30 17 * * 1-5", 9, 21),
             default_gate: conservative_gate(15.0, 10.0, 3),
+            default_timeout_secs: 600,
             prompt_en: "Operate strictly in read-only mode: do not modify files, do not run destructive git commands, and redact any credential-like strings.\n\
 1. Inspect the current git branch, `git status --short`, `git diff --stat`, and recent commits ahead of the default base branch.\n\
 2. Group changes by subsystem and summarize user-visible or API behavioral changes.\n\
@@ -88,6 +89,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             default_permission: BotPermissionMode::ReadOnly,
             default_schedule: cron_schedule("0 11 * * 1,3,5", 9, 19),
             default_gate: conservative_gate(20.0, 15.0, 2),
+            default_timeout_secs: 600,
             prompt_en: "Operate strictly in read-only mode: do not edit documentation or source files.\n\
 1. Review recent commits (`git log -n 15 --stat`) and compare public CLI flags, HTTP/RPC endpoints, environment variables, and configuration defaults in code against README.md, AGENTS.md, DESIGN.md, and docs/.\n\
 2. Report only concrete mismatches (renamed or removed flags/routes, changed defaults, undocumented required steps, or broken file references) with exact source and doc `file:line` citations.\n\
@@ -106,6 +108,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             default_permission: BotPermissionMode::ReadOnly,
             default_schedule: cron_schedule("0 10 * * 1", 9, 18),
             default_gate: conservative_gate(25.0, 15.0, 2),
+            default_timeout_secs: 900,
             prompt_en: "Operate strictly in read-only mode: never read user home credential stores, never print raw secret values, and do not modify lockfiles or source code.\n\
 1. Inspect workspace manifests and lockfiles (Cargo.toml/Cargo.lock, package.json/bun.lock, Gradle/Python manifests) plus recent security-sensitive diffs.\n\
 2. Audit for high-signal risks: command/shell injection, path traversal, missing auth/permission checks, permissive file modes on sensitive data, unredacted token logging, or risky/deprecated dependencies.\n\
@@ -124,6 +127,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             default_permission: BotPermissionMode::ReadOnly,
             default_schedule: cron_schedule("0 12 * * 1-5", 9, 20),
             default_gate: conservative_gate(20.0, 10.0, 4),
+            default_timeout_secs: 600,
             prompt_en: "Operate strictly in read-only mode: do not modify any files or git history, and never expose raw secrets.\n\
 Inspect the workspace against the following watch checklist (customize as needed):\n\
 - Check recent commits and working tree hotspots for broken invariants, unhandled error paths, or urgent FIXME/TODO regressions.\n\
@@ -174,7 +178,7 @@ pub fn instantiate_template(
         permission_mode: tpl.default_permission,
         schedule: tpl.default_schedule,
         gate: tpl.default_gate,
-        timeout_secs: Some(DEFAULT_TIMEOUT_SECS),
+        timeout_secs: Some(tpl.default_timeout_secs),
         max_output_bytes: Some(DEFAULT_MAX_OUTPUT_BYTES),
         notify_on_success: false,
         notify_on_needs_you: true,

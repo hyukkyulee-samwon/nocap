@@ -57,7 +57,7 @@ const CLAUDE: &[Builtin] = &[
     ("usage", "Show session cost, plan usage, and activity stats", None, &["cost", "stats"], "passthrough"),
     ("status", "Show version, model, and session status", None, &[], "local"),
     ("model", "Switch the active model", Some("[model]"), &[], "local"),
-    ("effort", "Set reasoning effort level", Some("[level]"), &[], "passthrough"),
+    ("effort", "Set reasoning effort level", Some("[level]"), &[], "local"),
     ("fast", "Toggle Claude fast mode", None, &[], "passthrough"),
     ("diff", "Show working tree and turn diff", None, &[], "local"),
     ("fork", "Copy this conversation into a new background session", Some("[prompt]"), &[], "local"),
@@ -228,7 +228,7 @@ fn children(dir: &Path) -> Vec<String> {
     names
 }
 
-fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
     let Ok(cwd) = cwd.canonicalize() else { return Vec::new() };
     let chain: Vec<&Path> = cwd.ancestors().collect();
     let take = chain.split_once(|d| d.join(".git").exists()).map_or(1, |(below, _)| below.len() + 1);
@@ -239,12 +239,22 @@ fn project_dirs(cwd: &Path) -> Vec<PathBuf> {
 struct Catalog {
     entries: Vec<SlashCommandInfo>,
     seen: HashMap<String, usize>,
+    disabled_skill_files: HashSet<PathBuf>,
+    disabled_dollar_names: HashSet<String>,
 }
 
 impl Catalog {
+    fn is_disabled_dollar_skill(&self, name: &str) -> bool {
+        !self.disabled_dollar_names.is_empty()
+            && self.disabled_dollar_names.contains(&name.trim().trim_start_matches('$').to_ascii_lowercase())
+    }
+
     fn insert(&mut self, mut entry: SlashCommandInfo) {
         let name = entry.name.trim().trim_start_matches(['/', '$']).to_owned();
         if name.is_empty() || name.contains(char::is_whitespace) {
+            return;
+        }
+        if entry.trigger == "$" && self.is_disabled_dollar_skill(&name) {
             return;
         }
         entry.description = entry.description.trim().chars().take(140).collect();
@@ -305,6 +315,12 @@ impl Catalog {
             if !path.is_dir() {
                 continue;
             }
+            if provider == Provider::Codex
+                && !self.disabled_skill_files.is_empty()
+                && path.join("SKILL.md").canonicalize().is_ok_and(|md| self.disabled_skill_files.contains(&md))
+            {
+                continue;
+            }
             match read_manifest(&path, "SKILL.md") {
                 Some(mut m) => {
                     let declared = (provider != Provider::Claude).then(|| m.name.take()).flatten();
@@ -363,8 +379,37 @@ impl Catalog {
     }
 }
 
+#[allow(dead_code)]
 pub fn discover_commands(provider: Provider, cwd: Option<&str>, live_commands: &[String]) -> Vec<SlashCommandInfo> {
-    discover_under(provider, dirs::home_dir().as_deref(), cwd.map(Path::new), live_commands)
+    discover_commands_with_entries(provider, cwd, &[], live_commands)
+}
+
+pub fn discover_commands_with_entries(
+    provider: Provider,
+    cwd: Option<&str>,
+    live_entries: &[SlashCommandInfo],
+    live_commands: &[String],
+) -> Vec<SlashCommandInfo> {
+    discover_under_with_entries_and_disabled(
+        provider,
+        dirs::home_dir().as_deref(),
+        cwd,
+        live_commands,
+        live_entries,
+        &HashSet::new(),
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn discover_under_with_entries_and_disabled(
+    provider: Provider,
+    home: Option<&Path>,
+    cwd: Option<&str>,
+    live: &[String],
+    live_entries: &[SlashCommandInfo],
+    disabled: &HashSet<String>,
+) -> Vec<SlashCommandInfo> {
+    discover_under_core(provider, home, None, cwd.map(Path::new), live, live_entries, disabled)
 }
 
 fn builtin_table(provider: Provider) -> &'static [Builtin] {
@@ -378,6 +423,14 @@ fn builtin_table(provider: Provider) -> &'static [Builtin] {
 pub fn is_slash_command(prompt: &str) -> bool {
     prompt.split_whitespace().next().and_then(|word| word.strip_prefix('/'))
         .is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':')))
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_known_builtin(provider: Provider, name: &str) -> bool {
+    let lower = name.trim().trim_start_matches('/').to_ascii_lowercase();
+    builtin_table(provider)
+        .iter()
+        .any(|&(cmd, _, _, aliases, _)| cmd.eq_ignore_ascii_case(&lower) || aliases.iter().any(|a| a.eq_ignore_ascii_case(&lower)))
 }
 
 pub(super) fn reserved_slash(provider: Provider, name: &str) -> bool {
@@ -396,9 +449,329 @@ pub(super) fn is_blocked_cloud_slash(provider: Provider, name: &str) -> bool {
     }
 }
 
-#[optimize(size)]
+fn parse_enabled_codex_plugins(config_path: &Path) -> Vec<(String, String)> {
+    let Ok(file) = fs::File::open(config_path) else { return Vec::new() };
+    let mut buf = Vec::new();
+    if file.take(256 * 1024).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && !s.contains(['/', '\\', '"', '\''])
+    };
+    // Codex treats a listed plugin as on unless its table says `enabled = false`.
+    let mut current: Option<((String, String), bool)> = None;
+    let mut out = Vec::new();
+    let flush = |cur: &mut Option<((String, String), bool)>, list: &mut Vec<(String, String)>| {
+        if let Some((pair, true)) = cur.take()
+            && !list.contains(&pair)
+        {
+            list.push(pair);
+        }
+    };
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            flush(&mut current, &mut out);
+            let inner = section.trim();
+            let id = inner
+                .strip_prefix("plugins.")
+                .map(str::trim)
+                .and_then(|s| {
+                    s.strip_prefix('"').and_then(|q| q.strip_suffix('"'))
+                        .or_else(|| s.strip_prefix('\'').and_then(|q| q.strip_suffix('\'')))
+                });
+            if let Some((plugin, market)) = id.and_then(|s| s.split_once('@'))
+                && valid_part(plugin)
+                && valid_part(market)
+            {
+                current = Some(((plugin.to_owned(), market.to_owned()), true));
+            }
+            continue;
+        }
+        if let Some((_, enabled)) = current.as_mut()
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "enabled"
+        {
+            *enabled = v.trim() != "false";
+        }
+    }
+    flush(&mut current, &mut out);
+    out
+}
+
+/// A strict total order: numeric parts by value, and always above the parts that are not numbers.
+fn compare_version_names(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.split(['.', '-', '_']);
+    let mut ib = b.split(['.', '-', '_']);
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if !ord.is_eq() {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (None, None) => return a.cmp(b),
+        }
+    }
+}
+
+fn resolve_codex_home_with_env(home: Option<&Path>, env_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(raw) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(rest) = raw.strip_prefix("~")
+            && let Some(h) = home
+        {
+            return Some(h.join(rest));
+        }
+        return Some(raw.to_path_buf());
+    }
+    Some(home?.join(".codex"))
+}
+
+fn resolve_codex_home(home: Option<&Path>) -> Option<PathBuf> {
+    let env_override = if cfg!(test) {
+        None
+    } else {
+        std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                super::login_shell_env()
+                    .get("CODEX_HOME")
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+    };
+    resolve_codex_home_with_env(home, env_override.as_deref())
+}
+
+fn strip_toml_comment(raw: &str) -> &str {
+    let (mut in_single, mut in_double, mut escaped) = (false, false, false);
+    for (idx, ch) in raw.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &raw[..idx],
+                _ => {}
+            }
+        }
+    }
+    raw
+}
+
+fn parse_toml_string_scalar(v: &str) -> Option<String> {
+    let v = v.trim();
+    if let Some(rest) = v.strip_prefix('\'') {
+        rest.split_once('\'').map(|(s, _)| s.to_owned())
+    } else if v.starts_with('"') {
+        serde_json::Deserializer::from_str(v).into_iter::<String>().next().and_then(Result::ok)
+    } else {
+        None
+    }
+    .filter(|s| !s.is_empty())
+}
+
+fn resolve_skill_config_paths(
+    raw_path: &str,
+    config_dir: &Path,
+    home: Option<&Path>,
+    project_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let p = Path::new(raw_path);
+    if let Ok(rest) = p.strip_prefix("~") {
+        if let Some(h) = home {
+            candidates.push(h.join(rest));
+        }
+    } else if p.is_absolute() {
+        candidates.push(p.to_path_buf());
+    } else {
+        if let Some(proj) = project_root {
+            candidates.push(proj.join(p));
+        }
+        candidates.push(config_dir.join(p));
+    }
+    let mut out = Vec::new();
+    for cand in candidates {
+        let Ok(canon) = cand.canonicalize() else { continue };
+        let md = if canon.is_dir() {
+            canon.join("SKILL.md").canonicalize().ok()
+        } else {
+            Some(canon)
+        };
+        if let Some(md) = md && !out.contains(&md) {
+            out.push(md);
+        }
+    }
+    out
+}
+
+fn collect_codex_skills_config(
+    config_path: &Path,
+    home: Option<&Path>,
+    project_root: Option<&Path>,
+    states: &mut HashMap<PathBuf, bool>,
+) {
+    let Ok(file) = fs::File::open(config_path) else { return };
+    let mut buf = Vec::new();
+    if file.take(256 * 1024).read_to_end(&mut buf).is_err() {
+        return;
+    }
+    let Some(config_dir) = config_path.parent() else { return };
+    let text = String::from_utf8_lossy(&buf);
+    let mut current: Option<(Option<String>, bool)> = None;
+    let mut flush = |cur: &mut Option<(Option<String>, bool)>| {
+        if let Some((Some(raw_path), enabled)) = cur.take() {
+            for md in resolve_skill_config_paths(&raw_path, config_dir, home, project_root) {
+                states.insert(md, enabled);
+            }
+        }
+    };
+    for raw in text.lines() {
+        let line = strip_toml_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+            flush(&mut current);
+            if section.trim() == "skills.config" {
+                current = Some((None, true));
+            }
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            flush(&mut current);
+            continue;
+        }
+        if let Some((path_slot, enabled_slot)) = current.as_mut()
+            && let Some((k, v)) = line.split_once('=')
+        {
+            match k.trim() {
+                "path" => *path_slot = parse_toml_string_scalar(v),
+                "enabled" => *enabled_slot = v.trim() != "false",
+                _ => {}
+            }
+        }
+    }
+    flush(&mut current);
+}
+
+fn discover_codex_plugin_skills(catalog: &mut Catalog, codex_home: &Path) {
+    let plugins = parse_enabled_codex_plugins(&codex_home.join("config.toml"));
+    if plugins.is_empty() {
+        return;
+    }
+    let Ok(cache_root) = codex_home.join("plugins/cache").canonicalize() else { return };
+    for (plugin, market) in plugins {
+        let Ok(plugin_dir) = cache_root.join(&market).join(&plugin).canonicalize() else { continue };
+        if !plugin_dir.starts_with(&cache_root) || !plugin_dir.is_dir() {
+            continue;
+        }
+        let mut versions: Vec<String> = children(&plugin_dir)
+            .into_iter()
+            .filter(|v| !v.starts_with('.') && plugin_dir.join(v).is_dir())
+            .collect();
+        versions.sort_by(|a, b| {
+            if a == "latest" {
+                std::cmp::Ordering::Greater
+            } else if b == "latest" {
+                std::cmp::Ordering::Less
+            } else {
+                compare_version_names(a, b)
+            }
+        });
+        // Only the newest version is live: one that dropped its skills must not bring back an older version's.
+        let Some(skills_dir) = versions
+            .last()
+            .and_then(|v| plugin_dir.join(v).join("skills").canonicalize().ok())
+            .filter(|p| p.starts_with(&plugin_dir) && p.is_dir())
+        else {
+            continue;
+        };
+        for dir_name in children(&skills_dir) {
+            if dir_name.starts_with('.') {
+                continue;
+            }
+            let Ok(skill_path) = skills_dir.join(&dir_name).canonicalize() else { continue };
+            if !skill_path.starts_with(&skills_dir) || !skill_path.is_dir() {
+                continue;
+            }
+            if !catalog.disabled_skill_files.is_empty()
+                && skill_path.join("SKILL.md").canonicalize().is_ok_and(|md| catalog.disabled_skill_files.contains(&md))
+            {
+                continue;
+            }
+            if let Some(mut m) = read_manifest(&skill_path, "SKILL.md") {
+                let short = m.name.take().unwrap_or(dir_name);
+                let qualified = if short.contains(':') { short } else { format!("{plugin}:{short}") };
+                catalog.found(&qualified, m, "skill", "$");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn discover_under(provider: Provider, home: Option<&Path>, cwd: Option<&Path>, live: &[String]) -> Vec<SlashCommandInfo> {
-    let mut catalog = Catalog::default();
+    discover_under_with_entries(provider, home, cwd, &[], live)
+}
+
+fn discover_under_with_entries(
+    provider: Provider,
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+    live_entries: &[SlashCommandInfo],
+    live: &[String],
+) -> Vec<SlashCommandInfo> {
+    discover_under_core(provider, home, None, cwd, live, live_entries, &HashSet::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[optimize(size)]
+fn discover_under_core(
+    provider: Provider,
+    home: Option<&Path>,
+    codex_home_override: Option<&Path>,
+    cwd: Option<&Path>,
+    live: &[String],
+    live_entries: &[SlashCommandInfo],
+    disabled: &HashSet<String>,
+) -> Vec<SlashCommandInfo> {
+    let mut catalog = Catalog {
+        disabled_dollar_names: disabled
+            .iter()
+            .map(|s| s.trim().trim_start_matches('$').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        ..Default::default()
+    };
     let builtin = |name: &str, desc: &str| SlashCommandInfo {
         name: name.into(),
         description: desc.into(),
@@ -416,29 +789,59 @@ fn discover_under(provider: Provider, home: Option<&Path>, cwd: Option<&Path>, l
             ..builtin(name, desc)
         });
     }
+    let levels = cwd.map(project_dirs).unwrap_or_default();
+    // Nearest folder first, the home folder last. A home folder that is itself the git root is not also a project.
+    let home_root = home.and_then(|h| h.canonicalize().ok());
+    let project_bases: Vec<(&Path, &str)> = levels
+        .iter()
+        .enumerate()
+        .filter(|&(i, l)| i == 0 || Some(l) != home_root.as_ref())
+        .map(|(_, l)| (l.as_path(), "project"))
+        .collect();
+    let bases: Vec<(&Path, &str)> = project_bases
+        .iter()
+        .copied()
+        .chain(home.map(|h| (h, "skill")))
+        .collect();
     match provider {
         Provider::Claude => {
-            for (base, src) in [(cwd, "project"), (home, "skill")] {
-                if let Some(base) = base {
-                    catalog.commands(&base.join(".claude/commands"), src);
-                    catalog.skills(provider, &base.join(".claude/skills"), "skill");
-                }
+            for &(base, src) in &bases {
+                catalog.commands(&base.join(".claude/commands"), src);
+                catalog.skills(provider, &base.join(".claude/skills"), "skill");
+                catalog.skills(provider, &base.join(".agents/skills"), "skill");
             }
         }
         Provider::Codex => {
-            for (base, src, dirs) in [
-                (cwd, "project", &[".agents/skills", ".codex/skills"][..]),
-                (home, "skill", &[".codex/skills", ".agents/skills"][..]),
-            ] {
-                if let Some(base) = base {
-                    for d in dirs {
-                        catalog.skills(provider, &base.join(d), src);
-                    }
+            let codex_home = codex_home_override
+                .and_then(|p| resolve_codex_home_with_env(home, Some(p)))
+                .or_else(|| resolve_codex_home(home));
+            let mut skill_states = HashMap::new();
+            if let Some(ch) = codex_home.as_deref() {
+                collect_codex_skills_config(&ch.join("config.toml"), home, None, &mut skill_states);
+            }
+            for &(proj, _) in project_bases.iter().rev() {
+                collect_codex_skills_config(&proj.join(".codex/config.toml"), home, Some(proj), &mut skill_states);
+            }
+            catalog.disabled_skill_files = skill_states
+                .into_iter()
+                .filter_map(|(path, enabled)| (!enabled).then_some(path))
+                .collect();
+            for &(proj, src) in &project_bases {
+                for d in [".agents/skills", ".codex/skills"] {
+                    catalog.skills(provider, &proj.join(d), src);
                 }
+            }
+            if let Some(ch) = codex_home.as_deref() {
+                catalog.skills(provider, &ch.join("skills"), "skill");
+            }
+            if let Some(home) = home {
+                catalog.skills(provider, &home.join(".agents/skills"), "skill");
+            }
+            if let Some(ch) = codex_home.as_deref() {
+                discover_codex_plugin_skills(&mut catalog, ch);
             }
         }
         Provider::Antigravity => {
-            let levels = cwd.map(project_dirs).unwrap_or_default();
             let agent_dirs: Vec<_> = levels
                 .iter()
                 .flat_map(|l| AGENT_DIRS.iter().map(move |d| l.join(d)))
@@ -459,6 +862,11 @@ fn discover_under(provider: Provider, home: Option<&Path>, cwd: Option<&Path>, l
             }
         }
     }
+    for entry in live_entries {
+        if !is_blocked_cloud_slash(provider, &entry.name) {
+            catalog.insert(entry.clone());
+        }
+    }
     for name in live {
         if !is_blocked_cloud_slash(provider, name) {
             catalog.insert(builtin(name, ""));
@@ -471,15 +879,28 @@ fn discover_under(provider: Provider, home: Option<&Path>, cwd: Option<&Path>, l
     catalog.entries
 }
 
+#[cfg(test)]
 pub(super) async fn command_entries(
     provider: Provider,
     home: Option<PathBuf>,
     cwd: Option<PathBuf>,
     live: Vec<String>,
 ) -> Vec<SlashCommandInfo> {
-    tokio::task::spawn_blocking(move || discover_under(provider, home.as_deref(), cwd.as_deref(), &live))
-        .await
-        .expect("command discovery worker panicked")
+    command_entries_with_live(provider, home, cwd, Vec::new(), live).await
+}
+
+pub(super) async fn command_entries_with_live(
+    provider: Provider,
+    home: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    live_entries: Vec<SlashCommandInfo>,
+    live: Vec<String>,
+) -> Vec<SlashCommandInfo> {
+    tokio::task::spawn_blocking(move || {
+        discover_under_with_entries(provider, home.as_deref(), cwd.as_deref(), &live_entries, &live)
+    })
+    .await
+    .expect("command discovery worker panicked")
 }
 
 #[cfg(test)]
@@ -682,7 +1103,9 @@ mod tests {
         assert_eq!(claude.len(), 34);
         assert_eq!(find(&claude, "btw").unwrap().description, "Ask a side question without interrupting Claude");
         for a in ["side", "review", "agents", "cost", "new", "grill-me", "worktree"] { assert!(find(&claude, a).is_none()); }
-        for n in ["memory", "doctor"] { assert_eq!(find(&claude, n).unwrap().execution.as_deref(), Some("local")); }
+        for n in ["memory", "doctor", "effort"] { assert_eq!(find(&claude, n).unwrap().execution.as_deref(), Some("local")); }
+        assert!(reserved_slash(Provider::Claude, "effort"));
+        assert!(is_known_builtin(Provider::Claude, "/cost") && is_known_builtin(Provider::Claude, "effort") && !is_known_builtin(Provider::Claude, "custom-skill"));
         assert_eq!(find(&claude, "usage").unwrap().aliases, ["cost", "stats"]);
         assert_eq!(find(&claude, "clear").unwrap().aliases, ["reset", "new"]);
         let ren = find(&claude, "rename").unwrap();
@@ -987,5 +1410,247 @@ mod tests {
         let es = discover_under(Provider::Claude, None, None, &live);
         assert!(find(&es, "help").is_some());
         for b in ["remote-control", "teleport", "cloud"] { assert!(find(&es, b).is_none()); }
+    }
+
+    #[test]
+    fn codex_enabled_plugins_claude_agents_skills_and_live_entries_preserve_metadata() {
+        let (home, cwd) = (Fixture::new(), Fixture::new());
+        home.write(
+            ".codex/config.toml",
+            r#"
+[plugins."spreadsheets@openai-primary-runtime"]
+enabled = true
+
+[plugins."disabled-plugin@openai-curated-remote"]
+enabled = false
+"#,
+        );
+        home.write(
+            ".codex/plugins/cache/openai-primary-runtime/spreadsheets/0.9.0/skills/spreadsheets/SKILL.md",
+            "---\nname: Spreadsheets\ndescription: Older version\n---",
+        );
+        home.write(
+            ".codex/plugins/cache/openai-primary-runtime/spreadsheets/0.10.0/skills/spreadsheets/SKILL.md",
+            "---\nname: Spreadsheets\ndescription: Work with spreadsheets\n---",
+        );
+        home.write(
+            ".codex/plugins/cache/openai-curated-remote/disabled-plugin/1.0.0/skills/secret/SKILL.md",
+            "---\ndescription: Should not load\n---",
+        );
+        let codex = discover_under(Provider::Codex, Some(&home.0), Some(&cwd.0), &[]);
+        let sheet = find(&codex, "spreadsheets:Spreadsheets").expect("enabled plugin skill discovered");
+        assert_eq!((sheet.trigger.as_str(), sheet.source.as_str(), sheet.description.as_str()), ("$", "skill", "Work with spreadsheets"));
+        assert!(codex.iter().all(|c| !c.name.contains("disabled-plugin")));
+
+        home.write(".agents/skills/shared-agent-skill/SKILL.md", "---\ndescription: Shared across agents\n---");
+        let rich = vec![SlashCommandInfo {
+            name: "frontend-design:frontend-design".into(),
+            description: "Distinctive UI design".into(),
+            source: "skill".into(),
+            trigger: "/".into(),
+            argument_hint: Some("[brief]".into()),
+            aliases: vec!["frontend-design".into()],
+            execution: Some("passthrough".into()),
+        }];
+        let claude = discover_under_with_entries(Provider::Claude, Some(&home.0), Some(&cwd.0), &rich, &[]);
+        assert_eq!(find(&claude, "shared-agent-skill").unwrap().description, "Shared across agents");
+        let plugin = find(&claude, "frontend-design:frontend-design").unwrap();
+        assert_eq!((plugin.source.as_str(), plugin.description.as_str(), plugin.aliases.as_slice()), ("skill", "Distinctive UI design", &["frontend-design".to_owned()][..]));
+    }
+
+    #[test]
+    fn version_names_have_a_strict_total_order() {
+        let sorted = [
+            "1a", "abc", "0.1.1a", "0.1.2", "0.1.2-proactive.1", "0.1.10", "0.10.0", "0.10.0-1a", "0.10.0-2", "1.0.0", "2",
+        ];
+        for (i, a) in sorted.iter().enumerate() {
+            for (j, b) in sorted.iter().enumerate() {
+                assert_eq!(compare_version_names(a, b), i.cmp(&j), "{a} vs {b}");
+            }
+        }
+        for shift in 0..sorted.len() {
+            let mut mixed = sorted;
+            mixed.rotate_left(shift);
+            mixed.sort_by(|a, b| compare_version_names(a, b));
+            assert_eq!(mixed, sorted);
+        }
+    }
+
+    #[test]
+    fn codex_plugins_default_to_enabled_and_only_use_their_newest_version() {
+        let home = Fixture::new();
+        home.write(
+            ".codex/config.toml",
+            "[plugins.\"implicit@m\"]\n\n[plugins.\"off@m\"]\nenabled = false # not now\n\n[plugins.\"dropped@m\"]\nenabled = true\n\n[plugins.\"off@m\".tools.\"x\"]\nmode = \"ask\"\n\n[other]\nenabled = true\n",
+        );
+        let pair = |p: &str| (p.to_owned(), "m".to_owned());
+        assert_eq!(parse_enabled_codex_plugins(&home.0.join(".codex/config.toml")), [pair("implicit"), pair("dropped")]);
+
+        let cache = ".codex/plugins/cache/m";
+        for (p, d) in [
+            ("implicit/0.1.2-proactive.1/skills/tool", "Old"), ("implicit/0.10.0/skills/tool", "New"),
+            ("implicit/1a/skills/tool", "Odd"), ("off/1.0.0/skills/hidden", "Off"), ("dropped/1.0.0/skills/stale", "Stale"),
+        ] {
+            home.write(&format!("{cache}/{p}/SKILL.md"), &format!("---\ndescription: {d}\n---"));
+        }
+        home.write(&format!("{cache}/implicit/99"), "a file is not a version");
+        home.write(&format!("{cache}/dropped/2.0.0/plugin.json"), "{}");
+        let codex = discover_under(Provider::Codex, Some(&home.0), None, &[]);
+        let skills: Vec<_> = codex.iter().filter(|c| c.trigger == "$").map(|c| (c.name.as_str(), c.description.as_str())).collect();
+        assert_eq!(skills, [("implicit:tool", "New")]);
+    }
+
+    #[test]
+    fn claude_and_codex_walk_from_a_subfolder_to_the_git_root() {
+        let (home, outer) = (Fixture::new(), Fixture::new());
+        let sk = |d: &str| format!("---\ndescription: {d}\n---");
+        outer.write("repo/.git/HEAD", "");
+        outer.write("repo/pkg/app/main.rs", "");
+        for (p, d) in [
+            (".claude/skills/above/SKILL.md", "Above"), (".agents/skills/above/SKILL.md", "Above"),
+            ("repo/.claude/commands/ship.md", "Root"), ("repo/.claude/commands/near.md", "Root"),
+            ("repo/pkg/app/.claude/commands/near.md", "Nearest"), ("repo/.claude/skills/claude-root/SKILL.md", "Root"),
+            ("repo/.agents/skills/shared-root/SKILL.md", "Root"), ("repo/.codex/skills/codex-root/SKILL.md", "Root"),
+            ("repo/.agents/skills/near/SKILL.md", "Root"), ("repo/pkg/app/.codex/skills/near/SKILL.md", "Nearest"),
+            ("repo/other/.agents/skills/sibling/SKILL.md", "Sibling"),
+        ] {
+            outer.write(p, &sk(d));
+        }
+        home.write(".claude/commands/ship.md", &sk("Home"));
+        home.write(".codex/skills/codex-root/SKILL.md", &sk("Home"));
+        let cwd = outer.0.join("repo/pkg/app");
+        let check = |provider, expected: &[(&str, &str, &str)]| {
+            let es = discover_under(provider, Some(&home.0), Some(&cwd), &[]);
+            for &(name, source, description) in expected {
+                let hits: Vec<_> = es.iter().filter(|c| c.name == name).map(|c| (c.source.as_str(), c.description.as_str())).collect();
+                assert_eq!(hits, [(source, description)], "{provider:?} {name}");
+            }
+            assert!(find(&es, "above").is_none() && find(&es, "sibling").is_none());
+        };
+        check(Provider::Claude, &[
+            ("ship", "project", "Root"), ("near", "project", "Nearest"), ("claude-root", "skill", "Root"), ("shared-root", "skill", "Root"),
+        ]);
+        check(Provider::Codex, &[
+            ("near", "project", "Nearest"), ("shared-root", "project", "Root"), ("codex-root", "project", "Root"),
+        ]);
+
+        home.write(".git/HEAD", "");
+        home.write("notes/today.md", "");
+        let codex = discover_under(Provider::Codex, Some(&home.0), Some(&home.0.join("notes")), &[]);
+        assert_eq!(find(&codex, "codex-root").unwrap().source, "skill", "a home folder kept in git stays the user's own");
+    }
+
+    #[test]
+    fn codex_custom_home_skills_config_and_disabled_set_exclude_disabled_skills() {
+        let (home, custom_codex, cwd) = (Fixture::new(), Fixture::new(), Fixture::new());
+        home.write(".codex/skills/ignored-default/SKILL.md", "---\ndescription: Default codex home\n---");
+        home.write(".agents/skills/shared-home/SKILL.md", "---\ndescription: Home agents\n---");
+        custom_codex.write("skills/kept-user/SKILL.md", "---\ndescription: Custom codex home\n---");
+        custom_codex.write("skills/disabled-user/SKILL.md", "---\ndescription: Disabled in codex home\n---");
+        custom_codex.write("skills/reenabled-in-proj/SKILL.md", "---\ndescription: Re-enabled by project\n---");
+        custom_codex.write(
+            "plugins/cache/m/sheets/1.0.0/skills/calc/SKILL.md",
+            "---\ndescription: Plugin calc\n---",
+        );
+        custom_codex.write(
+            "plugins/cache/m/sheets/1.0.0/skills/off-calc/SKILL.md",
+            "---\ndescription: Disabled plugin skill\n---",
+        );
+        cwd.write(".git/HEAD", "");
+        cwd.write(".codex/skills/proj-off/SKILL.md", "---\ndescription: Disabled in project\n---");
+        cwd.write(".codex/skills/proj-on/SKILL.md", "---\ndescription: Enabled in project\n---");
+        cwd.write(".codex/skills/rpc-disabled/SKILL.md", "---\nname: RpcDisabled\ndescription: Disabled via RPC set\n---");
+
+        let off_plugin_md = custom_codex
+            .0
+            .join("plugins/cache/m/sheets/1.0.0/skills/off-calc/SKILL.md")
+            .display()
+            .to_string();
+        custom_codex.write(
+            "config.toml",
+            &format!(
+                r#"
+[plugins."sheets@m"]
+enabled = true
+
+[[skills.config]]
+path = "skills/disabled-user/SKILL.md"
+enabled = false # disabled globally
+
+[[skills.config]]
+path = '~/.agents/skills/shared-home/SKILL.md'
+enabled = false
+
+[[skills.config]]
+path = "skills/reenabled-in-proj/SKILL.md"
+enabled = false
+
+[[skills.config]]
+path = "{off_plugin_md}"
+enabled = false
+"#
+            ),
+        );
+        let reenabled_md = custom_codex
+            .0
+            .join("skills/reenabled-in-proj/SKILL.md")
+            .display()
+            .to_string();
+        cwd.write(
+            ".codex/config.toml",
+            &format!(
+                r#"
+[[skills.config]]
+path = ".codex/skills/proj-off/SKILL.md"
+enabled = false
+
+[[skills.config]]
+path = "{reenabled_md}"
+enabled = true
+"#
+            ),
+        );
+
+        let disabled = HashSet::from(["rpcdisabled".to_owned(), "review".to_owned()]);
+        let es = discover_under_core(
+            Provider::Codex,
+            Some(&home.0),
+            Some(&custom_codex.0),
+            Some(&cwd.0),
+            &[],
+            &[],
+            &disabled,
+        );
+        // Builtin `/` command `review` is never filtered out by `disabled` (only `$` skills are).
+        assert!(es.iter().any(|c| c.trigger == "/" && c.name == "review"));
+        let dollar_names: Vec<&str> = es.iter().filter(|c| c.trigger == "$").map(|c| c.name.as_str()).collect();
+        assert_eq!(dollar_names, ["proj-on", "kept-user", "reenabled-in-proj", "sheets:calc"]);
+
+        // Public overload `discover_under_with_entries_and_disabled` filters `$` skills case-insensitively.
+        home.write(".codex/skills/alpha/SKILL.md", "---\nname: AlphaSkill\ndescription: Alpha\n---");
+        home.write(".codex/skills/beta/SKILL.md", "---\nname: BetaSkill\ndescription: Beta\n---");
+        let filtered = discover_under_with_entries_and_disabled(
+            Provider::Codex,
+            Some(&home.0),
+            cwd.0.to_str(),
+            &[],
+            &[SlashCommandInfo {
+                name: "LiveDollar".into(),
+                description: "From RPC".into(),
+                source: "skill".into(),
+                trigger: "$".into(),
+                argument_hint: None,
+                aliases: Vec::new(),
+                execution: Some("passthrough".into()),
+            }],
+            &HashSet::from([
+                "alphaskill".to_owned(),
+                "LiveDollar".to_owned(),
+                "proj-on".to_owned(),
+                "RpcDisabled".to_owned(),
+            ]),
+        );
+        let remaining_dollars: Vec<&str> = filtered.iter().filter(|c| c.trigger == "$").map(|c| c.name.as_str()).collect();
+        assert_eq!(remaining_dollars, ["BetaSkill", "ignored-default", "shared-home"]);
     }
 }

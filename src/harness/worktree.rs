@@ -16,7 +16,7 @@ use std::{
             process::CommandExt,
         },
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Mutex, OnceLock},
     thread,
@@ -29,7 +29,7 @@ const BRANCH_PREFIX: &str = "nocap/";
 const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
 /// Status is polled and can say "unknown", so it gives up sooner.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
-const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(60);
+const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(180);
 /// A merge that is killed halfway leaves a half-written checkout that `merge --abort` cannot undo, so this
 /// only ends one that hangs.
 const MERGE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -44,6 +44,13 @@ const QUICK_WAITS_MS: [u64; 4] = [10, 30, 90, 270];
 const RETRY_BUDGET: Duration = Duration::from_secs(3);
 /// Git gave no answer, which says nothing about the folder.
 const GIT_UNAVAILABLE: &str = "git_unavailable";
+const LOCAL_SETTINGS: &str = ".claude/settings.local.json";
+const LOCAL_SETTINGS_MAX: u64 = 256 * 1024;
+/// Names, one per line, the ignored files that every new worktree should get a copy of.
+const INCLUDE_FILE: &str = ".worktreeinclude";
+const INCLUDE_FILE_MAX: u64 = 32 * 1024;
+const INCLUDED_MAX: u64 = 1024 * 1024;
+const INCLUDED_COUNT: usize = 32;
 
 type Result<T> = std::result::Result<T, String>;
 type GitResult<T> = std::result::Result<T, GitFail>;
@@ -130,7 +137,17 @@ thread_local! {
     pub(crate) static TEST_GIT_CONFIG_GLOBAL: std::cell::RefCell<PathBuf> = std::cell::RefCell::new("/dev/null".into());
 }
 
+/// Git for queries and status checks: keeps `clean` intact so checked-out LFS files never appear dirty,
+/// while skipping smudge downloads via `filter.lfs.smudge=cat` and `GIT_LFS_SKIP_SMUDGE=1`.
 fn git_command() -> Command {
+    let mut cmd = git_command_with_lfs();
+    cmd.args(["-c", "filter.lfs.smudge=cat"]).env("GIT_LFS_SKIP_SMUDGE", "1");
+    cmd
+}
+
+/// Git that writes LFS files with their real content, for the user's own checkout. The filter is still not
+/// `required`: a failed download then leaves a pointer instead of stopping a merge halfway.
+fn git_command_with_lfs() -> Command {
     let mut cmd = Command::new(git_bin());
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     let mut paths: Vec<_> = std::env::split_paths(&path).collect();
@@ -150,11 +167,10 @@ fn git_command() -> Command {
         "-c", "core.fsmonitor=false",
         "-c", "core.hooksPath=/dev/null",
         "-c", "safe.bareRepository=explicit",
-        "-c", "filter.lfs.process=",
-        "-c", "filter.lfs.smudge=cat",
+        "-c", "checkout.workers=0",
+        "-c", "checkout.thresholdForParallelism=100",
         "-c", "filter.lfs.required=false",
     ])
-    .env("GIT_LFS_SKIP_SMUDGE", "1")
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GIT_OPTIONAL_LOCKS", "0")
     .env("LC_ALL", "C")
@@ -823,7 +839,8 @@ fn same_directory(dir: &fs::File, path: &Path) -> bool {
 
 fn add_in_parent(parent: &fs::File, common_dir: &Path, slug: &str, branch: &str) -> GitResult<String> {
     let mut cmd = git_command();
-    cmd.arg("--git-dir")
+    cmd.args(["-c", "filter.lfs.process="])
+        .arg("--git-dir")
         .arg(common_dir)
         .arg("--work-tree=.")
         .args(["worktree", "add", "--quiet", &format!("./{slug}"), branch]);
@@ -844,6 +861,85 @@ fn session_path(root: &Path, prefix: &str) -> Result<PathBuf> {
         Ok(_) => Ok(root.to_owned()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(root.to_owned()),
         Err(_) => Err("worktree_create_failed".into()),
+    }
+}
+
+/// Brings local settings that git does not track into a new checkout: Claude's own, and the files the user
+/// lists in `.worktreeinclude`. Best effort, because a worktree without them still works.
+fn copy_local_files(root: &Path, worktree: &Path) {
+    copy_ignored_file(root, worktree, Path::new(LOCAL_SETTINGS), LOCAL_SETTINGS_MAX);
+    let Some(list) = read_plain_file(root, Path::new(INCLUDE_FILE), INCLUDE_FILE_MAX)
+        .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+    else {
+        return;
+    };
+    list.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with(['#', '!']))
+        .map(Path::new)
+        .filter(|rel| is_plain_relative(rel) && open_plain_file(root, rel, INCLUDED_MAX).is_some())
+        .take(INCLUDED_COUNT)
+        .for_each(|rel| copy_ignored_file(root, worktree, rel, INCLUDED_MAX));
+}
+
+fn is_plain_relative(rel: &Path) -> bool {
+    rel.components().all(|c| {
+        matches!(c, Component::Normal(n) if !n.eq_ignore_ascii_case(".git") && !n.eq_ignore_ascii_case(WORKTREES_DIR))
+    })
+}
+
+/// A regular file of at most `max` bytes below `root`, reached without following any symlink.
+fn open_plain_file(root: &Path, rel: &Path, max: u64) -> Option<(fs::File, fs::Metadata)> {
+    let mut dir = root.to_owned();
+    for part in rel.parent()?.components() {
+        dir.push(part);
+        if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+            return None;
+        }
+    }
+    let path = root.join(rel);
+    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_open_nofollow_nonblock_flags())
+        .open(&path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.len() <= max).then_some((file, meta))
+}
+
+/// The content of such a file and its permission bits.
+fn read_plain_file(root: &Path, rel: &Path, max: u64) -> Option<(Vec<u8>, u32)> {
+    let (file, meta) = open_plain_file(root, rel, max)?;
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then_some((bytes, meta.mode() & 0o777))
+}
+
+/// Copies one file unless the checkout has it already. Only a file git ignores in both places qualifies:
+/// any other would make the new worktree look changed, which blocks its merge and its cleanup.
+fn copy_ignored_file(root: &Path, worktree: &Path, rel: &Path, max: u64) {
+    let (Some(name), Some((bytes, mode))) = (rel.to_str(), read_plain_file(root, rel, max)) else { return };
+    let ignored = |dir: &Path| git(dir, &["check-ignore", "--quiet", "--", name], QUERY_TIMEOUT).is_some();
+    if !ignored(root) || !ignored(worktree) {
+        return;
+    }
+    let mut dir = worktree.to_owned();
+    for part in rel.parent().into_iter().flat_map(Path::components) {
+        dir.push(part);
+        let _ = fs::create_dir(&dir);
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+    }
+    let target = worktree.join(rel);
+    // `create_new` neither replaces a file nor follows a symlink.
+    if let Ok(mut file) = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&target)
+        && file.write_all(&bytes).is_err()
+    {
+        let _ = fs::remove_file(&target);
     }
 }
 
@@ -933,6 +1029,7 @@ fn create_with_slugs(cwd: &str, slugs: impl Iterator<Item = String>) -> Result<G
         let final_path = session_path(&path, &prefix).inspect_err(|_| {
             let _ = remove_worktree(&text(&path));
         })?;
+        copy_local_files(&repo.root, &path);
         return Ok(GitWorktreeInfo {
             path: text(&final_path),
             worktree_root: Some(text(&path)),
@@ -1242,7 +1339,7 @@ pub(crate) fn merge_worktree_with_check(
         _ => return Err(checkout_required(&base)),
     }
     // Not retried: a merge that failed partway may not be safe to repeat.
-    let mut cmd = git_command();
+    let mut cmd = git_command_with_lfs();
     cmd.arg("-C").arg(&target).args(args);
     let merged = run_git_output(cmd, MERGE_TIMEOUT);
     invalidate_cache(&repo.common_dir);
@@ -1250,7 +1347,13 @@ pub(crate) fn merge_worktree_with_check(
         // Git can also refuse to start a merge, in which case there is nothing to abort.
         let pending = merge_head.try_exists().map_err(|_| "merge_abort_failed")?;
         let conflicts = git(&target, &["diff", "--name-only", "-z", "--diff-filter=U"], QUERY_TIMEOUT).unwrap_or_default();
-        if pending && git_retry(&target, &["merge", "--abort"], MERGE_TIMEOUT).is_none() {
+        // Aborting writes the user's files back, so it needs their real LFS content as well.
+        let abort = || {
+            let mut cmd = git_command_with_lfs();
+            cmd.arg("-C").arg(&target).args(["merge", "--abort"]);
+            run_git(cmd, MERGE_TIMEOUT)
+        };
+        if pending && retry_contended(abort, |e| matches!(e, GitFail::Contended)).is_err() {
             return Err("merge_abort_failed".into());
         }
         if let Ok((_, _, stderr)) = merged {
@@ -1557,6 +1660,121 @@ mod tests {
         assert_eq!((t.git(&["branch", "--list", "nocap/*"]), t.git(&["status", "--porcelain"])), (String::new(), String::new()));
         assert_eq!(git_status(t.path()).worktrees.len(), 1);
         assert_eq!(remove_worktree(&wt.path).unwrap_err(), "worktree_not_found");
+    }
+
+    /// A repository that ignores `rules`, whatever the ignore file of the person running the test says.
+    fn repo_ignoring(rules: &str) -> Temp {
+        let t = Temp::repo();
+        t.git(&["config", "core.excludesFile", "/dev/null"]);
+        fs::write(t.0.join(".gitignore"), rules).unwrap();
+        t.git(&["add", "."]);
+        t.commit("ignore local files");
+        fs::create_dir(t.0.join(".claude")).unwrap();
+        t
+    }
+
+    #[test]
+    fn local_claude_settings_reach_a_new_worktree_but_symlinks_do_not() {
+        let (t, outside) = (repo_ignoring("settings.local.json\n"), Temp::new());
+        let settings = t.0.join(LOCAL_SETTINGS);
+        let copy = |t: &Temp| {
+            let wt = create_worktree(t.path(), None).unwrap();
+            assert_eq!(git_status(&wt.path).dirty_files, 0);
+            let copied = Path::new(&wt.path).join(LOCAL_SETTINGS);
+            let content = fs::symlink_metadata(&copied).is_ok().then(|| fs::read_to_string(&copied).unwrap());
+            remove_worktree(&wt.path).unwrap();
+            content
+        };
+        assert_eq!(copy(&t), None);
+        fs::write(&settings, r#"{"permissions":{}}"#).unwrap();
+        assert_eq!(copy(&t).as_deref(), Some(r#"{"permissions":{}}"#));
+        fs::write(&settings, vec![b' '; LOCAL_SETTINGS_MAX as usize + 1]).unwrap();
+        assert_eq!(copy(&t), None);
+
+        let secret = outside.0.join("settings.local.json");
+        fs::write(&secret, "secret").unwrap();
+        fs::remove_file(&settings).unwrap();
+        symlink(&secret, &settings).unwrap();
+        assert_eq!(copy(&t), None);
+        fs::remove_dir_all(t.0.join(".claude")).unwrap();
+        symlink(&outside.0, t.0.join(".claude")).unwrap();
+        assert_eq!(copy(&t), None);
+
+        // A copy git does not ignore would make every new worktree look changed.
+        let t = repo_ignoring("");
+        fs::write(t.0.join(LOCAL_SETTINGS), "{}").unwrap();
+        assert_eq!(copy(&t), None);
+    }
+
+    #[test]
+    fn worktreeinclude_copies_only_plain_ignored_files_inside_the_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut t, outside) = (repo_ignoring("*.env\n"), Temp::new());
+        // One level down, so that `..` leads to a file that exists.
+        let nested = outside.0.join("repo");
+        fs::rename(&t.0, &nested).unwrap();
+        t.0 = nested;
+        fs::write(outside.0.join("up.env"), "outside").unwrap();
+        fs::create_dir_all(t.0.join("app/config")).unwrap();
+        for name in ["a.env", "app/config/b.env", "unlisted.env", "plain.txt", ".git/c.env"] {
+            fs::write(t.0.join(name), name).unwrap();
+        }
+        fs::set_permissions(t.0.join("a.env"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(t.0.join("big.env"), vec![0; INCLUDED_MAX as usize + 1]).unwrap();
+        symlink(outside.0.join("up.env"), t.0.join("link.env")).unwrap();
+        symlink(&outside.0, t.0.join("linked")).unwrap();
+        let absolute = t.0.join("unlisted.env");
+        fs::write(t.0.join(INCLUDE_FILE), format!(
+            "# local files\r\n\na.env\r\napp/config/b.env\nREADME.md\nplain.txt\nbig.env\nlink.env\nlinked/up.env\n../up.env\n.git/c.env\napp\nmissing.env\n{}\n",
+            absolute.display(),
+        )).unwrap();
+
+        let wt = PathBuf::from(create_worktree(t.path(), None).unwrap().path);
+        assert_eq!(fs::read_to_string(wt.join("a.env")).unwrap(), "a.env");
+        assert_eq!(fs::metadata(wt.join("a.env")).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(wt.join("app/config/b.env")).unwrap(), "app/config/b.env");
+        for name in ["unlisted.env", "plain.txt", "big.env", "link.env", "linked", "missing.env"] {
+            assert!(fs::symlink_metadata(wt.join(name)).is_err(), "{name}");
+        }
+        assert!(!t.0.join(WORKTREES_DIR).join("up.env").exists());
+        assert_eq!(git_status(&text(&wt)).dirty_files, 0);
+        for bad in ["../a", "a/../b", "/a", "./a", ".git/config", "a/.GIT/config", ".nocap-worktrees/x/a"] {
+            assert!(!is_plain_relative(Path::new(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_merge_writes_real_lfs_content_while_a_new_worktree_keeps_pointers() {
+        let t = Temp::repo();
+        // Stands in for git-lfs: "pointer" is stored, "CONTENT" belongs in a checkout.
+        t.git(&["config", "filter.lfs.clean", "sed s/CONTENT/pointer/"]);
+        t.git(&["config", "filter.lfs.smudge", "sed s/pointer/CONTENT/"]);
+        t.git(&["config", "filter.lfs.required", "true"]);
+        fs::write(t.0.join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
+        t.git(&["add", "."]);
+        t.commit("track binaries with lfs");
+        let inside = Temp(create_worktree(t.path(), None).unwrap().path.into());
+        fs::write(inside.0.join("data.bin"), "CONTENT\n").unwrap();
+        inside.git(&["add", "."]);
+        inside.commit("data");
+        assert_eq!(inside.git(&["cat-file", "blob", "HEAD:data.bin"]), "pointer");
+        merge_worktree_into_base(&inside.0, None).unwrap();
+        let data = t.0.join("data.bin");
+        assert_eq!(fs::read_to_string(&data).unwrap(), "CONTENT\n");
+        assert!(t.git(&["status", "--porcelain"]).is_empty());
+        let fresh = create_worktree(t.path(), None).unwrap();
+        assert_eq!(fs::read_to_string(Path::new(&fresh.path).join("data.bin")).unwrap(), "pointer\n");
+
+        // An aborted merge puts the real content back too.
+        fs::write(inside.0.join("data.bin"), "CONTENT two\n").unwrap();
+        for (repo, side) in [(&t, "ours\n"), (&inside, "theirs\n")] {
+            fs::write(repo.0.join("README.md"), side).unwrap();
+            repo.git(&["add", "."]);
+            repo.commit(side.trim());
+        }
+        let err = merge_worktree_into_base(&inside.0, None).unwrap_err();
+        assert!(err.starts_with("merge_conflict: README.md;"), "{err}");
+        assert_eq!(fs::read_to_string(&data).unwrap(), "CONTENT\n");
     }
 
     #[test]

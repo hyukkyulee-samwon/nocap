@@ -47,7 +47,13 @@ function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: Harn
         next.latest_plan = settlePlan(next.latest_plan);
         delete thread.active_turn_id;
         thread.status = p.status === 'failed' ? 'error' : thread.pending_approval_count ? 'needs_approval' : 'idle';
-        if (terminal === 'completed') thread.last_completed_seq = ev.seq;
+        if (terminal === 'completed') {
+          thread.last_completed_seq = ev.seq;
+          if (!thread.settings.api_credit_account_id) {
+            thread.native_synced_at = ev.timestamp;
+            delete thread.native_synced_message_count;
+          }
+        }
         thread.last_error = p.error;
       } else if (!thread.pending_approval_count && thread.status === 'needs_approval') {
         thread.status = 'running';
@@ -120,7 +126,12 @@ export function createCommands() {
     if (uncertain.size > 32) uncertain.delete(uncertain.keys().next().value!);
     try {
       let res: T;
-      try { res = await send(sent.id); } catch (e) { if (!(e instanceof TypeError)) throw e; res = await send(sent.id); }
+      try { res = await send(sent.id); }
+      catch (e) {
+        // A missing reply may follow a successful turn. Preserve its command ID for an explicit retry.
+        if (!(e instanceof TypeError) || (sent.route && ('steer' in sent.route || 'flattened' in sent.route))) throw e;
+        res = await send(sent.id);
+      }
       if (uncertain.has(sent)) forget(sent.scope);
       return res;
     } catch (e) {
@@ -154,11 +165,11 @@ const apiCreditRouteEq = (a: HarnessThreadSummary['api_credit_route'], b: Harnes
   a === b || (a == null && b == null) ||
   (!!a && !!b && a.turn_id === b.turn_id && a.account_id === b.account_id && a.account_label === b.account_label && a.failovers === b.failovers);
 
-const cliSessionsKey = (t: HarnessThreadSummary) => (t.cli_sessions ?? []).map(s => `${s.provider}:${s.native_resume_id ?? ''}`).join();
+const cliSessionsKey = (t: HarnessThreadSummary) => (t.cli_sessions ?? []).map(s => `${s.provider}:${s.native_resume_id ?? ''}:${s.detached ? 1 : 0}`).join();
 const threadMetaEq = (a: HarnessThreadSummary, b: HarnessThreadSummary) =>
   a.epoch === b.epoch && a.status === b.status && a.title === b.title && a.model === b.model && a.active_turn_id === b.active_turn_id &&
   a.pending_approval_count === b.pending_approval_count && a.last_completed_seq === b.last_completed_seq && a.last_error === b.last_error &&
-  a.remote_shared === b.remote_shared && a.cwd === b.cwd && a.native_resume_id === b.native_resume_id && (a.parent_thread_id ?? null) === (b.parent_thread_id ?? null) &&
+  a.remote_shared === b.remote_shared && a.cwd === b.cwd && a.native_resume_id === b.native_resume_id && Boolean(a.detached_from_native) === Boolean(b.detached_from_native) && (a.parent_thread_id ?? null) === (b.parent_thread_id ?? null) &&
   (a.interrupted_reason ?? null) === (b.interrupted_reason ?? null) && settingsEq(a.settings, b.settings) && apiCreditRouteEq(a.api_credit_route, b.api_credit_route) &&
   cliSessionsKey(a) === cliSessionsKey(b);
 
@@ -417,7 +428,7 @@ export function useHarnessStream(
       if (disposed) return;
       const generation = caps.generation;
       const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/chat');
-      socket = ws; lastRecv = Date.now();
+      socket = ws; lastRecv = Date.now(); clearTimeout(probeTimer); probeTimer = undefined;
       ws.onmessage = ({ data }) => {
         if (disposed || ws !== socket) return;
         lastRecv = Date.now(); let msg: WsServerMsg; try { msg = JSON.parse(data); } catch { ws.close(); return; }
@@ -461,12 +472,24 @@ export function useHarnessStream(
       ws.onclose = () => { if (disposed || ws !== socket) return; down(); clearTimeout(reconnTimer); reconnTimer = window.setTimeout(connect, Math.min(15000, 500 * 2 ** retry++)); };
     };
     const replace = () => { if (disposed) return; const old = socket; socket = undefined; old?.close(); down(); clearTimeout(reconnTimer); connect(); };
+    /** Pings `ws` and replaces it only when nothing at all has arrived since. */
+    const probe = (ws: WebSocket, wait: number) => {
+      const at = Date.now(); send({ op: 'ping', ts: at }); clearTimeout(probeTimer);
+      probeTimer = window.setTimeout(() => { probeTimer = undefined; if (ws === socket && lastRecv < at) replace(); }, wait);
+    };
     const reconnectNow = () => {
       if (disposed) return;
       retry = 0; const ws = socket; if (ws?.readyState !== WebSocket.OPEN) { replace(); return; }
-      const at = Date.now(); send({ op: 'ping', ts: at }); clearTimeout(probeTimer);
-      probeTimer = window.setTimeout(() => { if (ws === socket && lastRecv < at) replace(); }, 3000);
+      probe(ws, 3000);
       void loadIndex();
+    };
+    // A hidden tab's timers run about once a minute, so silence alone says nothing. Only an unanswered ping does.
+    // A probe that is still waiting is left alone: restarting it on every beat would keep a dead socket forever.
+    const beat = () => {
+      const ws = socket, silent = Date.now() - lastRecv > 45000;
+      if (ws?.readyState !== WebSocket.OPEN) { if (silent) replace(); }
+      else if (!silent) send({ op: 'ping', ts: Date.now() });
+      else if (probeTimer === undefined) probe(ws, 10000);
     };
     linkRef.current = { send, ready: () => greeted && socket?.readyState === WebSocket.OPEN, close: () => socket?.close() };
     refreshRef.current = async probe => { await Promise.all([loadIndex(), caps.refresh(probe), ...Array.from(sessions.values(), s => s.sync())]); };
@@ -474,7 +497,7 @@ export function useHarnessStream(
     window.__nocapReconnect = reconnectNow; document.addEventListener('visibilitychange', onVis);
     void loadIndex(); caps.refresh(); connect();
     const indexTimer = window.setInterval(() => { if (!document.hidden) { void loadIndex(); caps.retry(); } }, 5000);
-    const heartbeat = window.setInterval(() => { if (Date.now() - lastRecv > 45000) replace(); else send({ op: 'ping', ts: Date.now() }); }, 15000);
+    const heartbeat = window.setInterval(beat, 15000);
     return () => {
       disposed = true; document.removeEventListener('visibilitychange', onVis);
       clearInterval(indexTimer); clearInterval(heartbeat); clearTimeout(reconnTimer); clearTimeout(probeTimer);

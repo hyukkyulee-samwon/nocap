@@ -63,7 +63,7 @@ internal fun SideChatBottomSheet(
                 thread = thread, items = items, plan = snapshot?.latestPlan.orEmpty(), approvals = snapshot?.pendingApprovals.orEmpty(),
                 usage = snapshot?.tokenUsage)
             HorizontalDivider(color = skin.divider)
-            if (id != null) ChatCanvas(transcript, skin, Modifier.weight(1f), live = live) else {
+            if (id != null) ChatCanvas(transcript, skin, Modifier.weight(1f), live = live, loadAttachment = studio.attachmentFiles) else {
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     if (command != null && ack == null) CircularProgressIndicator(color = skin.accentInk)
                     else Text(stringResource(R.string.side_context), color = skin.inkMuted)

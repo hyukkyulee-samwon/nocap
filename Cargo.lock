@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "nocap"
-version = "1.9.32"
+version = "1.9.33"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -969,9 +969,11 @@ dependencies = [
  "dirs",
  "futures-util",
  "icu_normalizer",
+ "percent-encoding",
  "proptest",
  "rand 0.8.8",
  "reqwest",
+ "rustix",
  "ruzstd",
  "serde",
  "serde_json",

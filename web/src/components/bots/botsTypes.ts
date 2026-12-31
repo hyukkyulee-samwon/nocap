@@ -85,6 +85,7 @@ export interface BotView {
   next_run_at: string | null;
   last_run_at: string | null;
   last_outcome: BotRunOutcome | null;
+  last_error?: string | null;
   runs_today: number;
   spend_today_usd: number;
   consecutive_failures: number;
@@ -221,6 +222,7 @@ export interface BotTemplate {
   default_permission: BotPermissionMode;
   default_schedule: BotSchedule;
   default_gate: QuotaGatePolicy;
+  default_timeout_secs?: number;
   prompt_en: string;
   prompt_ko: string;
 }
@@ -301,12 +303,32 @@ export function maskBotName(name: string, index: number, presentationMode: boole
   return `BOT ${String(index + 1).padStart(2, '0')}`;
 }
 
+const clockOptions = [
+  ['*', '매일', 'Daily'], ['1-5', '평일', 'Weekdays'], ['0,6', '주말', 'Weekends'],
+  ['1', '월요일', 'Monday'], ['2', '화요일', 'Tuesday'], ['3', '수요일', 'Wednesday'],
+  ['4', '목요일', 'Thursday'], ['5', '금요일', 'Friday'], ['6', '토요일', 'Saturday'], ['0', '일요일', 'Sunday'],
+];
+
+export function simpleBotClock(expr: string) {
+  const m = /^(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+(\S+)$/.exec(expr.trim());
+  if (!m || +m[1] > 59 || +m[2] > 23) return null;
+  const day = m[3], option = clockOptions.find(o => o[0] === day);
+  if (!option) return null;
+  return { day, minute: +m[1], hour: +m[2], time: m[2].padStart(2, '0') + ':' + m[1].padStart(2, '0'), option, options: clockOptions };
+}
+
+export function botIntervalSlots(minutes: number, hours: BotSchedule['active_hours']) {
+  const span = hours ? (hours.end_hour - hours.start_hour + 24) % 24 : 24;
+  return minutes >= 5 ? Math.ceil((span || 24) * 60 / minutes) : 0;
+}
+
 export function formatScheduleSummary(schedule: BotSchedule, lang: Lang): string {
   const ko = lang === 'ko';
   const s = schedule.schedule;
   let core: string;
   if (s.kind === 'cron') {
-    core = `CRON ${s.expr}`;
+    const clock = simpleBotClock(s.expr);
+    core = clock ? `${clock.option[ko ? 1 : 2]} ${clock.time}` : `CRON ${s.expr}`;
   } else if (s.kind === 'interval') {
     const mins = s.every_mins;
     core = mins % 60 === 0 && mins >= 60
@@ -353,6 +375,7 @@ export const FALLBACK_BOT_TEMPLATES: readonly BotTemplate[] = [
     default_permission: 'read_only',
     default_schedule: { schedule: { kind: 'interval', every_mins: 180 }, active_hours: { start_hour: 9, end_hour: 22 }, timezone: 'local', catch_up_missed: true },
     default_gate: defaultQuotaGatePolicy(),
+    default_timeout_secs: 900,
     prompt_en: 'Inspect test and build health in this repository without modifying any files. Run fast read-only checks (such as cargo check / tsc --noEmit / unit tests) and report a concise summary of any failures or warnings with exact file:line locations.',
     prompt_ko: '파일을 전혀 수정하지 말고 현재 저장소의 빌드 및 테스트 상태를 점검하세요. 빠른 읽기 전용 검증(cargo check, tsc --noEmit, 단위 테스트 등)을 실행하고 실패나 경고가 있으면 정확한 file:line 위치와 함께 간결하게 요약하세요.',
   },
@@ -365,6 +388,7 @@ export const FALLBACK_BOT_TEMPLATES: readonly BotTemplate[] = [
     default_permission: 'read_only',
     default_schedule: { schedule: { kind: 'cron', expr: '0 18 * * 1-5' }, active_hours: { start_hour: 9, end_hour: 21 }, timezone: 'local', catch_up_missed: true },
     default_gate: defaultQuotaGatePolicy(),
+    default_timeout_secs: 600,
     prompt_en: 'Review the recent git commits and working tree diff in read-only mode. Summarize high-risk behavioral changes, potential regressions, security/privacy concerns, and missing test coverage with exact file:line references.',
     prompt_ko: '읽기 전용 모드로 최근 Git 커밋과 작업 트리 Diff를 리뷰하세요. 동작 변화 위험도가 높은 부분, 잠재 회귀 버그, 보안·프라이버시 이슈, 누락된 테스트를 정확한 file:line 근거와 함께 요약하세요.',
   },
@@ -377,6 +401,7 @@ export const FALLBACK_BOT_TEMPLATES: readonly BotTemplate[] = [
     default_permission: 'read_only',
     default_schedule: { schedule: { kind: 'cron', expr: '0 10 * * 1,4' }, active_hours: { start_hour: 9, end_hour: 20 }, timezone: 'local', catch_up_missed: true },
     default_gate: defaultQuotaGatePolicy(),
+    default_timeout_secs: 600,
     prompt_en: 'Compare documentation files (README.md, AGENTS.md, DESIGN.md, docs/) against the actual codebase routes, CLI flags, and public types in read-only mode. List concrete documentation drift items with file:line citations.',
     prompt_ko: '읽기 전용 모드로 문서(README.md, AGENTS.md, DESIGN.md 등)와 실제 코드의 라우트·CLI 플래그·타입 정의를 대조하세요. 실제 동작과 어긋난 문서 항목을 정확한 file:line과 함께 나열하세요.',
   },
@@ -389,6 +414,7 @@ export const FALLBACK_BOT_TEMPLATES: readonly BotTemplate[] = [
     default_permission: 'read_only',
     default_schedule: { schedule: { kind: 'cron', expr: '30 9 * * 1' }, active_hours: { start_hour: 9, end_hour: 20 }, timezone: 'local', catch_up_missed: true },
     default_gate: { ...defaultQuotaGatePolicy(), min_surplus_pct: 20 },
+    default_timeout_secs: 900,
     prompt_en: 'Perform a read-only security and dependency hygiene audit of this repository. Check dependency manifests/lockfiles, file permission handling, command execution boundaries, and potential secret leaks. Report actionable findings ordered by severity.',
     prompt_ko: '저장소의 의존성 및 보안 위생 상태를 읽기 전용으로 감사하세요. 매니페스트/잠금 파일, 파일 권한 처리, 명령 실행 경계, 비밀정보 노출 위험을 점검하고 심각도 순으로 조치 항목을 보고하세요.',
   },
@@ -401,6 +427,7 @@ export const FALLBACK_BOT_TEMPLATES: readonly BotTemplate[] = [
     default_permission: 'read_only',
     default_schedule: { schedule: { kind: 'manual_only' }, active_hours: null, timezone: 'local', catch_up_missed: false },
     default_gate: defaultQuotaGatePolicy(),
+    default_timeout_secs: 600,
     prompt_en: 'Inspect the repository in read-only mode and provide a concise actionable report.',
     prompt_ko: '읽기 전용 모드로 저장소를 점검하고 핵심 조치 사항을 간결하게 요약하세요.',
   },

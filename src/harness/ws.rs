@@ -142,6 +142,11 @@ fn ws_err(thread_id: Option<String>, code: &str, msg: &str) -> WsServerMsg {
 fn thread_gone(id: String) -> WsServerMsg {
     ws_err(Some(id), "thread_not_found", "Thread not found or no longer shared")
 }
+/// The chat that a message was meant for, even when the rest of it cannot be read.
+fn named_thread(data: &str) -> Option<String> {
+    let msg: Value = serde_json::from_str(data).ok()?;
+    msg["thread_id"].as_str().filter(|id| id.len() <= MAX_THREAD_ID).map(Into::into)
+}
 /// `session_not_found` names no session, so clients apply it to whichever one they watch. Always tagged with its watch, so
 /// the writer drops it once the client has moved on.
 fn watch_failed(generation: u64, reason: &str) -> Outgoing {
@@ -344,7 +349,7 @@ pub async fn serve_ws_with_heartbeat(
                         if id.len() > MAX_THREAD_ID {
                             replies.push(thread_gone(id));
                         } else if subs.len() >= MAX_SUBSCRIPTIONS {
-                            replies.push(ws_err(None, "subscription_limit", "Too many thread subscriptions on this connection"));
+                            replies.push(ws_err(Some(id), "subscription_limit","Too many thread subscriptions on this connection"));
                         } else {
                             subs.insert(id, tasks.spawn(stream(view.clone(), tx.clone(), target)));
                         }
@@ -371,7 +376,7 @@ pub async fn serve_ws_with_heartbeat(
                         None => ws_err(None, "invalid_command", "Expected a mutation"),
                     }),
                 },
-                Err(_) => replies.push(ws_err(None, "invalid_message", "Invalid client message")),
+                Err(_) => replies.push(ws_err(named_thread(&data), "invalid_message", "Invalid client message")),
             }
             for msg in replies {
                 if control_tx.send(Box::new(msg)).await.is_err() { break 'socket; }
@@ -614,6 +619,21 @@ fn target(cmd: &WsClientMsg) -> Option<(String, Option<String>)> {
     }
 }
 
+async fn resolve_remote_attachments(
+    m: &HarnessManager,
+    attachments: &mut [AttachmentRef],
+    resolve_attachment: Option<&ResolveAttachment>,
+) -> std::result::Result<(), String> {
+    if m.is_remote() {
+        for a in attachments {
+            if !super::valid_attachment_id(&a.path) { return Err("attachment_not_allowed".into()); }
+            let resolve = resolve_attachment.ok_or("attachment_not_found")?;
+            a.path = resolve(std::mem::take(&mut a.path)).await.ok_or("attachment_not_found")?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn command(m: HarnessManager, cmd: WsClientMsg, resolve_attachment: Option<ResolveAttachment>) -> WsServerMsg {
     let Some((command_id, tid)) = target(&cmd) else {
         return ws_err(None, "invalid_command", "Expected a mutation");
@@ -625,20 +645,17 @@ pub(crate) async fn command(m: HarnessManager, cmd: WsClientMsg, resolve_attachm
                 .map(|t| (Some(t.thread_id), t.active_turn_id))
         }
         WsClientMsg::SendTurn { thread_id, prompt, settings, mut attachments, .. } => async {
-            if m.is_remote() {
-                for a in &mut attachments {
-                    if !super::valid_attachment_id(&a.path) { return Err("attachment_not_allowed".into()); }
-                    let resolve = resolve_attachment.as_ref().ok_or("attachment_not_found")?;
-                    a.path = resolve(std::mem::take(&mut a.path)).await.ok_or("attachment_not_found")?;
-                }
-            }
+            resolve_remote_attachments(&m, &mut attachments, resolve_attachment.as_ref()).await?;
             m.send_turn_with_attachments(&thread_id, &prompt, settings, &attachments, &command_id)
                 .await
                 .map(|t| (Some(t.thread_id), Some(t.turn_id)))
         }.await,
-        WsClientMsg::SteerTurn { thread_id, expected_turn_id, prompt, .. } => {
-            m.steer_turn(&thread_id, &expected_turn_id, &prompt, &command_id).await.map(|()| (tid.clone(), Some(expected_turn_id)))
-        }
+        WsClientMsg::SteerTurn { thread_id, expected_turn_id, prompt, mut attachments, .. } => async {
+            resolve_remote_attachments(&m, &mut attachments, resolve_attachment.as_ref()).await?;
+            m.steer_turn_with_attachments(&thread_id, &expected_turn_id, &prompt, &attachments, &command_id)
+                .await
+                .map(|()| (tid.clone(), Some(expected_turn_id)))
+        }.await,
         WsClientMsg::InterruptTurn { thread_id, turn_id, .. } => {
             m.interrupt_turn(&thread_id, turn_id.as_deref(), &command_id).await.map(|()| (tid.clone(), turn_id))
         }
@@ -980,11 +997,42 @@ mod mobile_alert_tests {
     }
 
     #[tokio::test]
+    async fn errors_name_the_chat_they_are_about() {
+        let (mut socket, serving) = watch_client(SessionWatcher { stamp: Arc::new(|_, _| None), load: Arc::new(|_, _, _, _| None) }).await;
+        for (sent, about) in [
+            (r#"{"op":"send_turn","command_id":"c","thread_id":"chat","prompt":1}"#, Some("chat")),
+            (r#"{"op":"steer_turn","command_id":"c","thread_id":"chat","prompt":"no turn"}"#, Some("chat")),
+            (r#"{"op":"send_turn","command_id":"c"}"#, None),
+            ("not json", None),
+        ] {
+            socket.send(tokio_tungstenite::tungstenite::Message::Text(sent.into())).await.unwrap();
+            assert_eq!(next(&mut socket).await, ws_err(about.map(Into::into), "invalid_message", "Invalid client message"), "{sent}");
+        }
+        send(&mut socket, WsClientMsg::SteerTurn {
+            command_id: "steer".into(), thread_id: "gone".into(), expected_turn_id: "turn".into(), prompt: "hi".into(), attachments: vec![],
+        }).await;
+        assert!(matches!(next(&mut socket).await,
+            WsServerMsg::CommandAck { ok: false, error: Some(_), thread_id: Some(id), .. } if id == "gone"));
+
+        // The last target is one more than a connection may follow.
+        let targets = (0..=MAX_SUBSCRIPTIONS).map(|i| SubscribeTarget { thread_id: format!("t{i}"), epoch: None, after_seq: 0 }).collect();
+        send(&mut socket, WsClientMsg::Subscribe { targets }).await;
+        let refused = loop {
+            match next(&mut socket).await {
+                WsServerMsg::Error { thread_id, code, .. } if code == "subscription_limit" => break thread_id,
+                WsServerMsg::Error { code, .. } if code == "thread_not_found" => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(refused, Some(format!("t{MAX_SUBSCRIPTIONS}")));
+        serving.abort();
+    }
+
+    #[tokio::test]
     async fn remote_ws_send_turn_rejects_invalid_attachment_ids() {
         let manager = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy").with_remote_scope(true, false);
         for bad in ["../secret.png", "/tmp/nocap-attachments/a.png", ".hidden.png", "a/b.png", ""] {
-            let reply = command(
-                manager.clone(),
+            for msg in [
                 WsClientMsg::SendTurn {
                     command_id: "cmd-1".into(),
                     thread_id: "t-1".into(),
@@ -992,23 +1040,32 @@ mod mobile_alert_tests {
                     settings: None,
                     attachments: vec![AttachmentRef { path: bad.into(), mime: None }],
                 },
-                None,
-            ).await;
-            assert_eq!(
-                reply,
-                WsServerMsg::CommandAck {
+                WsClientMsg::SteerTurn {
                     command_id: "cmd-1".into(),
-                    ok: false,
-                    error: Some("attachment_not_allowed".into()),
-                    thread_id: Some("t-1".into()),
-                    turn_id: None,
+                    thread_id: "t-1".into(),
+                    expected_turn_id: "turn-1".into(),
+                    prompt: "hi".into(),
+                    attachments: vec![AttachmentRef { path: bad.into(), mime: None }],
                 },
-                "bad id: {bad}"
-            );
+            ] {
+                let reply = command(manager.clone(), msg, None).await;
+                assert_eq!(
+                    reply,
+                    WsServerMsg::CommandAck {
+                        command_id: "cmd-1".into(),
+                        ok: false,
+                        error: Some("attachment_not_allowed".into()),
+                        thread_id: Some("t-1".into()),
+                        turn_id: None,
+                    },
+                    "bad id: {bad}"
+                );
+            }
         }
-        // An authorized bare ID reaches thread lookup.
+        // An authorized bare ID reaches thread lookup for both SendTurn and SteerTurn.
+        let resolver: ResolveAttachment = Arc::new(|id| Box::pin(async move { Some(id) }));
         let ok_id_reply = command(
-            manager,
+            manager.clone(),
             WsClientMsg::SendTurn {
                 command_id: "cmd-2".into(),
                 thread_id: "t-missing".into(),
@@ -1016,9 +1073,21 @@ mod mobile_alert_tests {
                 settings: None,
                 attachments: vec![AttachmentRef { path: "123e4567-e89b-12d3-a456-426614174000-photo.png".into(), mime: None }],
             },
-            Some(Arc::new(|id| Box::pin(async move { Some(id) }))),
+            Some(resolver.clone()),
         ).await;
         assert!(matches!(ok_id_reply, WsServerMsg::CommandAck { ok: false, error: Some(e), .. } if e == "thread_not_found"));
+        let ok_steer_reply = command(
+            manager,
+            WsClientMsg::SteerTurn {
+                command_id: "cmd-3".into(),
+                thread_id: "t-missing".into(),
+                expected_turn_id: "turn-1".into(),
+                prompt: "hi".into(),
+                attachments: vec![AttachmentRef { path: "123e4567-e89b-12d3-a456-426614174000-photo.png".into(), mime: None }],
+            },
+            Some(resolver),
+        ).await;
+        assert!(matches!(ok_steer_reply, WsServerMsg::CommandAck { ok: false, error: Some(e), .. } if e == "thread_not_found"));
     }
 
     #[tokio::test]

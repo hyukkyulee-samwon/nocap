@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { AtSign, AudioLines, DollarSign, Ellipsis, File, FileText, Film, Folder, Image as ImageIcon, Paperclip, Settings, Slash, X } from 'lucide-react';
+import { AtSign, AudioLines, DollarSign, Ellipsis, File, FileText, Film, Folder, Image as ImageIcon, Paperclip, SlidersHorizontal, Slash, X } from 'lucide-react';
 import { api, HttpError } from '../../api';
 import type { AttachmentKind, AttachmentRef, AttachmentUploadResponse, ProviderCapabilities, ProviderKind, SlashCommandInfo, WorkspaceFileEntry } from '../../types';
 import type { SideChatSession } from './SideChatPanel';
@@ -22,6 +22,7 @@ const S: Record<string, Builtin> = {
   clear: [['Start over with empty context', '컨텍스트를 비우고 새로 시작']],
   copy: [['Copy latest reply', '마지막 답변 복사']],
   export: [['Save conversation as Markdown', 'Markdown으로 저장']],
+  rename: [['Rename this conversation', '대화 제목 변경'], '<title>'],
   effort: [['Set reasoning effort', '추론 강도 설정']],
   mcp: [['List connected MCP servers', '연결된 MCP 서버 보기']],
   skills: [['List available skills', '사용 가능한 스킬 보기']],
@@ -33,7 +34,7 @@ const BUILTINS: Record<ProviderKind, Record<string, Builtin>> = {
     side: [['Start a side conversation', '사이드 대화 시작'], '[question]'],
     review: [['Review current changes', '현재 변경 사항 리뷰'], '[instructions]'],
     compact: S.compact, fork: S.fork, diff: S.diff, new: [['Start a new chat here', '이 폴더에서 새 대화']],
-    clear: S.clear, copy: S.copy, export: S.export,
+    clear: S.clear, copy: S.copy, export: S.export, rename: S.rename,
     status: [['Show model, effort, speed and tokens', '모델·강도·속도·토큰 보기']],
     usage: [['Show token usage and limits', '토큰 사용량과 한도 보기']],
     mcp: S.mcp, skills: S.skills, worktree: [['New chat in isolated Git worktree', '격리된 Git Worktree에서 새 대화']], help: S.help,
@@ -48,7 +49,8 @@ const BUILTINS: Record<ProviderKind, Record<string, Builtin>> = {
     usage: [['Show plan usage and session stats', '요금제 사용량·비용·통계 보기'], undefined, ['cost', 'stats']],
     status: [['Show model, permission mode and tokens', '모델·권한·토큰 보기']],
     effort: [S.effort[0], '[level]'], fast: [['Toggle fast mode', '빠른 모드 전환']],
-    diff: S.diff, fork: S.fork, branch: S.fork, export: S.export, mcp: S.mcp, skills: S.skills,
+    diff: S.diff, fork: S.fork, branch: S.fork, rename: [S.rename[0], S.rename[1], ['name']], copy: S.copy, export: S.export, mcp: S.mcp, skills: S.skills,
+    worktree: [['New chat in isolated Git worktree', '격리된 Git Worktree에서 새 대화']],
     init: [['Write CLAUDE.md for this repo', '저장소의 CLAUDE.md 작성']], help: S.help,
   },
   antigravity: {
@@ -58,13 +60,14 @@ const BUILTINS: Record<ProviderKind, Record<string, Builtin>> = {
     browser: [['Use browser for this task', '브라우저 사용']], computer: [['Use computer for this task', '컴퓨터 제어 사용']],
     'grill-me': [['Stress-test plan with questions', '작업 전 계획 검증 질문']], teamwork: [['Work as a team of agents', '에이전트 팀으로 작업']],
     learn: [['Save lessons for next time', '배운 내용 기록']], boost: [['Put more effort into task', '더 많은 노력 투입']],
-    schedule: [['Run task on a schedule', '작업 예약 실행']], diff: S.diff, fork: S.fork, clear: S.clear, copy: S.copy,
-    usage: [['Show usage and limits', '사용량과 한도 보기'], undefined, ['quota']], skills: S.skills,
-    swarm: [['Run parallel agent swarm', '병렬 에이전트 스웜 실행']], automation: [['Manage automations', '자동화 관리']], help: S.help,
+    schedule: [['Run task on a schedule', '작업 예약 실행']], diff: S.diff, fork: S.fork, rename: S.rename, clear: S.clear, copy: S.copy, export: S.export,
+    status: [['Show model, mode and tokens', '모델·모드·토큰 보기']],
+    worktree: [['New chat in isolated Git worktree', '격리된 Git Worktree에서 새 대화']],
+    usage: [['Show usage and limits', '사용량과 한도 보기'], undefined, ['quota']], skills: S.skills, help: S.help,
   },
 };
 
-const FOREIGN: Record<ProviderKind, string[]> = { codex: ['btw'], claude: ['side', 'review'], antigravity: ['side', 'status'] };
+const FOREIGN: Record<ProviderKind, string[]> = { codex: ['btw'], claude: ['side'], antigravity: ['side'] };
 const SOURCE_LABEL = { builtin: ['Built-in', '기본'], project: ['Project', '프로젝트'], skill: ['Skill', '스킬'] };
 const GROUP_ORDER = ['builtin', 'project', 'skill'] as const;
 const cache = new Map<string, { expires: number; commands: SlashCommandInfo[] }>(), requests = new Map<string, Promise<SlashCommandInfo[]>>();
@@ -80,14 +83,14 @@ function catalog(key: string, provider: ProviderKind, cwd?: string) {
   requests.set(key, req); return req;
 }
 
-interface Suggestion { text: string; description: string; group: keyof typeof SOURCE_LABEL | 'file'; directory?: boolean; hint?: string; aliases?: string[]; alias?: string; }
+interface Suggestion { text: string; description: string; group: keyof typeof SOURCE_LABEL | 'file'; directory?: boolean; hint?: string; aliases?: string[]; alias?: string; loose?: boolean; }
 
 export function commandOptions(provider: ProviderKind, cap: ProviderCapabilities | undefined, commands: SlashCommandInfo[] | undefined, ko: boolean, privacy: boolean) {
   const known = BUILTINS[provider], options = new Map<string, Suggestion>();
   const add = (name: string, trigger: string, group: keyof typeof SOURCE_LABEL, info?: SlashCommandInfo) => {
     const bare = name.replace(/^[/$]/, ''), text = trigger + bare;
     if (!bare || (trigger === '$' && provider !== 'codex') || (privacy && group !== 'builtin')) return;
-    if (group === 'builtin' && (FOREIGN[provider].includes(bare) || (provider === 'antigravity' && !Object.hasOwn(known, bare)) || (trigger === '/' && info?.execution === 'local' && !known[bare]))) return;
+    if (group === 'builtin' && (FOREIGN[provider].includes(bare) || (trigger === '/' && info?.execution === 'local' && !known[bare]))) return;
     const local = group === 'builtin' && trigger === '/' ? known[bare] : undefined;
     options.set(text, { text, group, description: (ko && local?.[0][1]) || info?.description || local?.[0][0] || '', hint: local ? local[1] : info?.argument_hint, aliases: info?.aliases?.length ? info.aliases : local?.[2] });
   };
@@ -98,12 +101,21 @@ export function commandOptions(provider: ProviderKind, cap: ProviderCapabilities
   return GROUP_ORDER.flatMap(g => [...options.values()].filter(o => o.group === g));
 }
 
-function matchCommand(option: Suggestion, token: string, names: Set<string>): Suggestion | undefined {
-  const typed = token.toLowerCase();
-  if (option.text.toLowerCase().startsWith(typed)) return option;
+/** Lower ranks list first: exact, name prefix, alias prefix, `plugin:name` segment, then a loose substring. */
+function matchCommand(option: Suggestion, token: string, names: Set<string>): { rank: number; option: Suggestion } | undefined {
+  const typed = token.toLowerCase(), text = option.text.toLowerCase();
+  if (text.startsWith(typed)) return { rank: text === typed ? 0 : 1, option };
   const alias = option.aliases?.map(a => option.text[0] + a).find(a => a.toLowerCase().startsWith(typed) && !names.has(a));
-  return alias ? { ...option, alias } : undefined;
+  if (alias) return { rank: alias.toLowerCase() === typed ? 0 : 2, option: { ...option, alias } };
+  if (text[0] !== typed[0]) return undefined;
+  const query = typed.slice(1);
+  if (query && text.split(':').slice(1).some(part => part.startsWith(query))) return { rank: 3, option };
+  return typed.length >= 3 && text.includes(query) ? { rank: 4, option: { ...option, loose: true } } : undefined;
 }
+const matchCommands = (commands: Suggestion[], token: string, names: Set<string>) =>
+  commands.flatMap(c => matchCommand(c, token, names) ?? []).sort((a, b) => a.rank - b.rank).map(m => m.option);
+/** Claude Code and Codex both read `@"a path"` when a mentioned file has whitespace in it. */
+const insertedText = ({ text, group }: Suggestion) => (group === 'file' && /\s/.test(text) ? `@"${text.slice(1)}"` : text);
 function tokenAt(draft: string, caret: number, provider: ProviderKind, filesAllowed: boolean) {
   const before = draft.slice(0, caret), m = before.match(/^(\/\S*)$/) ?? before.match(/(?:^|\s)([@$][^\s]*)$/);
   if (!m) return null;
@@ -140,10 +152,10 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
   const commands = useMemo(() => commandOptions(provider, cap, remote?.key === key ? remote.commands : undefined, ko, privacy), [provider, cap, remote, key, ko, privacy]);
   const commandNames = useMemo(() => new Set(commands.map(c => c.text)), [commands]);
   const fileResult = files?.cwd === cwd && files?.token === fileToken ? files : undefined;
-  const options = useMemo<Suggestion[]>(() => fileToken ? (fileResult?.entries ?? []).map(e => ({ text: '@' + e.path, group: 'file', directory: e.is_dir, description: '' })) : commandOpen ? commands.flatMap(c => matchCommand(c, token, commandNames) ?? []) : [], [fileToken, fileResult, commandOpen, commands, token, commandNames]);
+  const options = useMemo<Suggestion[]>(() => fileToken ? (fileResult?.entries ?? []).map(e => ({ text: '@' + e.path, group: 'file', directory: e.is_dir, description: '' })) : commandOpen ? matchCommands(commands, token, commandNames) : [], [fileToken, fileResult, commandOpen, commands, token, commandNames]);
   const selected = Math.min(ui.highlight, options.length - 1);
   const insert = useCallback((start: number, end: number, text: string, cursor: number, dismissed: boolean) => { selection.current = cursor; setDraft(draft.slice(0, start) + text + draft.slice(end)); setUi({ caret: cursor, dismissed, highlight: -1 }); }, [draft, setDraft]);
-  const complete = (opt: Suggestion) => { if (match) insert(match.start, match.end + (draft[match.end] === ' ' ? 1 : 0), opt.text + ' ', match.start + opt.text.length + 1, true); };
+  const complete = (opt: Suggestion) => { if (!match) return; const text = insertedText(opt) + ' '; insert(match.start, match.end + (draft[match.end] === ' ' ? 1 : 0), text, match.start + text.length, true); };
   const trigger = useCallback((sym: '/' | '$' | '@') => {
     if (sym === '/') { insert(0, 0, draft.startsWith('/') ? '' : /^\S/.test(draft) ? '/ ' : '/', 1, false); return; }
     const start = field.current?.selectionStart ?? draft.length, end = field.current?.selectionEnd ?? start;
@@ -159,7 +171,8 @@ export function useComposerPicker(field: React.RefObject<HTMLTextAreaElement | n
       setUi(s => ({ ...s, highlight: next })); document.getElementById(`${id}-${next}`)?.scrollIntoView({ block: 'nearest' });
     } else if (e.key === 'Tab' || e.key === 'Enter') {
       const typed = draft.trim(), exact = (n?: string) => n === typed || (typed.startsWith('/') && n?.toLowerCase() === typed.toLowerCase());
-      if (e.key === 'Enter' && ui.highlight < 0 && !fileToken && options.some(o => exact(o.text) || exact(o.alias))) return false;
+      // Enter sends a command typed in full, and never swaps one for a loose match (`/review` → `/code-review`).
+      if (e.key === 'Enter' && ui.highlight < 0 && !fileToken && (options[0].loose || options.some(o => exact(o.text) || exact(o.alias)))) return false;
       complete(options[Math.max(0, selected)]);
     } else return false;
     e.preventDefault(); return true;
@@ -205,8 +218,8 @@ export function ControlsPopover({ ko, header = false, children }: { ko: boolean;
     e.preventDefault(); e.stopPropagation(); setOpen(false); trigger.current?.focus();
   }}>
     <button ref={trigger} type="button" aria-expanded={open} aria-controls={panelId} aria-label={label} title={label}
-      className="te-key inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium aria-expanded:text-[var(--signal)]"
-      onClick={() => setOpen(v => !v)}>{header ? <Ellipsis size={14}/> : <><Settings size={13}/>{label}</>}</button>
+      className={header ? 'te-key inline-flex h-7 cursor-pointer items-center rounded-[6px] px-2 aria-expanded:text-[var(--signal)]' : 'composer-settings inline-flex h-8 min-w-8 cursor-pointer items-center justify-center gap-1.5 rounded-[7px] text-xs text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] aria-expanded:bg-[var(--surface-hover)] aria-expanded:text-[var(--ink)]'}
+      onClick={() => setOpen(v => !v)}>{header ? <Ellipsis size={14}/> : <><SlidersHorizontal size={15}/><span>{label}</span></>}</button>
     <div id={panelId} role="group" aria-label={label} hidden={!open} data-controls-open={open || undefined}
       onClick={e => {
         if (e.target instanceof Element && e.target.closest('button') && !e.target.closest('[role="switch"]')) setOpen(false);
@@ -236,7 +249,7 @@ const PLACEHOLDER_NAME = /^(?:image|file|attachment|upload)(?:\.[a-z0-9]{1,10})?
 /** Prefer the server's name unless it is a stand-in for a more specific (possibly non-ASCII) original. */
 const attachmentName = (server: string | null | undefined, original: string) =>
   (original && (!server || (PLACEHOLDER_NAME.test(server) && !PLACEHOLDER_NAME.test(original))) ? original : server || original || 'file');
-const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif', 'heic', 'heif', 'ico', 'tif', 'tiff']);
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'avif', 'heic', 'heif', 'ico', 'tif', 'tiff']);
 const VIDEO_EXTS = new Set(['mp4', 'mov', 'm4v', 'mkv', 'avi', 'wmv', 'flv', 'webm', 'ogv', '3gp']);
 const AUDIO_EXTS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'oga', 'opus', 'flac', 'aac', 'wma', 'aiff', 'amr', 'caf']);
 const DOC_EXTS = new Set([
@@ -380,6 +393,7 @@ export function useComposerImages(paneKey: string, ko: boolean, privacy: boolean
     if (locked) { onError(ko ? '대화를 여는 중입니다. 열린 뒤에 첨부해 주세요.' : 'The chat is opening. Attach the file once it is open.'); return; }
     if (read(paneKey).length >= MAX_ATTACHMENTS) { onError(ko ? `첨부 파일은 메시지당 최대 ${MAX_ATTACHMENTS}개까지 추가할 수 있습니다.` : `You can attach up to ${MAX_ATTACHMENTS} files per message.`); return; }
     if (!file.size) { onError(ko ? '빈 파일은 첨부할 수 없습니다.' : 'Empty files cannot be attached.'); return; }
+    if (file.type.toLowerCase().trim() === 'image/svg+xml' || /\.svg$/i.test(file.name)) { onError(uploadAttachmentError('unsupported_image_type', ko)); return; }
     if (file.size > MAX_ATTACHMENT_BYTES) { onError(ko ? '50MB 이하의 파일을 선택하세요.' : 'Choose a file up to 50 MB.'); return; }
     const mime = file.type || 'application/octet-stream', kind = inferAttachmentKind(file.type, file.name);
     const preview = kind === 'image' ? URL.createObjectURL(file) : undefined;

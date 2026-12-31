@@ -25,6 +25,7 @@ pub(super) fn loopback_http() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(Duration::from_secs(12))
             .connect_timeout(Duration::from_secs(6))
@@ -761,6 +762,8 @@ pub struct BotView {
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
     pub last_outcome: Option<BotRunOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     pub runs_today: u32,
     pub spend_today_usd: f64,
     pub consecutive_failures: u32,
@@ -1576,11 +1579,10 @@ pub async fn post_respond_needs_you_at(
 pub fn format_bots_list_text(list: &BotsListResponse, lang: &str) -> String {
     let ko = is_ko(lang);
     if list.bots.is_empty() {
-        let base_url = daemon_base_url();
         return if ko {
-            format!("등록된 쿼터 게이트 봇이 없습니다. `nocap bots templates` 또는 웹 대시보드({base_url})에서 봇을 생성하세요.")
+            "등록된 봇이 없습니다. 대화 중인 에이전트에게 봇 등록을 요청하거나 `nocap bots create < bot.json`을 실행하세요.".into()
         } else {
-            format!("No quota-gated bots configured. Run `nocap bots templates` or create one in {base_url}.")
+            "No bots yet. Ask your agent to add a nocap bot or run `nocap bots create < bot.json`.".into()
         };
     }
     let mut out = String::with_capacity(512);
@@ -2041,7 +2043,7 @@ pub fn format_bots_telegram_html_and_keyboard(
     allow_remote: bool,
 ) -> (String, Option<Value>) {
     if list.bots.is_empty() {
-        let html = "🤖 <b>쿼터 게이트 봇 현황</b>\n등록된 봇이 없습니다. 웹 대시보드(<code>Bots</code> 탭)에서 템플릿으로 봇을 추가해 보세요.";
+        let html = "🤖 <b>봇 관리</b>\n등록된 봇이 없습니다. 대화 중인 에이전트에게 “이 작업을 nocap 봇에 추가해 줘”라고 요청하세요.";
         return (html.into(), allow_remote.then(quick_actions_keyboard));
     }
 
@@ -2488,6 +2490,7 @@ pub async fn try_handle_telegram_bot_callback_at(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotsSubcommand {
     Help,
+    Create { dry_run: bool },
     List,
     Templates,
     DryRun { id: String },
@@ -2510,9 +2513,9 @@ pub struct ParsedBotsCli {
 
 pub fn bots_cli_usage(ko: bool) -> &'static str {
     if ko {
-        "사용법: nocap bots [list|templates|dry-run <id>|run <id>|runs <id> [--limit 1..50]|needs-you [--all]|respond <item_id> <action_id> [--note <텍스트>]] [--json] [--lang ko|en|--ko]"
+        "사용법: nocap bots create [--dry-run] [--json] < bot.json\n필수 필드: name, cwd, prompt. 기본값은 수동 실행, 읽기 전용입니다.\n       nocap bots [list|templates|dry-run <id>|run <id>|runs <id> [--limit 1..50]|needs-you [--all]|respond <item_id> <action_id> [--note <텍스트>]] [--json] [--lang ko|en|--ko]"
     } else {
-        "Usage: nocap bots [list|templates|dry-run <id>|run <id>|runs <id> [--limit 1..50]|needs-you [--all]|respond <item_id> <action_id> [--note <text>]] [--json] [--lang ko|en|--ko]"
+        "Usage: nocap bots create [--dry-run] [--json] < bot.json\nRequired fields: name, cwd, prompt. Defaults to manual, read-only.\n       nocap bots [list|templates|dry-run <id>|run <id>|runs <id> [--limit 1..50]|needs-you [--all]|respond <item_id> <action_id> [--note <text>]] [--json] [--lang ko|en|--ko]"
     }
 }
 
@@ -2527,6 +2530,7 @@ pub fn parse_bots_cli_args(args: &[String], default_lang: &str) -> Result<Parsed
     let mut note: Option<String> = None;
     let mut include_all = false;
     let mut bypass_schedule = false;
+    let mut dry_run = false;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut it = args.iter();
@@ -2551,6 +2555,7 @@ pub fn parse_bots_cli_args(args: &[String], default_lang: &str) -> Result<Parsed
             "--en" => lang = "en".into(),
             "--all" => include_all = true,
             "--bypass-schedule" => bypass_schedule = true,
+            "--dry-run" => dry_run = true,
             "--lang" | "-l" => {
                 let val = it
                     .next()
@@ -2601,11 +2606,13 @@ pub fn parse_bots_cli_args(args: &[String], default_lang: &str) -> Result<Parsed
     if (limit.is_some() && sub != "runs")
         || (include_all && (!matches!(sub, "needs-you" | "needs_you") || responding))
         || (bypass_schedule && sub != "run")
+        || (dry_run && !matches!(sub, "create" | "add"))
         || (note.is_some() && !responding)
     {
         return Err(bots_cli_usage(ko).into());
     }
     let command = match sub {
+        "create" | "add" if positionals.len() == 1 => BotsSubcommand::Create { dry_run },
         "list" | "ls" => {
             if positionals.len() > 1 {
                 return Err(format!("Unexpected argument '{}'. {}", positionals[1], bots_cli_usage(ko)));
@@ -2724,11 +2731,68 @@ fn bot_run_succeeded(outcome: &TriggerBotRunResult) -> bool {
     matches!(outcome, TriggerBotRunResult::Started { .. })
 }
 
+// Use the same wire contract as the desktop. The prompt travels on stdin and is
+// never echoed to stdout, logged as an argument, or sent to a separate agent.
+fn read_bot_draft(input: impl std::io::Read) -> Result<crate::bots::CreateBotRequest, String> {
+    use std::io::Read;
+    const MAX: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    input.take(MAX + 1).read_to_end(&mut bytes).map_err(|_| "Cannot read bot JSON")?;
+    if bytes.len() as u64 > MAX { return Err("Bot JSON exceeds 1 MiB".into()); }
+    let draft: crate::bots::CreateBotRequest = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid bot JSON at line {}, column {}. See nocap skill.", e.line(), e.column()))?;
+    if draft.name.trim().is_empty() || draft.prompt.trim().is_empty() || draft.cwd.trim().is_empty() {
+        return Err("Required bot fields: name, cwd, prompt".into());
+    }
+    // Don't silently save a manual bot when an agent supplied a misspelled schedule.
+    fn known_keys(raw: &Value, parsed: &Value) -> bool {
+        raw.as_object().is_none_or(|map| map.iter().all(|(key, value)| {
+            value.is_null() || parsed.get(key).is_some_and(|v| known_keys(value, v))
+        }))
+    }
+    let raw: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid bot JSON")?;
+    if !known_keys(&raw, &json!(draft)) { return Err("Unknown bot field. See nocap skill for the schedule and gate format.".into()); }
+    if !(crate::bots::MIN_MAX_RUNS_PER_DAY..=crate::bots::MAX_MAX_RUNS_PER_DAY).contains(&draft.gate.max_runs_per_day) {
+        return Err(format!("max_runs_per_day must be 1..{}", crate::bots::MAX_MAX_RUNS_PER_DAY));
+    }
+    Ok(draft)
+}
+
+async fn submit_bot_draft(
+    client: &Client, base_url: &str, draft: &crate::bots::CreateBotRequest, dry_run: bool, ko: bool, as_json: bool,
+) -> Result<String, String> {
+    let url = bots_url(base_url, if dry_run { &["dry-run"] } else { &[] })?;
+    let resp = client.post(url).json(draft).send().await.map_err(|e| format_daemon_error(base_url, e, ko))?;
+    if !resp.status().is_success() { return Err(decode_http_error(resp, ko).await); }
+    if dry_run {
+        let dry = resp.json::<DryRunResponse>().await.map_err(|_| "Invalid bot preview response")?;
+        return if as_json { to_redacted_pretty_json(&dry) }
+            else { Ok(format_dry_run_text(&draft.name, "draft", &dry, if ko { "ko" } else { "en" })) };
+    }
+    let bot = resp.json::<BotView>().await.map_err(|_| "Check nocap bots list before retrying: invalid response")?;
+    if bot.spec.id.is_empty() { return Err("Missing bot ID. Check nocap bots list before retrying.".into()); }
+    if as_json {
+        return to_redacted_pretty_json(&json!({
+            "id": bot.spec.id, "name": bot.spec.name, "enabled": bot.spec.enabled, "status": bot.status,
+            "schedule": bot.spec.schedule, "max_runs_per_day": bot.spec.gate.max_runs_per_day,
+            "permission_mode": bot.spec.permission_mode, "provider": bot.spec.provider, "model": bot.spec.model,
+            "next_run_at": bot.next_run_at
+        }));
+    }
+    Ok(format!("{} {}", pick(ko, "봇 등록 완료", "Bot registered"), sanitize_and_truncate(&bot.spec.id, 128)))
+}
+
 async fn bots_cli_result(client: &Client, base_url: &str, parsed: &ParsedBotsCli) -> Result<(String, bool), String> {
     let ko = is_ko(&parsed.lang);
     let mut succeeded = true;
     let output = match &parsed.command {
         BotsSubcommand::Help => Ok(bots_cli_usage(ko).to_owned()),
+        BotsSubcommand::Create { dry_run } => {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() { return Err(bots_cli_usage(ko).into()); }
+            let draft = read_bot_draft(std::io::stdin().lock())?;
+            submit_bot_draft(client, base_url, &draft, *dry_run, ko, parsed.json).await
+        }
         BotsSubcommand::List => {
             let list = fetch_bots_list_at(client, base_url, ko).await?;
             if parsed.json {
@@ -3040,6 +3104,19 @@ mod tests {
     }
 
     #[test]
+    fn bot_registration_uses_the_desktop_contract_and_rejects_unknown_fields() {
+        let raw = r#"{"name":"Memo","cwd":"/work","prompt":"List new notes","schedule":{"schedule":{"kind":"interval","every_mins":15}},"gate":{"max_runs_per_day":96}}"#;
+        let req = read_bot_draft(raw.as_bytes()).unwrap();
+        assert_eq!(req.gate.max_runs_per_day, 96);
+        assert_eq!(json!(req)["permission_mode"], "read_only");
+        assert_eq!(json!(req)["schedule"]["schedule"]["every_mins"], 15);
+        for invalid in [raw.replace("every_mins", "minutes"), raw.replace("schedule", "schedules"),
+            raw.replace("96", "97"), raw.replace("List new notes", " "), raw.replace("prompt", "instructions")] {
+            assert!(read_bot_draft(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn cli_parser_supports_all_subcommands_languages_and_rejects_bad_flags() {
         let parse = |raw: &str| {
             let v: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
@@ -3103,7 +3180,10 @@ mod tests {
             parse("respond ny-1 dismiss --note -1").unwrap().command,
             BotsSubcommand::Respond { note: Some(note), .. } if note == "-1"
         ));
+        assert_eq!(parse("create --dry-run --json").unwrap().command, BotsSubcommand::Create { dry_run: true });
+        assert_eq!(parse("add").unwrap().command, BotsSubcommand::Create { dry_run: false });
         for bad in [
+            "create --bypass-schedule", "create extra", "run test --dry-run",
             "unknown",
             "run bot-1 --limit 10",
             "run bot-1 --all",

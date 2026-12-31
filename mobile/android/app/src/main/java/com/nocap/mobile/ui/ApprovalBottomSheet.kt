@@ -34,6 +34,9 @@ import kotlinx.serialization.json.JsonNull
 private val standardDecisions = listOf("accept", "accept_session", "decline", "cancel")
 private val PrettyInput = Json { prettyPrint = true }
 
+internal fun ApprovalOption.displayLabel(korean: Boolean): String =
+    if (korean && id == "accept_execpolicy") "유사 명령 항상 허용" else label
+
 internal class ApprovalChoices(
     approvals: List<ApprovalRequest>, selected: String?, private val submitted: ApprovalRequest?, private val ack: CommandAckState?,
 ) {
@@ -228,8 +231,9 @@ internal fun ApprovalBottomSheet(
                             Modifier.fillMaxWidth(), enabled = editable, maxLines = 4, placeholder = { Text(stringResource(R.string.plan_feedback_hint)) })
                     }
                     if (allowApprovals) for (option in request.options.filter { it.id !in standardDecisions }) {
+                        val label = option.displayLabel(speaksKorean())
                         OutlinedButton(onClick = { resolve(option.id) }, enabled = enabled && answered,
-                            modifier = Modifier.fillMaxWidth(), shape = buttonShape) { Text(option.label) }
+                            modifier = Modifier.fillMaxWidth(), shape = buttonShape) { Text(label) }
                     }
                 }
             }

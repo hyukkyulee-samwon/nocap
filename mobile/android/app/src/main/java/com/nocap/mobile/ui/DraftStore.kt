@@ -94,7 +94,9 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
     var sent by mutableStateOf(initial.sent)
         private set
     /** The last message the Mac took into a running turn. Codex shows it in the chat only once it has read it. */
-    var steered by mutableStateOf<TrackedCommand?>(null)
+    val steered get() = acceptedSteers.lastOrNull()
+    /** Acknowledgements for this turn only. Codex can accept several before echoing the first. */
+    var acceptedSteers by mutableStateOf<List<TrackedCommand>>(emptyList())
         private set
     /** A late answer can settle a restored send, but never the next send from another screen. */
     private var lastCommandId = (initial.sent ?: initial.unconfirmed)?.commandId
@@ -251,7 +253,10 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
     fun settleTurn(command: TrackedCommand, attachments: List<AttachmentRef>, uploadAgain: () -> String) {
         val ack = command.ack ?: return
         if (command.id != lastCommandId || command.awaitingSnapshot) return
-        if (ack.ok && command.message is WsClientMsg.SteerTurn) steered = command
+        if (ack.ok && command.message is WsClientMsg.SteerTurn) {
+            val previous = (steered?.message as? WsClientMsg.SteerTurn)?.expectedTurnId
+            acceptedSteers = if (previous == command.message.expectedTurnId) (acceptedSteers + command).takeLast(32) else listOf(command)
+        } else if (ack.ok) acceptedSteers = emptyList()
         if (ack.ok) delivered(attachments)
         else if (command.uncertain) restoreSent()
         else refused(ack.error, attachments, uploadAgain())
@@ -338,6 +343,23 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
             onChange()
         }
         if (target !== this) moveTextTo(target)
+    }
+
+    val canFork get() = sent == null && !queueing && unconfirmedQueue == null && files.none { it.uploading }
+
+    /** Transfer only the editable draft. A send or queue receipt stays with the original. */
+    fun moveToFork(target: Draft) {
+        if (target === this || !canFork) return
+        if (editingQueue) {
+            editingQueue = false
+            queued = null
+            onChange()
+        }
+        moveTextTo(target)
+        if (files.isNotEmpty()) {
+            target.attachments = (target.attachments + files).distinctBy { it.localId }
+            attachments = emptyList()
+        }
     }
 
     fun moveTextTo(target: Draft) {

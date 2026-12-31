@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import { flushSync } from 'react-dom';
 import { Check, ChevronRight, Copy, MessageSquarePlus, Plus, X } from 'lucide-react';
 import { isComposerSendKey, sendKeyLabel, useComposerGuard, useComposerSendKey } from './composerInput';
+import { RightPanelResize } from './RightPanelResize';
 import { watchWidth } from './paneScroll';
 
 export type DiffLineComment = { file: string; line: string; comment: string; lineNumber: number; oldLineNumber?: number; newLineNumber?: number };
@@ -165,8 +166,10 @@ const FileRows = memo(function FileRows({ section, file = section.file, hideHead
   };
   const submit = (comment: string) => {
     if (!editing) return;
-    const { line, oldLineNumber, newLineNumber } = rows[at] ?? editing.row;
-    onCommentLine?.({ file, line, lineNumber: newLineNumber ?? oldLineNumber ?? 0, oldLineNumber, newLineNumber, comment }); close();
+    const targetRow = rows[at] ?? editing.row;
+    // Without a hunk header the numbers only count rows, so they must not be reported as file lines.
+    const oldLineNumber = targetRow.numbered ? targetRow.oldLineNumber : undefined, newLineNumber = targetRow.numbered ? targetRow.newLineNumber : undefined;
+    onCommentLine?.({ file, line: targetRow.line, lineNumber: newLineNumber ?? oldLineNumber ?? 0, oldLineNumber, newLineNumber, comment }); close();
   };
   const renderRow = (row: DiffRow, i: number) => {
     const no = rowNo(row), open = !!editing && i === at;
@@ -202,8 +205,8 @@ export const UnifiedDiff = memo(function UnifiedDiff({ diff, file, ko = false, o
   return <>{files.map(s => <FileRows key={`${seen.run}:${s.file || file || ''}`} section={s} file={s.file || file} hideHeaders={file !== undefined} ko={ko} onCommentLine={onCommentLine}/>)}</>;
 });
 
-interface DiffInspectorProps extends CommentScope { diff: string; ko: boolean; onClose: () => void; onCommentLine?: CommentHandler; }
-function DiffInspector({ diff, threadKey, drafts, ko, onClose, onCommentLine, titleId }: DiffInspectorProps & { titleId: string }) {
+interface DiffInspectorProps extends CommentScope { diff: string; /** The diff was cut off at a size limit. */ truncated?: boolean; ko: boolean; onClose: () => void; onCommentLine?: CommentHandler; }
+function DiffInspector({ diff, truncated, threadKey, drafts, ko, onClose, onCommentLine, titleId }: DiffInspectorProps & { titleId: string }) {
   const uid = useId(), [navOpen, setNavOpen] = useState(true), [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set());
   const [copied, setCopied] = useState<{ key: string; ok: boolean } | null>(null), copyTimer = useRef<number | undefined>(undefined), alive = useRef(true); // key: a file path, or '' for the whole diff
   const sections = useRef(new Map<string, HTMLElement>()), scroller = useRef<HTMLDivElement>(null), commentRef = useRef(onCommentLine), prevFiles = useRef<ParsedFile[]>([]);
@@ -251,6 +254,7 @@ function DiffInspector({ diff, threadKey, drafts, ko, onClose, onCommentLine, ti
       <button type="button" onClick={onClose} aria-label={ko ? '닫기' : 'Close'} className={iconBtn + ' w-7 shrink-0 justify-center px-0'}><X size={15}/></button>
       <span role="status" className="sr-only">{copied ? copyLabel(copied.key) : ''}</span>
     </header>
+    {truncated && <p data-diff-truncated className={`px-4 py-1.5 text-[11px] text-[var(--ink-muted)] ${hdrBar}`}>{ko ? '변경 사항이 커서 앞부분만 표시됩니다.' : 'Large diff — showing a partial preview.'}</p>}
     {files.length > 1 && <nav id={uid + '-nav'} hidden={!navOpen} aria-label={ko ? '변경된 파일' : 'Changed files'} className={`flex gap-1.5 overflow-x-auto px-3 py-2 ${hdrBar}`}>
       {files.map(f => <button key={f.file} type="button" title={f.file} className={chipCls} onClick={() => jump(f.file)}>
         <span className="max-w-[14rem] truncate">{f.file.split('/').pop() || (ko ? '변경' : 'changes')}</span><Stat added={f.added} removed={f.removed} lines={f.rows.length}/>
@@ -279,8 +283,9 @@ function DiffInspector({ diff, threadKey, drafts, ko, onClose, onCommentLine, ti
     {files.length > 0 && hints.length > 0 && <p className="shrink-0 border-t border-[var(--chat-header-border)] px-4 py-1.5 text-[11px] text-[var(--ink-muted)]">{hints.join(' · ')}</p>}
   </div>;
 }
-export function DiffPanel({ diff, threadKey, drafts, ko, onClose, onCommentLine }: DiffInspectorProps) {
-  return <aside data-diff-panel tabIndex={-1} aria-labelledby="turn-diff-panel-title" className="flex h-full min-h-0 w-[clamp(280px,23.5vw,440px)] min-w-0 max-w-[50%] shrink flex-col border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] text-[var(--ink)] outline-none">
-    <DiffInspector key={threadKey} diff={diff} threadKey={threadKey} drafts={drafts} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-panel-title"/>
+export function DiffPanel({ diff, truncated, threadKey, drafts, ko, onClose, onCommentLine }: DiffInspectorProps) {
+  return <aside data-diff-panel tabIndex={-1} aria-labelledby="turn-diff-panel-title" className="ws-right-panel flex h-full min-h-0 min-w-0 shrink-0 flex-col border-l border-[var(--chat-header-border)] bg-[var(--chat-canvas)] text-[var(--ink)] outline-none">
+    <RightPanelResize panel="diff" ko={ko}/>
+    <DiffInspector key={threadKey} diff={diff} truncated={truncated} threadKey={threadKey} drafts={drafts} ko={ko} onClose={onClose} onCommentLine={onCommentLine} titleId="turn-diff-panel-title"/>
   </aside>;
 }

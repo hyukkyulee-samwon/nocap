@@ -15,6 +15,7 @@ const MODELS_TTL_SECS: i64 = 6 * 3600;
 /// An unchanged model list is written again only after this long, which moves its expiry on.
 const MODELS_REWRITE_SECS: i64 = 3600;
 const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CHILD_THREADS: usize = 512;
 const APPROVAL_POLICIES: [&str; 3] = ["untrusted", "on-request", "never"];
 const SANDBOX_MODES: [&str; 3] = ["read-only", "workspace-write", "danger-full-access"];
 
@@ -25,13 +26,16 @@ impl Drop for Handshake<'_> {
 
 type Connection = Arc<OnceCell<Result<Arc<Pipe>>>>;
 
+/// Where the spawned `codex` keeps its state. Like [`cli_command`], nocap's own environment wins over the login shell's.
+fn codex_home(home: Option<&Path>) -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME").filter(|v| !cfg!(test) && !v.is_empty()).map(PathBuf::from)
+        .or_else(|| login_shell_env().get("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(|| Some(home?.join(".codex")))
+}
 /// The login in Codex's `auth.json` as a digest, so a switched account can be noticed. Codex rewrites the file whenever
 /// it refreshes its tokens, so those are left out in favour of the user the ID token names.
 type AuthFingerprint = Option<[u8; 32]>;
-fn auth_path(home: Option<&Path>) -> Option<PathBuf> {
-    let configured = std::env::var_os("CODEX_HOME").filter(|v| !cfg!(test) && !v.is_empty()).map(PathBuf::from);
-    configured.or_else(|| Some(home?.join(".codex"))).map(|dir| dir.join("auth.json"))
-}
+fn auth_path(home: Option<&Path>) -> Option<PathBuf> { Some(codex_home(home)?.join("auth.json")) }
 /// `Some(None)` means signed out. `None` means the file could not be read whole, which says nothing about the login.
 fn auth_fingerprint(path: &Path) -> Option<AuthFingerprint> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -71,8 +75,34 @@ fn cache_key(bin: Option<&BinaryFingerprint>, login: Option<AuthFingerprint>) ->
     Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// `current`, `catalog`, `spawned_auth`, `cached` and `last_used` are each locked alone. `ephemeral` may be taken under
-/// `threads`.
+#[derive(Clone, Debug)]
+struct ChildLink {
+    parent_thread: String,
+    parent_item_id: Option<String>,
+    parent_turn_id: Option<String>,
+}
+
+type LiveSkillsEntry = (Vec<SlashCommandInfo>, HashSet<String>);
+type LiveSkillsMap = HashMap<String, LiveSkillsEntry>;
+
+fn pipe_skills_registry() -> &'static Mutex<HashMap<String, std::sync::Weak<Mutex<LiveSkillsMap>>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, std::sync::Weak<Mutex<LiveSkillsMap>>>>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+fn register_pipe_skills(generation: &str, skills: &Arc<Mutex<LiveSkillsMap>>) {
+    let mut reg = lock(pipe_skills_registry());
+    reg.retain(|_, w| w.strong_count() > 0);
+    reg.insert(generation.to_owned(), Arc::downgrade(skills));
+}
+fn unregister_pipe_skills(generation: &str) {
+    lock(pipe_skills_registry()).remove(generation);
+}
+fn pipe_skills_cache(generation: &str) -> Option<Arc<Mutex<LiveSkillsMap>>> {
+    lock(pipe_skills_registry()).get(generation).and_then(std::sync::Weak::upgrade)
+}
+
+/// `current`, `catalog`, `spawned_auth`, `cached`, `live_skills` and `last_used` are each locked alone. `ephemeral`
+/// and `child_threads` may be taken under `threads`.
 pub(super) struct CodexSupervisor {
     bin: PathBuf,
     current: Mutex<Connection>,
@@ -82,18 +112,23 @@ pub(super) struct CodexSupervisor {
     spawned_auth: Mutex<Option<AuthFingerprint>>,
     cache_path: OnceLock<PathBuf>,
     cached: Mutex<Option<CodexModelsCache>>,
+    /// Live `skills/list` entries and disabled skill names per workspace `cwd`.
+    live_skills: Arc<Mutex<LiveSkillsMap>>,
     /// When the `app-server` was last asked for or heard from.
     last_used: Mutex<Instant>,
     /// Side threads, which Codex keeps in memory only and could not resume.
     pub(super) ephemeral: Mutex<HashSet<String>>,
+    /// The chat each subagent thread works for, as Codex asks for approvals and streams items under the subagent's own thread.
+    child_threads: Mutex<HashMap<String, ChildLink>>,
     pub(super) lifecycle: tokio::sync::RwLock<()>,
 }
 impl CodexSupervisor {
     pub(super) fn new(bin: PathBuf) -> Self {
         Self {
             bin, current: Mutex::default(), catalog: Mutex::default(), spawned_auth: Mutex::default(),
-            cache_path: OnceLock::new(), cached: Mutex::default(), last_used: Mutex::new(Instant::now()), ephemeral: Mutex::default(),
-            lifecycle: Default::default(),
+            cache_path: OnceLock::new(), cached: Mutex::default(), live_skills: Arc::default(),
+            last_used: Mutex::new(Instant::now()), ephemeral: Mutex::default(),
+            child_threads: Mutex::default(), lifecycle: Default::default(),
         }
     }
     fn touch(&self) { *lock(&self.last_used) = Instant::now(); }
@@ -164,8 +199,10 @@ impl CodexSupervisor {
         if self.outdated(m) { self.retire(m).await; }
     }
     pub(super) async fn retire(&self, m: &HarnessManager) {
+        lock(&self.live_skills).clear();
         let old = std::mem::take(&mut *lock(&self.current));
         if let Some(Ok(p)) = old.get() {
+            unregister_pipe_skills(&p.generation);
             p.retired.store(true, Ordering::Release);
             if idle(m, p) { p.close().await; }
         }
@@ -177,8 +214,32 @@ impl CodexSupervisor {
         let p = p.clone();
         *slot = Arc::default();
         drop(slot);
+        lock(&self.live_skills).clear();
+        unregister_pipe_skills(&p.generation);
         p.retired.store(true, Ordering::Release);
         stop_if_retired(m, &p);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn record_skills_reply(&self, cwd: Option<&str>, reply: &Value) {
+        record_skills_into(&mut lock(&self.live_skills), cwd, reply);
+    }
+    #[allow(dead_code)]
+    pub(crate) fn cached_live_commands(&self, cwd: Option<&str>) -> (Vec<SlashCommandInfo>, HashSet<String>) {
+        let key = normalize_skill_cwd(cwd);
+        let cache = lock(&self.live_skills);
+        cache
+            .get(&key)
+            .or_else(|| cwd.map(str::trim).and_then(|raw| cache.get(raw)))
+            .cloned()
+            .unwrap_or_default()
+    }
+    #[allow(dead_code)]
+    pub(crate) async fn refresh_live_skills(&self, cwd: Option<&str>) {
+        let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty()) else { return };
+        let Some(pipe) = self.live() else { return };
+        if let Ok(reply) = call(&pipe, "skills/list", skills_params(Some(c))).await {
+            self.record_skills_reply(Some(c), &reply);
+        }
     }
     /// Marks a side thread, whose `app-server` stays up for as long as the thread is open.
     pub(super) fn note_ephemeral(&self, id: &str) { lock(&self.ephemeral).insert(id.to_owned()); }
@@ -247,6 +308,7 @@ impl CodexSupervisor {
             if let Err(e) = init { p.close().await; return Err(e); }
             hs.complete = true;
             drop(hs);
+            register_pipe_skills(&p.generation, &self.live_skills);
             *lock(&self.spawned_auth) = login;
             Ok(p)
         }).await.clone();
@@ -331,6 +393,13 @@ pub(super) async fn call(p: &Pipe, method: &str, params: Value) -> Result<Value>
     let id = p.next.fetch_add(1, Ordering::Relaxed);
     p.rpc(id.to_string(), json!({"id":id,"method":method,"params":params})).await
 }
+// Naming is metadata only. A failed rename must never make an accepted turn look unsent.
+pub(super) async fn set_name(p: &Pipe, thread_id: &str, name: &str) {
+    if name.trim().is_empty() { return; }
+    let id = p.next.fetch_add(1, Ordering::Relaxed);
+    let msg = json!({"id":id,"method":"thread/name/set","params":{"threadId":thread_id,"name":name}});
+    let _ = p.rpc_within(id.to_string(), msg, Duration::from_secs(2)).await;
+}
 pub(super) fn sandbox(s: &CodexSettings) -> Result<Option<&'static str>> {
     match s.sandbox_mode.as_deref() {
         None => Ok(None),
@@ -344,8 +413,17 @@ fn set_opts(v: &mut Value, pairs: &[(&str, Option<&str>)]) {
     for &(k, val) in pairs { if let Some(val) = val { v[k] = json!(val); } }
 }
 fn params(cwd: Option<&str>, s: &CodexSettings) -> Value {
-    let mut v = json!({"approvalsReviewer":"user"});
-    set_opts(&mut v, &[("cwd", cwd), ("model", s.model.as_deref()), ("serviceTier", s.service_tier.as_deref()), ("approvalPolicy", s.approval_policy.as_deref())]);
+    let mut v = json!({});
+    set_opts(
+        &mut v,
+        &[
+            ("cwd", cwd),
+            ("model", s.model.as_deref()),
+            ("serviceTier", s.service_tier.as_deref()),
+            ("approvalPolicy", s.approval_policy.as_deref()),
+            ("approvalsReviewer", s.approval_policy.as_deref().map(|_| "user")),
+        ],
+    );
     v
 }
 /// `running` is the model a resumed thread last ran, if known. It decides the effort when no model is chosen.
@@ -533,9 +611,95 @@ fn named_skills(prompt: &str, reply: &Value) -> Vec<(String, String)> {
     }
     named
 }
+fn normalize_skill_cwd(cwd: Option<&str>) -> String {
+    let Some(raw) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    std::fs::canonicalize(raw)
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or_else(|| raw.to_owned())
+}
+fn parse_skills_bucket(skills: &Value) -> LiveSkillsEntry {
+    let mut entries = Vec::new();
+    let mut disabled = HashSet::new();
+    let mut seen = HashSet::new();
+    for skill in array(skills) {
+        let Some(raw_name) = string(skill, "name") else { continue };
+        let name = raw_name.trim().trim_start_matches(['$', '/']).to_owned();
+        if name.is_empty()
+            || name.contains(char::is_whitespace)
+            || commands::is_blocked_cloud_slash(Provider::Codex, &name)
+            || !seen.insert(name.clone())
+        {
+            continue;
+        }
+        if skill.get("enabled").and_then(Value::as_bool) == Some(false) {
+            disabled.insert(name);
+            continue;
+        }
+        let description = field(skill, &["shortDescription", "short_description", "description"])
+            .or_else(|| field(&skill["interface"], &["shortDescription", "short_description"]))
+            .and_then(Value::as_str)
+            .and_then(|a| a.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(|s| s.chars().take(140).collect())
+            .unwrap_or_default();
+        entries.push(SlashCommandInfo {
+            name,
+            description,
+            argument_hint: None,
+            source: "skill".into(),
+            trigger: "$".into(),
+            aliases: Vec::new(),
+            execution: Some("passthrough".into()),
+        });
+    }
+    (entries, disabled)
+}
+fn record_skills_into(cache: &mut LiveSkillsMap, cwd: Option<&str>, reply: &Value) {
+    let req_key = cwd.map(str::trim).filter(|s| !s.is_empty()).map(|c| normalize_skill_cwd(Some(c)));
+    let mut recorded_req = false;
+    if let Some(buckets) = reply["data"].as_array() {
+        let single_bucket = buckets.len() == 1;
+        for bucket in buckets {
+            let bucket_cwd = bucket["cwd"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let key = normalize_skill_cwd(bucket_cwd.or(cwd));
+            let parsed = parse_skills_bucket(&bucket["skills"]);
+            if cache.len() >= 64 && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            if req_key.as_deref() == Some(key.as_str()) {
+                recorded_req = true;
+            } else if single_bucket && let Some(ref rk) = req_key {
+                cache.insert(rk.clone(), parsed.clone());
+                recorded_req = true;
+            }
+            cache.insert(key, parsed);
+        }
+        if buckets.is_empty() && let Some(rk) = req_key {
+            cache.insert(rk, (Vec::new(), HashSet::new()));
+        } else if !recorded_req && buckets.is_empty() && cwd.is_none() {
+            cache.insert(String::new(), (Vec::new(), HashSet::new()));
+        }
+    } else if reply["skills"].is_array() {
+        let key = normalize_skill_cwd(cwd);
+        if cache.len() >= 64 && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, parse_skills_bucket(&reply["skills"]));
+    }
+}
 pub(super) async fn mentioned_skills(p: &Pipe, cwd: Option<&str>, prompt: &str) -> Vec<(String, String)> {
     if !prompt.split('$').skip(1).any(|r| r.starts_with(char::is_alphanumeric)) { return Vec::new(); }
-    call(p, "skills/list", skills_params(cwd)).await.map(|r| named_skills(prompt, &r)).unwrap_or_default()
+    call(p, "skills/list", skills_params(cwd))
+        .await
+        .map(|listed| {
+            if let Some(cache) = pipe_skills_cache(&p.generation) {
+                record_skills_into(&mut lock(&cache), cwd, &listed);
+            }
+            named_skills(prompt, &listed)
+        })
+        .unwrap_or_default()
 }
 /// The wire input and the exact file-note prefix to remove from its echo.
 pub(super) fn input(prompt: &str, attachments: &[Attachment], skills: &[(String, String)]) -> (Value, String) {
@@ -613,9 +777,18 @@ pub(super) async fn start(
 ) -> Result<String> {
     let mut v = params(cwd, s);
     (v["threadId"], v["input"]) = (json!(id), input);
-    if let Some(mode) = sandbox(s)? && s.sandbox_mode != previous.sandbox_mode { v["sandboxPolicy"] = json!({"type":mode}); }
+    let sb_mode = sandbox(s)?;
     if previous.service_tier.is_some() && s.service_tier.is_none() { v["serviceTier"] = Value::Null; }
     let thread = manager.summary(id)?;
+    let mut ws_write_transition = false;
+    if let Some(mode) = sb_mode && s.sandbox_mode != previous.sandbox_mode {
+        if mode == "workspaceWrite" {
+            ws_write_transition = true;
+            v["sandboxPolicy"] = json!({"type": "workspaceWrite"});
+        } else {
+            v["sandboxPolicy"] = json!({"type": mode});
+        }
+    }
     let running = thread.model;
     let (r_sb, r_pol, r_mod, r_eff) = (
         previous.sandbox_mode.is_some() && s.sandbox_mode.is_none(),
@@ -623,18 +796,27 @@ pub(super) async fn start(
         s.model.is_none() && (previous.model.is_some() || running.is_none()),
         previous.effort.is_some() && s.effort.is_none(),
     );
-    if r_sb || r_pol || r_mod || r_eff {
+    if r_sb || r_pol || r_mod || r_eff || ws_write_transition {
         let mut ep = json!({"ephemeral": true, "cwd": cwd});
+        if ws_write_transition {
+            ep["sandbox"] = json!("workspace-write");
+        }
         // A resumed model can have a different default effort from a new thread.
         let effort_model = if r_eff && !r_mod { running.as_ref() } else { None };
         if let Some(model) = s.model.as_ref().or(effort_model) { ep["model"] = json!(model); }
         let defaults = match thread_defaults(p, id, thread.native_resume_id.as_deref(), ep).await {
             // Codex can choose the model itself. Clearing an applied override still needs its default.
-            Err(_) if r_mod && previous.model.is_none() && !r_sb && !r_pol && !r_eff => Value::Null,
+            Err(_) if !r_sb && !r_pol && !r_eff && (!r_mod || previous.model.is_none()) => Value::Null,
             result => result?,
         };
+        if ws_write_transition && defaults["sandbox"]["type"].as_str() == Some("workspaceWrite") {
+            v["sandboxPolicy"] = defaults["sandbox"].clone();
+        }
         for (reset, src, dst) in [(r_sb, "sandbox", "sandboxPolicy"), (r_pol, "approvalPolicy", "approvalPolicy")] {
             if reset { v[dst] = defaults.get(src).filter(|val| !val.is_null()).ok_or_else(|| format!("Codex did not resolve {src}"))?.clone(); }
+        }
+        if r_pol && let Some(reviewer) = defaults.get("approvalsReviewer").filter(|val| val.is_string()) {
+            v["approvalsReviewer"] = reviewer.clone();
         }
         if r_mod {
             if defaults["model"].is_string() { v["model"] = defaults["model"].clone(); }
@@ -659,7 +841,12 @@ pub(super) async fn start(
         if fresh.old_login() { return Err("turn_in_progress".into()); }
         &fresh
     } else { p };
+    // A copied conversation becomes durable on its first turn. Capture this before
+    // turn/started clears native_unstarted. Never rename an existing resumed chat.
+    let copied = manager.threads().get(id).is_some_and(|r| r.native_unstarted && r.preamble.is_some())
+        && !lock(&manager.inner.codex.ephemeral).contains(id);
     let turn = string(&call(p, "turn/start", v).await?["turn"], "id").ok_or("missing turn.id")?;
+    if copied { set_name(p, id, &thread.title).await; }
     if let Some(model) = default_model {
         manager.modify_summary(id, |t| { t.model.get_or_insert(model); });
     }
@@ -668,15 +855,33 @@ pub(super) async fn start(
 fn text_parts(v: &Value) -> String {
     array(v).filter_map(|b| b.as_str().or_else(|| b["text"].as_str())).collect::<Vec<_>>().join("\n")
 }
+/// The patch that adds or deletes a whole file with this `content`.
+fn push_whole_file(out: &mut String, path: &str, content: &str, added: bool) {
+    let count = content.lines().count();
+    let _ = if added { writeln!(out, "--- /dev/null\n+++ b/{path}") } else { writeln!(out, "--- a/{path}\n+++ /dev/null") };
+    if count == 0 { return; }
+    let _ = if added { writeln!(out, "@@ -0,0 +1,{count} @@") } else { writeln!(out, "@@ -1,{count} +0,0 @@") };
+    let sign = if added { '+' } else { '-' };
+    for line in content.lines() { let _ = writeln!(out, "{sign}{line}"); }
+}
 fn changes(v: &Value) -> String {
     let several = array(v).filter(|c| c["diff"].is_string()).count() > 1;
     let mut out = String::new();
     for c in array(v) {
         let Some(diff) = c["diff"].as_str() else { continue };
         if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
-        if several && !diff.starts_with("--- ") && !diff.starts_with("diff --git ")
-            && let Some(path) = c["path"].as_str().filter(|p| !p.is_empty())
-        {
+        let path = c["path"].as_str().filter(|p| !p.is_empty());
+        let named = diff.starts_with("--- ") || diff.starts_with("diff --git ");
+        // Codex sends an added or deleted file as its plain content.
+        if let Some(path) = path && !named && !diff.starts_with("@@") {
+            let signed = !diff.is_empty() && diff.lines().all(|l| l.starts_with('+'));
+            match c["kind"]["type"].as_str().or_else(|| c["type"].as_str()) {
+                Some("add") if !signed => { push_whole_file(&mut out, path, diff, true); continue; }
+                Some("delete") => { push_whole_file(&mut out, path, diff, false); continue; }
+                _ => {}
+            }
+        }
+        if several && !named && let Some(path) = path {
             let _ = write!(out, "--- {path}\n+++ {path}\n");
         }
         out.push_str(diff);
@@ -711,9 +916,69 @@ fn tool_name(v: &Value) -> Option<String> {
     match (named(&["server", "namespace"]), named(&["tool"])) {
         (Some(scope), Some(tool)) => Some(format!("{scope}/{tool}")),
         (_, Some(tool)) => Some(tool.into()),
-        _ => (v["type"] == "webSearch").then(|| "web_search".into()),
+        _ => match v["type"].as_str() {
+            Some("webSearch") => Some("web_search".into()),
+            Some("imageView") => Some("image_view".into()),
+            Some("imageGeneration") => Some("image_generation".into()),
+            _ => None,
+        },
     }
 }
+fn image_generation_text(v: &Value) -> String {
+    let non_empty = |keys: &[&str]| {
+        field(v, keys)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let prompt = non_empty(&["revisedPrompt", "revised_prompt"]);
+    let saved = non_empty(&["savedPath", "saved_path"]).map(|p| format!("Saved to: {p}"));
+    let err = error_message(&v["error"])
+        .or_else(|| string(&v["error"], "message"))
+        .or_else(|| string(v, "error"))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    [prompt, saved, err].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+}
+fn subagent_text(v: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(prompt) = string(v, "prompt").filter(|s| !s.trim().is_empty()) {
+        parts.push(prompt);
+    }
+    if let Some(states) = v["agentsStates"].as_object() {
+        for (agent_id, st) in states {
+            let msg = string(st, "message").filter(|s| !s.trim().is_empty());
+            let status = string(st, "status").filter(|s| !s.trim().is_empty());
+            match (msg, status) {
+                (Some(m), Some(s)) => parts.push(format!("[{agent_id} · {s}] {m}")),
+                (Some(m), None) => parts.push(format!("[{agent_id}] {m}")),
+                (None, Some(s)) =>parts.push(format!("{agent_id}: {s}")),
+                _ => {}
+            }
+        }
+    }
+    if parts.is_empty() {
+        for key in ["message", "summary"] {
+            if let Some(s) = plain(&v[key]) {
+                parts.push(s);
+                break;
+            }
+        }
+    }
+    if parts.is_empty() {
+        let meta: Vec<String> = [plain(&v["kind"]), string(v, "model"), string(v, "reasoningEffort")]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if !meta.is_empty() {
+            parts.push(meta.join(" · "));
+        }
+    }
+    parts.join("\n\n")
+}
+
 fn native_item(v: &Value, turn: Option<&str>) -> Option<ChatItem> {
     let native = v["type"].as_str()?;
     let kind = match native {
@@ -722,21 +987,40 @@ fn native_item(v: &Value, turn: Option<&str>) -> Option<ChatItem> {
         "commandExecution" => ChatItemKind::Command,
         "fileChange" => ChatItemKind::FileChange,
         "plan" => ChatItemKind::Plan,
-        "collabAgentToolCall" => ChatItemKind::Subagent,
-        "mcpToolCall" | "dynamicToolCall" | "webSearch" => ChatItemKind::ToolCall,
+        "collabAgentToolCall" | "subAgentActivity" => ChatItemKind::Subagent,
+        "mcpToolCall" | "dynamicToolCall" | "webSearch" | "imageGeneration" => ChatItemKind::ToolCall,
         _ => ChatItemKind::Artifact,
     };
-    let mut i = item(string(v, "id")?, turn, kind, v.clone());
+    let meta = if native == "imageGeneration"
+        && let Some(obj) = v.as_object()
+        && let Some(len) = obj.get("result").and_then(Value::as_str).map(str::len).filter(|&len| len > 4096)
+    {
+        let mut copy = serde_json::Map::with_capacity(obj.len());
+        for (k, val) in obj {
+            copy.insert(k.clone(), if k == "result" { json!(format!("<{len} bytes>")) } else { val.clone() });
+        }
+        Value::Object(copy)
+    } else {
+        v.clone()
+    };
+    let mut i = item(string(v, "id")?, turn, kind, meta);
     i.role = match (native, kind) {
         ("userMessage", _) => ChatRole::User,
         (_, ChatItemKind::Command | ChatItemKind::FileChange | ChatItemKind::ToolCall) => ChatRole::Tool,
         _ => ChatRole::Assistant,
     };
-    i.text = if kind == ChatItemKind::ToolCall { tool_text(v) } else {
+    i.text = if native == "imageGeneration" {
+        image_generation_text(v)
+    } else if kind == ChatItemKind::ToolCall {
+        tool_text(v)
+    } else {
         string(v, "text").or_else(|| string(v, "aggregatedOutput")).unwrap_or_else(|| {
             [text_parts(&v["summary"]), text_parts(&v["content"])].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n")
         })
     };
+    if kind == ChatItemKind::Subagent && i.text.trim().is_empty() {
+        i.text = subagent_text(v);
+    }
     if kind == ChatItemKind::Artifact {
         if i.text.trim().is_empty() {
             i.text = field(v, &["review", "revisedPrompt", "savedPath", "path"]).and_then(plain).unwrap_or_default();
@@ -744,6 +1028,29 @@ fn native_item(v: &Value, turn: Option<&str>) -> Option<ChatItem> {
         if i.text.trim().is_empty() { return None; }
     }
     (i.command, i.cwd, i.tool_name, i.status) = (string(v, "command"), string(v, "cwd"), tool_name(v), string(v, "status"));
+    match native {
+        "imageView" => i.title = Some("Viewed image".into()),
+        "imageGeneration" => i.title = Some("Image generation".into()),
+        _ => {}
+    }
+    if native == "subAgentActivity" {
+        match v["kind"].as_str() {
+            Some("started" | "running") => i.status = Some("inProgress".into()),
+            Some("failed" | "error") => i.status = Some("failed".into()),
+            _ => {}
+        }
+    }
+    if kind == ChatItemKind::Subagent {
+        if i.title.is_none() {
+            i.title = string(v, "agentPath")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| string(v, "tool"))
+                .or_else(|| string(v, "agentThreadId"));
+        }
+        if i.tool_name.is_none() {
+            i.tool_name = plain(&v["kind"]).or_else(|| Some("subagent".into()));
+        }
+    }
     if kind == ChatItemKind::FileChange { i.diff = Some(changes(&v["changes"])); }
     Some(i)
 }
@@ -817,9 +1124,46 @@ impl Lookup for ThreadLookup<'_> {
         f(threads.get(self.1).and_then(|r| r.state.snapshot.items.iter().rev().find(|i| i.id == item_id)))
     }
 }
-fn warning_text(v: &Value) -> Option<String> {
+/// What a notification warns about, or `None` if it is no warning.
+fn warning_text(method: &str, v: &Value) -> Option<String> {
+    match method {
+        "warning" | "configWarning" | "guardianWarning" => {}
+        "mcpServer/startupStatus/updated" if v["status"] == "failed" => {
+            let name = string(v, "name").filter(|s| !s.trim().is_empty())?;
+            let error = string(&v["error"], "message").or_else(|| string(v, "error")).filter(|s| !s.trim().is_empty());
+            return Some(match error {
+                Some(error) => format!("MCP server {name} failed to start: {error}"),
+                None => format!("MCP server {name} failed to start"),
+            });
+        }
+        _ => return None,
+    }
     let parts: Vec<String> = ["message", "summary", "details"].into_iter().filter_map(|k| string(v, k)).filter(|s| !s.trim().is_empty()).collect();
     (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn hook_warning_text(run: &Value) -> Option<String> {
+    let status = run["status"].as_str().unwrap_or_default();
+    let bad_status = matches!(status, "failed" | "blocked" | "stopped");
+    let entries: Vec<&str> = array(&run["entries"])
+        .filter(|e| matches!(e["kind"].as_str(), Some("warning" | "error" | "stop" | "feedback")))
+        .filter_map(|e| e["text"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .collect();
+    if !bad_status && entries.is_empty() {
+        return None;
+    }
+    let event = run["eventName"].as_str().unwrap_or("hook");
+    let detail = if !entries.is_empty() {
+        Some(entries.join("\n"))
+    } else {
+        run["statusMessage"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    };
+    Some(match detail {
+        Some(d) if !status.is_empty() => format!("Hook {event} ({status}): {d}"),
+        Some(d) => format!("Hook {event}: {d}"),
+        None if !status.is_empty() => format!("Hook {event} ({status})"),
+        None => format!("Hook {event} warning"),
+    })
 }
 #[optimize(speed)]
 fn update(method: &str, v: &Value, turn: Option<&str>, existing: &impl Lookup) -> Option<Update> {
@@ -907,7 +1251,9 @@ fn update(method: &str, v: &Value, turn: Option<&str>, existing: &impl Lookup) -
             if let Some(reason) = plain(&v["reason"]) { let _ = write!(text, " ({reason})"); }
             return Some(Update::Rerouted(to.into(), notice(turn, "model_rerouted", text, v)));
         }
-        "warning" | "configWarning" => Payload::ItemUpserted { item: notice(turn, "warning", warning_text(v)?, v) },
+        "warning" | "configWarning" | "guardianWarning" | "mcpServer/startupStatus/updated" =>
+            Payload::ItemUpserted { item: notice(turn, "warning", warning_text(method, v)?, v) },
+        "hook/completed" => Payload::ItemUpserted { item: notice(turn, "warning", hook_warning_text(&v["run"])?, v) },
         "error" => {
             let msg = error_message(&v["error"]).or_else(|| string(v, "message").filter(|s| !s.trim().is_empty()))?;
             if field(v, &["willRetry", "will_retry"]).and_then(Value::as_bool) == Some(true) { return Some(Update::Retrying(msg)); }
@@ -1025,6 +1371,308 @@ fn codex_usage_limit(error: &Value) -> bool {
     }
 }
 
+fn resolve_child_link(m: &HarnessManager, p: &Pipe, thread: &str) -> Option<ChildLink> {
+    let threads = m.threads();
+    let belongs = |id: &str| threads.get(id).is_some_and(|r| r.generation == p.generation);
+    let alias_of = |native: &str| -> Option<String> {
+        lock(&p.codex_aliases).iter().find(|(_, n)| n.as_str() == native).map(|(id, _)| id.clone())
+    };
+    let children = lock(&m.inner.codex.child_threads);
+    let first = children.get(thread)?;
+    let mut parent_item_id = first.parent_item_id.clone();
+    let mut parent_turn_id = first.parent_turn_id.clone();
+    let mut cur = first.parent_thread.as_str();
+    for _ in 0..16 {
+        if belongs(cur) {
+            return Some(ChildLink { parent_thread: cur.to_owned(), parent_item_id, parent_turn_id });
+        }
+        if let Some(public) = alias_of(cur) && belongs(&public) {
+            return Some(ChildLink { parent_thread: public, parent_item_id, parent_turn_id });
+        }
+        let next = children.get(cur)?;
+        if parent_item_id.is_none() { parent_item_id = next.parent_item_id.clone(); }
+        if parent_turn_id.is_none() { parent_turn_id = next.parent_turn_id.clone(); }
+        cur = next.parent_thread.as_str();
+    }
+    None
+}
+
+/// The chat on `p` that a Codex thread belongs to: its own, or the one whose subagent it is.
+fn owning_thread(m: &HarnessManager, p: &Pipe, thread: &str) -> Option<String> {
+    if m.belongs(thread, p) { return Some(thread.to_owned()); }
+    if let Some(alias) = lock(&p.codex_aliases).iter().find(|(_, native)| native.as_str() == thread).map(|(id, _)| id.clone())
+        && m.belongs(&alias, p)
+    {
+        return Some(alias);
+    }
+    resolve_child_link(m, p, thread).map(|l| l.parent_thread)
+}
+fn note_child_link(m: &HarnessManager, child: &str, mut link: ChildLink) {
+    if child.is_empty() || child == link.parent_thread { return; }
+    let threads = m.threads();
+    let mut children = lock(&m.inner.codex.child_threads);
+    if let Some(prev) = children.get(child) && prev.parent_thread == link.parent_thread {
+        if link.parent_item_id.is_none() { link.parent_item_id = prev.parent_item_id.clone(); }
+        if link.parent_turn_id.is_none() { link.parent_turn_id = prev.parent_turn_id.clone(); }
+    }
+    if children.len() >= MAX_CHILD_THREADS && !children.contains_key(child) {
+        children.retain(|_, existing| threads.contains_key(&existing.parent_thread));
+        if children.len() >= MAX_CHILD_THREADS && let Some(any) = children.keys().next().cloned() {
+            children.remove(&any);
+        }
+    }
+    children.insert(child.to_owned(), link);
+}
+#[cfg(test)]
+fn note_child(m: &HarnessManager, child: &str, parent: &str) {
+    note_child_link(m, child, ChildLink { parent_thread: parent.to_owned(), parent_item_id: None, parent_turn_id: None });
+}
+/// Remembers the subagent threads an item of thread `id` names. That thread may be a subagent itself.
+fn note_children(m: &HarnessManager, p: &Pipe, id: &str, turn: Option<&str>, item: &Value) {
+    if !matches!(item["type"].as_str(), Some("collabAgentToolCall" | "subAgentActivity")) {
+        return;
+    }
+    let mut children: Vec<String> = Vec::new();
+    let mut push = |cid: &str| {
+        let cid = cid.trim();
+        if !cid.is_empty() && !children.iter().any(|c| c == cid) {
+            children.push(cid.to_owned());
+        }
+    };
+    for v in array(&item["receiverThreadIds"]) {
+        if let Some(s) = v.as_str() { push(s); }
+    }
+    for key in ["receiverThreadId", "receiver_thread_id", "newThreadId", "new_thread_id", "agentThreadId", "agent_thread_id"] {
+        if let Some(s) = item[key].as_str() { push(s); }
+    }
+    if let Some(states) = item["agentsStates"].as_object().or_else(|| item["agents_states"].as_object()) {
+        for k in states.keys() { push(k); }
+    }
+    if children.is_empty() { return; }
+
+    let raw_item_id = string(item, "id").filter(|s| !s.is_empty());
+    let direct_owner = if m.belongs(id, p) {
+        Some(id.to_owned())
+    } else {
+        lock(&p.codex_aliases)
+            .iter()
+            .find(|(_, native)| native.as_str() == id)
+            .map(|(public, _)| public.clone())
+            .filter(|public| m.belongs(public, p))
+    };
+    let (parent_thread, parent_item_id, parent_turn_id) = if let Some(owner) = direct_owner {
+        let turn_id = turn.map(str::to_owned).or_else(|| {
+            m.threads().get(&owner).and_then(|r| r.state.snapshot.thread.active_turn_id.clone())
+        });
+        (owner, raw_item_id, turn_id)
+    } else if let Some(via) = resolve_child_link(m, p, id) {
+        let item_id = raw_item_id.map(|raw| format!("sub:{id}:{raw}")).or(via.parent_item_id);
+        let turn_id = via.parent_turn_id.or_else(|| {
+            m.threads().get(&via.parent_thread).and_then(|r| r.state.snapshot.thread.active_turn_id.clone())
+        });
+        (via.parent_thread, item_id, turn_id)
+    } else {
+        return;
+    };
+
+    for child in &children {
+        note_child_link(
+            m,
+            child,
+            ChildLink {
+                parent_thread: parent_thread.clone(),
+                parent_item_id: parent_item_id.clone(),
+                parent_turn_id: parent_turn_id.clone(),
+            },
+        );
+        if let Some(ref collab_id) = parent_item_id {
+            let placeholder = format!("codex-sub:{child}");
+            let early: Vec<(Option<String>, ChatItem)> = m
+                .threads()
+                .get(&parent_thread)
+                .map(|r| {
+                    r.state
+                        .snapshot
+                        .items
+                        .iter()
+                        .filter(|i| i.parent_tool_use_id.as_deref() == Some(placeholder.as_str()))
+                        .map(|i| {
+                            let mut updated = i.clone();
+                            updated.parent_tool_use_id = Some(collab_id.clone());
+                            if updated.turn_id.is_none() {
+                                updated.turn_id = parent_turn_id.clone();
+                            }
+                            let ev_turn = updated.turn_id.clone();
+                            (ev_turn, updated)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (ev_turn, item) in early {
+                m.publish_event(&parent_thread, ev_turn.as_deref(), Payload::ItemUpserted { item });
+            }
+        }
+    }
+}
+
+fn stamp_child_item(item: &mut ChatItem, child_id: &str, parent_tool_use_id: Option<String>) {
+    item.parent_tool_use_id = parent_tool_use_id;
+    if !item.metadata.is_object() {
+        item.metadata = json!({});
+    }
+    item.metadata["agent_id"] = json!(child_id);
+}
+
+fn forward_child_notify(m: &HarnessManager, id: &str, link: ChildLink, method: &str, v: &Value) {
+    if matches!(
+        method,
+        "turn/started" | "turn/completed" | "thread/status/changed" | "thread/closed" | "serverRequest/resolved"
+    ) {
+        return;
+    }
+    let parent_thread = link.parent_thread;
+    let parent_turn = link.parent_turn_id.or_else(|| {
+        m.threads().get(&parent_thread).and_then(|r| r.state.snapshot.thread.active_turn_id.clone())
+    });
+    let parent_tool_use_id = link.parent_item_id.or_else(|| Some(format!("codex-sub:{id}")));
+
+    match method {
+        "item/started" | "item/completed" => {
+            if v["item"]["type"].as_str() == Some("userMessage") {
+                return;
+            }
+            let Some(mut item) = native_item(&v["item"], parent_turn.as_deref()) else { return };
+            item.id = format!("sub:{id}:{}", item.id);
+            item.status.get_or_insert_with(|| {
+                if method == "item/started" { "inProgress" } else { "completed" }.into()
+            });
+            stamp_child_item(&mut item, id, parent_tool_use_id);
+            let turn_ref = parent_turn.as_deref();
+            m.publish(&parent_thread, turn_ref, |r| {
+                if item.text.is_empty()
+                    && let Some(prev) = r.state.snapshot.items.iter().rev().find(|i| i.id == item.id)
+                    && !prev.text.is_empty()
+                {
+                    item.text.clone_from(&prev.text);
+                }
+                Some(Payload::ItemUpserted { item })
+            });
+        }
+        "item/agentMessage/delta"
+        | "item/plan/delta"
+        | "item/reasoning/summaryTextDelta"
+        | "item/reasoning/textDelta"
+        | "item/commandExecution/outputDelta" => {
+            let (Some(raw_id), Some(delta)) = (string(v, "itemId"), string(v, "delta")) else { return };
+            let item_id = format!("sub:{id}:{raw_id}");
+            let (kind, role) = match method {
+                "item/plan/delta" => (ChatItemKind::Plan, ChatRole::Assistant),
+                "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                    (ChatItemKind::Reasoning, ChatRole::Assistant)
+                }
+                "item/commandExecution/outputDelta" => (ChatItemKind::Command, ChatRole::Tool),
+                _ => (ChatItemKind::Message, ChatRole::Assistant),
+            };
+            let turn_ref = parent_turn.as_deref();
+            m.publish(&parent_thread, turn_ref, |r| {
+                if r.state.snapshot.items.iter().rev().any(|i| i.id == item_id) {
+                    Some(match method {
+                        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                            Payload::ReasoningDelta { item_id, delta }
+                        }
+                        "item/commandExecution/outputDelta" => Payload::CommandOutputDelta { item_id, delta },
+                        _ => Payload::TextDelta { item_id, delta },
+                    })
+                } else {
+                    let mut i = item(item_id, turn_ref, kind, json!({"agent_id": id}));
+                    i.role = role;
+                    i.status = Some("inProgress".into());
+                    i.text = delta;
+                    i.parent_tool_use_id = parent_tool_use_id;
+                    Some(Payload::ItemUpserted { item: i })
+                }
+            });
+        }
+        "item/reasoning/summaryPartAdded" => {
+            let Some(raw_id) = string(v, "itemId") else { return };
+            let item_id = format!("sub:{id}:{raw_id}");
+            m.publish(&parent_thread, parent_turn.as_deref(), |r| {
+                let ok = r
+                    .state
+                    .snapshot
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|i| i.id == item_id)
+                    .is_some_and(|i| !i.text.is_empty() && !i.text.ends_with("\n\n"));
+                ok.then(|| Payload::ReasoningDelta { item_id, delta: "\n\n".into() })
+            });
+        }
+        "item/fileChange/patchUpdated" => {
+            let Some(raw_id) = string(v, "itemId") else { return };
+            let item_id = format!("sub:{id}:{raw_id}");
+            let diff = changes(&v["changes"]);
+            let turn_ref = parent_turn.as_deref();
+            m.publish(&parent_thread, turn_ref, |r| {
+                let mut i = r
+                    .state
+                    .snapshot
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|i| i.id == item_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let mut fresh = item(item_id, turn_ref, ChatItemKind::FileChange, json!({"type": "fileChange"}));
+                        fresh.role = ChatRole::Tool;
+                        fresh.status = Some("inProgress".into());
+                        fresh
+                    });
+                i.diff = Some(diff);
+                stamp_child_item(&mut i, id, parent_tool_use_id);
+                i.metadata["changes"] = v["changes"].clone();
+                if i.turn_id.is_none() {
+                    i.turn_id = parent_turn.clone();
+                }
+                Some(Payload::ItemUpserted { item: i })
+            });
+        }
+        "item/mcpToolCall/progress" => {
+            let (Some(raw_id), Some(msg)) = (string(v, "itemId"), string(v, "message").filter(|s| !s.trim().is_empty())) else {
+                return;
+            };
+            let item_id = format!("sub:{id}:{raw_id}");
+            let turn_ref = parent_turn.as_deref();
+            m.publish(&parent_thread, turn_ref, |r| {
+                let mut i = r
+                    .state
+                    .snapshot
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|i| i.id == item_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let mut fresh = item(item_id, turn_ref, ChatItemKind::ToolCall, json!({"type": "mcpToolCall"}));
+                        fresh.role = ChatRole::Tool;
+                        fresh.status = Some("inProgress".into());
+                        fresh
+                    });
+                if !i.text.is_empty() && !i.text.ends_with('\n') {
+                    i.text.push('\n');
+                }
+                i.text.push_str(&msg);
+                stamp_child_item(&mut i, id, parent_tool_use_id);
+                if i.turn_id.is_none() {
+                    i.turn_id = parent_turn.clone();
+                }
+                Some(Payload::ItemUpserted { item: i })
+            });
+        }
+        _ => {}
+    }
+}
+
 fn notify(m: &HarnessManager, p: &Arc<Pipe>, method: &str, v: &Value) {
     if method == "account/rateLimits/updated" {
         let limits = &v["rateLimits"];
@@ -1047,25 +1695,112 @@ fn notify(m: &HarnessManager, p: &Arc<Pipe>, method: &str, v: &Value) {
         }
         return;
     }
+    if method == "thread/started" {
+        let (thread, sub, sub_snake) = (
+            &v["thread"],
+            &v["thread"]["source"]["subAgent"],
+            &v["thread"]["source"]["sub_agent"],
+        );
+        let parent = [
+            &sub["parentThreadId"],
+            &sub["parent_thread_id"],
+            &sub["threadSpawn"]["parentThreadId"],
+            &sub["threadSpawn"]["parent_thread_id"],
+            &sub["thread_spawn"]["parent_thread_id"],
+            &sub["thread_spawn"]["parentThreadId"],
+            &sub_snake["parentThreadId"],
+            &sub_snake["parent_thread_id"],
+            &sub_snake["threadSpawn"]["parentThreadId"],
+            &sub_snake["threadSpawn"]["parent_thread_id"],
+            &sub_snake["thread_spawn"]["parent_thread_id"],
+            &sub_snake["thread_spawn"]["parentThreadId"],
+            &thread["parentThreadId"],
+            &thread["parent_thread_id"],
+            &v["parentThreadId"],
+            &v["parent_thread_id"],
+        ]
+        .into_iter()
+        .find_map(Value::as_str)
+        .filter(|s| !s.is_empty());
+        if let Some(child) = thread["id"].as_str()
+            && !child.is_empty()
+            && let Some(raw_parent) = parent
+        {
+            let link = if let Some(via) = (!m.belongs(raw_parent, p)).then(|| resolve_child_link(m, p, raw_parent)).flatten() {
+                let turn_id = via.parent_turn_id.or_else(|| {
+                    m.threads().get(&via.parent_thread).and_then(|r| r.state.snapshot.thread.active_turn_id.clone())
+                });
+                Some(ChildLink {
+                    parent_thread: via.parent_thread,
+                    parent_item_id: via.parent_item_id,
+                    parent_turn_id: turn_id,
+                })
+            } else if let Some(owner) = owning_thread(m, p, raw_parent) {
+                let wire_turn = [
+                    &sub["threadSpawn"]["parentTurnId"],
+                    &sub["threadSpawn"]["parent_turn_id"],
+                    &sub["thread_spawn"]["parent_turn_id"],
+                    &sub["thread_spawn"]["parentTurnId"],
+                    &sub["parentTurnId"],
+                    &sub["parent_turn_id"],
+                    &sub_snake["threadSpawn"]["parentTurnId"],
+                    &sub_snake["threadSpawn"]["parent_turn_id"],
+                    &sub_snake["thread_spawn"]["parent_turn_id"],
+                    &sub_snake["thread_spawn"]["parentTurnId"],
+                    &sub_snake["parentTurnId"],
+                    &sub_snake["parent_turn_id"],
+                    &thread["parentTurnId"],
+                    &thread["parent_turn_id"],
+                    &v["parentTurnId"],
+                    &v["parent_turn_id"],
+                ]
+                .into_iter()
+                .find_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+                let turn_id = wire_turn.or_else(|| {
+                    m.threads().get(&owner).and_then(|r| r.state.snapshot.thread.active_turn_id.clone())
+                });
+                Some(ChildLink {
+                    parent_thread: owner,
+                    parent_item_id: None,
+                    parent_turn_id: turn_id,
+                })
+            } else {
+                None
+            };
+            if let Some(link) = link {
+                note_child_link(m, child, link);
+            }
+        }
+    }
     let Some(id) = v["threadId"].as_str() else {
-        if matches!(method, "warning" | "configWarning") && let Some(text) = warning_text(v) {
+        if let Some(text) = warning_text(method, v) {
             let served: Vec<String> = m.threads().iter().filter(|(_, r)| r.generation == p.generation).map(|(id, _)| id.clone()).collect();
             for id in served { apply_inner(m, &id, None, Update::Event(Payload::ItemUpserted { item: notice(None, "warning", text.clone(), v) }), None); }
         }
         return;
     };
     let turn = v["turnId"].as_str().or_else(|| v["turn"]["id"].as_str());
+    if matches!(method, "item/started" | "item/completed") { note_children(m, p, id, turn, &v["item"]); }
     let limited = login_limit_reached(method, v);
     if limited { p.report_login_meter(None, m.thread_model(id).as_deref(), None); }
     let (was_retrying, settling, settled) = {
         let threads = m.threads();
         let Some(r) = threads.get(id).filter(|r| r.generation == p.generation) else {
             drop(threads);
+            if method == "serverRequest/resolved" && let Some(parent) = owning_thread(m, p, id) {
+                m.cancel_native(p, &v["requestId"], Some(&parent));
+                stop_if_retired(m, p);
+            }
             if method == "turn/started" { lock(&p.native_work).insert(id.to_owned()); }
             if matches!(method, "turn/completed" | "thread/closed") || method == "thread/status/changed"
                 && matches!(v["status"]["type"].as_str(), Some("idle" | "notLoaded" | "systemError")) {
                 lock(&p.native_work).remove(id);
                 stop_if_retired(m, p);
+            }
+            if let Some(link) = resolve_child_link(m, p, id) {
+                forward_child_notify(m, id, link, method, v);
             }
             return;
         };
@@ -1105,10 +1840,109 @@ fn notify(m: &HarnessManager, p: &Arc<Pipe>, method: &str, v: &Value) {
     }
     if method == "turn/completed" { stop_if_retired(m, p); }
 }
+fn legacy_file_changes_diff(changes_map: &Value) -> Option<String> {
+    let obj = changes_map.as_object()?;
+    let mut out = String::new();
+    for (path, change) in obj {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        match change["type"].as_str() {
+            Some("update") => {
+                if let Some(diff) = change["unified_diff"].as_str() {
+                    if !diff.starts_with("--- ") && !diff.starts_with("diff --git ") {
+                        let _ = writeln!(out, "--- a/{path}\n+++ b/{path}");
+                    }
+                    out.push_str(diff);
+                }
+            }
+            Some("add") => {
+                if let Some(content) = change["content"].as_str() { push_whole_file(&mut out, path, content, true); }
+            }
+            Some("delete") => {
+                if let Some(content) = change["content"].as_str() { push_whole_file(&mut out, path, content, false); }
+            }
+            _ => {}
+        }
+    }
+    (!out.trim().is_empty()).then_some(out)
+}
+
+/// One question for each field of the form an MCP server asks to fill in.
+fn form_questions(fields: &Value) -> Vec<UserInputQuestion> {
+    fields.as_object().into_iter().flatten().map(|(key, field)| {
+        let text = |k: &str| string(field, k).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| key.clone());
+        let several = field["type"] == "array";
+        let labels: Vec<&str> = if field["type"] == "boolean" { vec!["true", "false"] } else {
+            array(if several { &field["items"]["enum"] } else { &field["enum"] }).filter_map(Value::as_str).collect()
+        };
+        UserInputQuestion {
+            id: key.clone(), header: text("title"), question: text("description"), is_secret: false, multi_select: several,
+            options: labels.into_iter().map(|l| UserInputOption { label: l.into(), description: None }).collect(),
+        }
+    }).collect()
+}
+/// The answers in the types the form's schema asks for. One that does not fit its type is passed on as written, for the
+/// server to refuse, and an unanswered field is left out.
+fn form_content(fields: &Value, answers: &std::collections::BTreeMap<String, Vec<String>>) -> Value {
+    let mut content = json!({});
+    for (key, field) in fields.as_object().into_iter().flatten() {
+        let Some(given) = answers.get(key) else { continue };
+        let Some(first) = given.iter().find(|s| !s.trim().is_empty()) else { continue };
+        let typed = match field["type"].as_str() {
+            Some("boolean") => first.trim().parse::<bool>().ok().map(Value::from),
+            Some("integer") => first.trim().parse::<i64>().ok().map(Value::from),
+            Some("number") => serde_json::from_str::<serde_json::Number>(first.trim()).ok().map(Value::Number),
+            Some("array") => Some(json!(given)),
+            _ => None,
+        };
+        content[key.as_str()] = typed.unwrap_or_else(|| json!(first));
+    }
+    content
+}
+
+fn amendment_tokens(v: &Value) -> Vec<&str> {
+    match v {
+        Value::Array(arr) => arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).collect(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() { Vec::new() } else { vec![trimmed] }
+        }
+        Value::Object(obj) => [
+            "execpolicy_amendment",
+            "execpolicyAmendment",
+            "command",
+            "prefix",
+            "tokens",
+            "argv",
+            "rule",
+        ]
+        .into_iter()
+        .filter_map(|k| obj.get(k))
+        .map(amendment_tokens)
+        .find(|t| !t.is_empty())
+        .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+fn execpolicy_label(wire: &Value, proposed: Option<&Value>) -> String {
+    let mut tokens = amendment_tokens(&wire["acceptWithExecpolicyAmendment"]);
+    if tokens.is_empty() && let Some(p) = proposed {
+        tokens = amendment_tokens(p);
+    }
+    if tokens.is_empty() {
+        "Always allow command".into()
+    } else {
+        let prefix = clip(&tokens.join(" "), 60);
+        format!("Always allow `{prefix}`")
+    }
+}
+
 fn approval(m: &HarnessManager, p: &Arc<Pipe>, rpc_id: &Value, method: &str, v: &Value) {
+    let legacy_review = matches!(method, "execCommandApproval" | "applyPatchApproval");
     let kind = match method {
-        "item/commandExecution/requestApproval" => ApprovalKind::CommandExecution,
-        "item/fileChange/requestApproval" => ApprovalKind::FileChange,
+        "item/commandExecution/requestApproval" | "execCommandApproval" => ApprovalKind::CommandExecution,
+        "item/fileChange/requestApproval" | "applyPatchApproval" => ApprovalKind::FileChange,
         "item/permissions/requestApproval" => ApprovalKind::Permissions,
         "item/tool/requestUserInput" => ApprovalKind::UserInput,
         "mcpServer/elicitation/request" => ApprovalKind::McpElicitation,
@@ -1118,13 +1952,97 @@ fn approval(m: &HarnessManager, p: &Arc<Pipe>, rpc_id: &Value, method: &str, v: 
             return;
         }
     };
-    let thread = v["threadId"].as_str().unwrap_or_default();
-    let mut a = request(thread, string(v, "turnId"), Provider::Codex, kind, method);
-    (a.description, a.item_id, a.command, a.cwd) = (string(v, "reason"), string(v, "itemId"), string(v, "command"), string(v, "cwd"));
+    let asking = v["threadId"].as_str().or_else(|| v["conversationId"].as_str()).unwrap_or_default();
+    // A subagent asks under its own thread and turn, which no chat shows. Its parent's chat asks instead.
+    let parent = if m.threads().contains_key(asking) { None } else { owning_thread(m, p, asking) };
+    let thread = parent.as_deref().unwrap_or(asking);
+    let turn = if parent.is_none() { string(v, "turnId") } else {
+        m.threads().get(thread).and_then(|r| r.state.snapshot.thread.active_turn_id.clone())
+    };
+    let mut a = request(thread, turn, Provider::Codex, kind, method);
+    if v["suppressAlwaysAllowRule"].as_bool() == Some(true) || v["suppress_always_allow_rule"].as_bool() == Some(true) {
+        a.suppress_always_allow_rule = true;
+    }
+    let command = string(v, "command").or_else(|| {
+        v["command"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+    });
+    (a.description, a.item_id, a.command, a.cwd) = (
+        string(v, "reason"),
+        string(v, "itemId").or_else(|| string(v, "callId")),
+        command,
+        string(v, "cwd"),
+    );
     if kind == ApprovalKind::FileChange {
-        a.diff = m.threads().get(thread).and_then(|r| r.state.snapshot.items.iter().rev().find(|i| Some(&i.id) == a.item_id.as_ref()).and_then(|i| i.diff.clone()));
+        let sub_item_id = parent
+            .as_ref()
+            .and_then(|_| a.item_id.as_deref().map(|raw| format!("sub:{asking}:{raw}")));
+        a.diff = m
+            .threads()
+            .get(thread)
+            .and_then(|r| {
+                r.state
+                    .snapshot
+                    .items
+                    .iter()
+                    .rev()
+                    .find(|i| Some(&i.id) == a.item_id.as_ref() || Some(&i.id) == sub_item_id.as_ref())
+                    .and_then(|i| i.diff.clone())
+            })
+            .or_else(|| legacy_file_changes_diff(&v["fileChanges"]));
     }
     if v["kind"] == "humanCommand" { a.options.retain(|o| o.id != "accept_session"); }
+    let mut execpolicy_wire: Option<Value> = None;
+    if kind == ApprovalKind::CommandExecution && !legacy_review {
+        let available = v.get("availableDecisions").and_then(Value::as_array);
+        let proposed = v.get("proposedExecpolicyAmendment").filter(|x| !x.is_null());
+        execpolicy_wire = match available {
+            Some(list) => list
+                .iter()
+                .find(|e| e.as_object().is_some_and(|o| o.contains_key("acceptWithExecpolicyAmendment")))
+                .cloned(),
+            None => proposed
+                .filter(|amend| {
+                    amend.as_array().is_some_and(|arr| !arr.is_empty())
+                        || amend.as_object().is_some_and(|obj| !obj.is_empty())
+                })
+                .map(|amend| json!({"acceptWithExecpolicyAmendment": {"execpolicy_amendment": amend}})),
+        };
+        if let Some(list) = available && !list.is_empty() {
+            a.options.retain(|o| {
+                list.iter().any(|entry| {
+                    matches!(
+                        (o.id.as_str(), entry.as_str()),
+                        ("accept", Some("accept"))
+                            | ("accept_session", Some("acceptForSession" | "accept_session"))
+                            | ("decline", Some("decline"))
+                            | ("cancel", Some("cancel"))
+                    )
+                })
+            });
+        }
+        if let Some(ref wire) = execpolicy_wire && !a.suppress_always_allow_rule {
+            let label = execpolicy_label(wire, proposed);
+            let pos = a
+                .options
+                .iter()
+                .position(|o| matches!(o.id.as_str(), "decline" | "cancel"))
+                .unwrap_or(a.options.len());
+            a.options.insert(
+                pos,
+                ApprovalOption {
+                    id: "accept_execpolicy".into(),
+                    label,
+                    style: "secondary".into(),
+                },
+            );
+        }
+        if a.options.is_empty() {
+            a.options.push(ApprovalOption { id: "decline".into(), label: "decline".into(), style: "secondary".into() });
+        }
+    }
     match kind {
         ApprovalKind::Permissions => a.tool_input = v.get("permissions").cloned(),
         ApprovalKind::CommandExecution => a.tool_input = Some(v.clone()),
@@ -1134,13 +2052,21 @@ fn approval(m: &HarnessManager, p: &Arc<Pipe>, rpc_id: &Value, method: &str, v: 
         }
         _ => {}
     }
-    a.questions = array(&v["questions"]).filter_map(|q| Some(UserInputQuestion {
-        id: string(q, "id")?, header: string(q, "header")?, question: string(q, "question")?,
-        multi_select: false, is_secret: q["isSecret"].as_bool().unwrap_or(false),
-        options: serde_json::from_value(q["options"].clone()).unwrap_or_default(),
-    })).collect();
+    let fields = if kind == ApprovalKind::McpElicitation { v["requestedSchema"]["properties"].clone() } else { Value::Null };
+    a.questions = if fields.is_object() { form_questions(&fields) } else {
+        array(&v["questions"]).filter_map(|q| Some(UserInputQuestion {
+            id: string(q, "id")?, header: string(q, "header")?, question: string(q, "question")?,
+            multi_select: false, is_secret: q["isSecret"].as_bool().unwrap_or(false),
+            options: serde_json::from_value(q["options"].clone()).unwrap_or_default(),
+        })).collect()
+    };
     let (permissions, id, auto_res) = (v["permissions"].clone(), rpc_id.clone(), v["autoResolutionMs"].as_u64().map(Duration::from_millis));
-    m.approval(p, id.clone(), a, auto_res.unwrap_or(APPROVAL_TIMEOUT), move |d| {
+    m.approval(p, id.clone(), a, auto_res.unwrap_or(Duration::MAX), move |d| {
+        if d.as_ref().is_some_and(|r| r.decision == "accept_execpolicy")
+            && let Some(wire) = execpolicy_wire.clone()
+        {
+            return json!({"id":id,"result":{"decision":wire}});
+        }
         let decision = match d.as_ref().map(|r| r.decision.as_str()) {
             Some("accept") => "accept",
             Some("accept_session") => "acceptForSession",
@@ -1165,8 +2091,23 @@ fn approval(m: &HarnessManager, p: &Arc<Pipe>, rpc_id: &Value, method: &str, v: 
             }
             ApprovalKind::McpElicitation => {
                 let mut res = json!({"action":decision});
-                if accept { res["content"] = d.and_then(|r| r.updated_input).unwrap_or(Value::Null); }
+                if accept {
+                    let filled = |r: ApprovalResolution| {
+                        let answers = r.answers.filter(|_| fields.is_object());
+                        r.updated_input.or_else(|| Some(form_content(&fields, &answers?)))
+                    };
+                    res["content"] = d.and_then(filled).unwrap_or(Value::Null);
+                }
                 res
+            }
+            _ if legacy_review => {
+                let review = match decision {
+                    "accept" => "approved",
+                    "acceptForSession" => "approved_for_session",
+                    "cancel" => "abort",
+                    _ => "denied",
+                };
+                json!({"decision":review})
             }
             _ => json!({"decision":decision}),
         };
@@ -1201,7 +2142,8 @@ mod tests {
             active_turn_id: None, settings: ProviderSettings::Codex(settings), pending_approval_count: 0,
             epoch: m.inner.epoch.clone(), last_seq: 0, last_completed_seq: None, updated_at: now(),
             model: None, last_error: None, remote_shared: true, api_credit_route: None, parent_thread_id: None,
-            interrupted_reason: None, cli_sessions: vec![],
+            interrupted_reason: None, native_synced_at: None, native_synced_message_count: None,
+            detached_from_native: false, cli_sessions: vec![],
         }, String::new()).unwrap();
         id
     }
@@ -1283,8 +2225,19 @@ while IFS= read -r line; do
         continue
       fi
       r='{{"model":"plain","thread":{{"id":"fresh"}}}}' ;;
-    *'"thread/resume"'*) r='{{"thread":{{"id":"native"}}}}' ;;
+    *'"thread/resume"'*)
+      if [ -f "$root/resume-error" ]; then
+        printf '{{"id":%s,"error":{{"message":"%s"}}}}\n' "$id" "$(cat "$root/resume-error")"
+        continue
+      fi
+      r='{{"thread":{{"id":"native"}}}}' ;;
     *'"thread/fork"'*) r='{{"thread":{{"id":"side"}}}}' ;;
+    *'"skills/list"'*)
+      if [ -f "$root/skills" ]; then
+        IFS= read -r r < "$root/skills"
+      else
+        r='{{}}'
+      fi ;;
     *'"turn/start"'*)
       cat "$root/echo" 2>/dev/null
       [ -f "$root/refuse" ] && printf '{{"id":%s,"error":{{"codexErrorInfo":"usageLimitExceeded"}}}}\n' "$id" && continue
@@ -1343,6 +2296,65 @@ done
             Payload::TurnCompleted { turn_id, status, error } => Some((turn_id.clone(), status.clone(), error.clone())),
             _ => None,
         }).collect()
+    }
+
+    #[tokio::test]
+    async fn missing_rollout_recovers_completed_chat_once_and_keeps_the_same_row() {
+        let f = FakeCodex::new();
+        let id = open_thread(&f.m, Default::default());
+        f.m.threads_mut().get_mut(&id).unwrap().ready = true;
+        f.m.publish_event(&id, Some("old"), HarnessManager::steer_item("old", "previous request"));
+        f.m.modify_summary(&id, |t| t.last_completed_seq = Some(1));
+        let error = f.dir.join("resume-error");
+        std::fs::write(&error, "rpc_timeout").unwrap();
+        assert_eq!(f.m.send_turn(&id, "new request", None, "timeout").await.unwrap_err(), "rpc_timeout");
+        assert!(f.sent("thread/start").is_empty());
+        assert_eq!(f.m.native_id(&id).as_ref(), Some(&id));
+        std::fs::write(error, format!("no rollout found for thread id {id}")).unwrap();
+        f.m.send_turn(&id, "new request", None, "send").await.unwrap();
+        assert_eq!(f.sent("thread/start").len(), 1);
+        let sent = f.sent("turn/start");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["threadId"], "fresh");
+        let text = sent[0]["input"][0]["text"].as_str().unwrap();
+        assert!(text.contains("previous request") && text.ends_with("new request"));
+        assert_eq!(f.m.summary(&id).unwrap().native_resume_id.as_deref(), Some("fresh"));
+        assert_eq!(f.m.list_threads().len(), 1);
+        assert!(f.m.threads()[&id].preamble.is_none());
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn switched_codex_keeps_its_native_route_while_steering() {
+        let f = FakeCodex::new();
+        let id = open_thread(&f.m, Default::default());
+        f.m.threads_mut().get_mut(&id).unwrap().ready = true;
+        f.m.modify_summary(&id, |t| {
+            t.native_resume_id = Some("native".into());
+            t.native_synced_at = Some("2026-01-01T00:00:00Z".into());
+            t.native_synced_message_count = Some(1);
+        });
+        f.m.send_turn(&id, "first", None, "send").await.unwrap();
+        for active in [true, false] {
+            let disk = ObservedNativeSession {
+                provider: Provider::Codex, id: "rollout".into(), resume_id: Some("native".into()),
+                updated_at: Utc::now(), message_count: 6, active,
+            };
+            assert_eq!(f.m.reconcile_external_sessions(&[disk]).await, 0);
+            assert!(f.m.running_native_session(Provider::Codex, "rollout", Some("native")));
+        }
+        assert!(!f.m.summary(&id).unwrap().detached_from_native);
+        let reopen = f.m.create_thread(Provider::Codex, Some(f.dir.to_string_lossy().into_owned()),
+            Some("native".into()), None, None, "reopen").await;
+        assert_eq!(reopen.unwrap_err(), "thread_already_open");
+        assert_eq!(f.sent("thread/resume").len(), 1);
+        f.m.steer_turn(&id, "started", "more", "follow-up").await.unwrap();
+        let sent = f.sent("turn/steer");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["threadId"], "native");
+        assert_eq!(sent[0]["expectedTurnId"], "started");
+        assert_eq!(f.sent("turn/start").len(), 1);
+        f.m.shutdown().await;
     }
 
     #[tokio::test]
@@ -1454,6 +2466,94 @@ done
         }));
         let a = &f.m.get_snapshot(&id).unwrap().pending_approvals[0];
         assert_eq!((a.tool_name.as_deref(), a.description.as_deref()), (Some("calendar"), Some("Sign in to go on\nhttps://example.com/in")));
+        f.m.shutdown().await;
+    }
+
+    /// What nocap answered to the request `id`.
+    async fn answer_to(f: &FakeCodex, id: i64) -> Value {
+        for _ in 0..200 {
+            let wire = std::fs::read_to_string(f.dir.join("wire")).unwrap_or_default();
+            let sent = wire.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["id"] == id && v.get("result").is_some());
+            if let Some(v) = sent { return v["result"].clone(); }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no answer to {id}");
+    }
+
+    #[tokio::test]
+    async fn an_mcp_form_is_asked_as_questions_and_answered_in_its_types() {
+        let f = FakeCodex::new();
+        let (p, id) = f.thread(Default::default()).await;
+        approval(&f.m, &p, &json!(701), "mcpServer/elicitation/request", &json!({
+            "threadId":id,"serverName":"calendar","mode":"form","message":"Book it","requestedSchema":{"type":"object","properties":{
+                "who":{"type":"string","title":"Name","description":"Who comes?"},
+                "size":{"type":"string","enum":["small","large"]},
+                "sure":{"type":"boolean"}, "seats":{"type":"integer"}, "price":{"type":"number"}, "note":{"type":"string"},
+            }},
+        }));
+        let a = f.m.get_snapshot(&id).unwrap().pending_approvals[0].clone();
+        let question = |key: &str| a.questions.iter().find(|q| q.id == key).unwrap();
+        let labels = |key: &str| question(key).options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>();
+        assert_eq!((a.questions.len(), question("who").header.as_str(), question("who").question.as_str()), (6, "Name", "Who comes?"));
+        assert_eq!((question("size").header.as_str(), labels("size"), labels("sure"), labels("seats")), ("size", vec!["small", "large"], vec!["true", "false"], vec![]));
+        let answers = [("who", "Alex"), ("size", "large"), ("sure", "true"), ("seats", "3"), ("price", "2.5"), ("note", " ")];
+        f.m.resolve_approval(&a.approval_id, ApprovalResolution {
+            decision: "accept".into(), revision: Some(a.revision), updated_input: None,
+            answers: Some(answers.into_iter().map(|(k, v)| (k.to_owned(), vec![v.to_owned()])).collect()),
+        }).unwrap();
+        assert_eq!(answer_to(&f, 701).await, json!({"action":"accept","content":{"who":"Alex","size":"large","sure":true,"seats":3,"price":2.5}}));
+        let odd = form_content(&json!({"n":{"type":"integer"},"tags":{"type":"array"}}), &[("n".into(), vec!["many".into()]), ("tags".into(), vec!["a".into(), "b".into()])].into());
+        assert_eq!(odd, json!({"n":"many","tags":["a","b"]}));
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_subagent_asks_for_approval_in_the_chat_it_works_for() {
+        let f = FakeCodex::new();
+        let (p, id) = f.thread(Default::default()).await;
+        let send = |method: &str, v: Value| notify(&f.m, &p, method, &v);
+        send("turn/started", json!({"threadId":id,"turn":{"id":"main"}}));
+        send("item/started", json!({"threadId":id,"turnId":"main","item":{"type":"collabAgentToolCall","id":"c","tool":"spawnAgent","receiverThreadIds":["kid","twin"]}}));
+        send("item/completed", json!({"threadId":id,"turnId":"main","item":{"type":"subAgentActivity","id":"s","kind":"started","agentThreadId":"worker"}}));
+        send("item/started", json!({"threadId":"kid","turnId":"k","item":{"type":"collabAgentToolCall","id":"g","receiverThreadIds":["grandkid"]}}));
+        send("thread/started", json!({"thread":{"id":"spawned","source":{"subAgent":{"parentThreadId":id}}}}));
+        send("thread/started", json!({"thread":{"id":"spawned2","source":{"subAgent":{"thread_spawn":{"parent_thread_id":id,"depth":1}}}}}));
+        send("thread/started", json!({"thread":{"id":"stranger","source":{"subAgent":{"parentThreadId":"unknown"}}}}));
+        let pending = || f.m.get_snapshot(&id).unwrap().pending_approvals;
+        for (n, child) in ["kid", "twin", "worker", "grandkid", "spawned", "spawned2"].into_iter().enumerate() {
+            let rpc = json!(800 + n);
+            approval(&f.m, &p, &rpc, "item/commandExecution/requestApproval", &json!({"threadId":child,"turnId":"of-child","command":"ls"}));
+            let open = pending();
+            assert_eq!(open.len(), 1, "{child}");
+            assert_eq!((open[0].thread_id.as_str(), open[0].turn_id.as_deref(), open[0].command.as_deref()), (id.as_str(), Some("main"), Some("ls")));
+            send("serverRequest/resolved", json!({"threadId":child,"requestId":rpc}));
+            assert!(pending().is_empty(), "{child}");
+        }
+        approval(&f.m, &p, &json!(820), "item/commandExecution/requestApproval", &json!({"threadId":"kid","turnId":"of-child","command":"ls"}));
+        let a = pending().remove(0);
+        f.m.resolve_approval(&a.approval_id, ApprovalResolution { decision: "accept".into(), revision: Some(a.revision), answers: None, updated_input: None }).unwrap();
+        assert_eq!(answer_to(&f, 820).await, json!({"decision":"accept"}));
+        approval(&f.m, &p, &json!(821), "item/commandExecution/requestApproval", &json!({"threadId":"stranger","command":"ls"}));
+        assert!(pending().is_empty());
+        assert_eq!(answer_to(&f, 821).await, json!({"decision":"decline"}));
+
+        for n in 0..MAX_CHILD_THREADS + 8 { note_child(&f.m, &format!("n{n}"), &id); }
+        assert_eq!(lock(&f.m.inner.codex.child_threads).len(), MAX_CHILD_THREADS);
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_mcp_server_that_fails_to_start_is_reported_in_every_chat_it_serves() {
+        let f = FakeCodex::new();
+        let (p, id) = f.thread(Default::default()).await;
+        let elsewhere = open_thread(&f.m, Default::default());
+        let method = "mcpServer/startupStatus/updated";
+        notify(&f.m, &p, method, &json!({"name":"github","status":"ready","error":null}));
+        notify(&f.m, &p, method, &json!({"name":"github","status":"failed","error":"no such file"}));
+        let items = f.m.get_snapshot(&id).unwrap().items;
+        assert_eq!(items.iter().map(|i| (i.title.as_deref(), i.text.as_str())).collect::<Vec<_>>(), [(Some("warning"), "MCP server github failed to start: no such file")]);
+        assert!(f.m.get_snapshot(&elsewhere).unwrap().items.is_empty());
+        assert_eq!(upserted(method, json!({"threadId":"t","name":"x","status":"failed","error":null}), none).text, "MCP server x failed to start");
         f.m.shutdown().await;
     }
 
@@ -2093,6 +3193,27 @@ done
     }
 
     #[test]
+    fn changes_turn_the_plain_content_of_a_whole_file_into_a_patch() {
+        let one = |kind: &str, diff: &str| changes(&json!([{"path":"src/n.rs","kind":{"type":kind},"diff":diff}]));
+        assert_eq!(one("add", "fn a() {}\n\n+ b\n"), "--- /dev/null\n+++ b/src/n.rs\n@@ -0,0 +1,3 @@\n+fn a() {}\n+\n++ b\n");
+        assert_eq!(one("delete", "- item\n- other"), "--- a/src/n.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-- item\n-- other\n");
+        assert_eq!(one("add", ""), "--- /dev/null\n+++ b/src/n.rs\n");
+        assert_eq!((one("add", "@@ -0,0 +1 @@\n+x"), one("update", "plain")), ("@@ -0,0 +1 @@\n+x".into(), "plain".into()));
+        assert_eq!(changes(&json!([{"path":"a","type":"delete","diff":"x\n"},{"path":"b","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-a\n+b"}])),
+            "--- a/a\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-x\n--- b\n+++ b\n@@ -1 +1 @@\n-a\n+b");
+    }
+
+    #[test]
+    fn subagents_without_a_message_all_show_their_status() {
+        let text = subagent_text(&json!({"prompt":"Go","agentsStates":{"a":{"status":"running"},"b":{"status":"completed","message":null}}}));
+        assert_eq!(text, "Go\n\na: running\n\nb: completed");
+        for (kind, status) in [("started", Some("inProgress")), ("running", Some("inProgress")), ("failed", Some("failed")), ("error", Some("failed")), ("interacted", None)] {
+            let it = native_item(&json!({"type":"subAgentActivity","id":"s","kind":kind,"agentThreadId":"t"}), None).unwrap();
+            assert_eq!(it.status.as_deref(), status, "{kind}");
+        }
+    }
+
+    #[test]
     fn notifications_that_used_to_be_dropped_are_parsed() {
         assert_eq!(event("error", json!({"threadId":"t","turnId":"turn","willRetry":false,"error":{"message":"usage limit reached","codexErrorInfo":null}}), none),
             Payload::Error { code: "codex_error".into(), message: "usage limit reached".into() });
@@ -2369,5 +3490,361 @@ done
         assert_eq!((card.kind, card.text.as_str()), (ChatItemKind::Error, "usage limit reached"));
         apply(&m, &id, Some("turn"), Update::Event(Payload::TextDelta { item_id: "msg".into(), delta: "!".into() }));
         assert_eq!(last_error().as_deref(), Some("codex_error: usage limit reached"));
+    }
+
+    #[test]
+    fn subagent_activity_hook_warnings_guardian_and_legacy_patch_diffs_render() {
+        let collab = upserted(
+            "item/completed",
+            json!({
+                "item": {
+                    "id": "sub-1",
+                    "type": "collabAgentToolCall",
+                    "tool": "spawnAgent",
+                    "prompt": "Audit auth routes",
+                    "status": "completed",
+                    "agentsStates": { "worker-a": { "status": "completed", "message": "No auth leaks" } }
+                }
+            }),
+            none,
+        );
+        assert_eq!(collab.kind, ChatItemKind::Subagent);
+        assert_eq!(collab.tool_name.as_deref(), Some("spawnAgent"));
+        assert!(collab.text.contains("Audit auth routes") && collab.text.contains("No auth leaks"));
+
+        let activity = upserted(
+            "item/started",
+            json!({
+                "item": {
+                    "id": "act-1",
+                    "type": "subAgentActivity",
+                    "agentPath": "researcher",
+                    "agentThreadId": "t-sub",
+                    "kind": "explore",
+                    "model": "gpt-5.4"
+                }
+            }),
+            none,
+        );
+        assert_eq!((activity.kind, activity.title.as_deref(), activity.tool_name.as_deref()), (ChatItemKind::Subagent, Some("researcher"), Some("explore")));
+        assert!(activity.text.contains("gpt-5.4"));
+
+        assert!(upd("hook/completed", &json!({"run": {"eventName": "preToolUse", "status": "completed", "entries": []}}), Some("turn"), none).is_none());
+        let blocked = upserted(
+            "hook/completed",
+            json!({"run": {"eventName": "preToolUse", "status": "blocked", "entries": [{"kind": "stop", "text": "Blocked rm -rf"}]}}),
+            none,
+        );
+        assert_eq!(blocked.title.as_deref(), Some("warning"));
+        assert!(blocked.text.contains("Blocked rm -rf"));
+
+        let guardian = upserted("guardianWarning", json!({"message": "Network access flagged"}), none);
+        assert_eq!((guardian.title.as_deref(), guardian.text.as_str()), (Some("warning"), "Network access flagged"));
+
+        let diff = legacy_file_changes_diff(&json!({"src/lib.rs": {"type": "add", "content": "pub fn ok() {}\n"}})).unwrap();
+        assert!(diff.contains("+++ b/src/lib.rs") && diff.contains("+pub fn ok() {}"));
+    }
+
+    #[tokio::test]
+    async fn live_child_thread_subagent_streaming_reparents_early_deltas_and_isolates_child_lifecycle() {
+        let f = FakeCodex::new();
+        let (p, id) = f.thread(Default::default()).await;
+        let mut events = f.m.subscribe_thread(&id).unwrap();
+        let send = |method: &str, v: Value| notify(&f.m, &p, method, &v);
+
+        send("turn/started", json!({"threadId": id, "turn": {"id": "main-turn"}}));
+        send("thread/started", json!({"thread": {"id": "kid-1", "source": {"subAgent": {"threadSpawn": {"parentThreadId": id}}}}}));
+        send("thread/started", json!({"thread": {"id": "kid-2", "source": {"sub_agent": {"parent_thread_id": id}}}}));
+        send("thread/started", json!({"thread": {"id": "kid-3", "parent_thread_id": id}}));
+        send("thread/started", json!({"thread": {"id": "kid-4"}, "parent_thread_id": id}));
+        for child in ["kid-1", "kid-2", "kid-3", "kid-4"] {
+            assert_eq!(owning_thread(&f.m, &p, child).as_deref(), Some(id.as_str()), "{child}");
+        }
+
+        // Child turn/started tracks native_work without overwriting parent's active turn, and child userMessage is dropped.
+        send("turn/started", json!({"threadId": "kid-1", "turn": {"id": "kid-turn"}}));
+        assert!(lock(&p.native_work).contains("kid-1"));
+        assert_eq!(f.m.get_snapshot(&id).unwrap().thread.active_turn_id.as_deref(), Some("main-turn"));
+        send("item/completed", json!({"threadId": "kid-1", "turnId": "kid-turn", "item": {"id": "u-sub", "type": "userMessage", "content": [{"type": "text", "text": "subagent prompt"}]}}));
+        assert!(f.m.get_snapshot(&id).unwrap().items.is_empty());
+
+        // Early child deltas before collabAgentToolCall get placeholder parent_tool_use_id and O(1) subsequent deltas.
+        send("item/agentMessage/delta", json!({"threadId": "kid-1", "turnId": "kid-turn", "itemId": "m1", "delta": "Hel"}));
+        send("item/agentMessage/delta", json!({"threadId": "kid-1", "turnId": "kid-turn", "itemId": "m1", "delta": "lo"}));
+        send("item/reasoning/summaryTextDelta", json!({"threadId": "kid-1", "turnId": "kid-turn", "itemId": "r1", "delta": "Think"}));
+        send("item/reasoning/textDelta", json!({"threadId": "kid-1", "turnId": "kid-turn", "itemId": "r1", "delta": "ing"}));
+        send("item/commandExecution/outputDelta", json!({"threadId": "kid-1", "turnId": "kid-turn", "itemId": "c1", "delta": "ok\n"}));
+
+        let early = f.m.get_snapshot(&id).unwrap().items;
+        assert_eq!(early.len(), 3);
+        let m1 = early.iter().find(|i| i.id == "sub:kid-1:m1").unwrap();
+        assert_eq!(
+            (m1.kind, m1.role, m1.text.as_str(), m1.status.as_deref(), m1.parent_tool_use_id.as_deref(), m1.turn_id.as_deref(), &m1.metadata["agent_id"]),
+            (ChatItemKind::Message, ChatRole::Assistant, "Hello", Some("inProgress"), Some("codex-sub:kid-1"), Some("main-turn"), &json!("kid-1"))
+        );
+        let r1 = early.iter().find(|i| i.id == "sub:kid-1:r1").unwrap();
+        assert_eq!((r1.kind, r1.text.as_str(), r1.parent_tool_use_id.as_deref()), (ChatItemKind::Reasoning, "Thinking", Some("codex-sub:kid-1")));
+        let c1 = early.iter().find(|i| i.id == "sub:kid-1:c1").unwrap();
+        assert_eq!((c1.kind, c1.role, c1.text.as_str(), c1.parent_tool_use_id.as_deref()), (ChatItemKind::Command, ChatRole::Tool, "ok\n", Some("codex-sub:kid-1")));
+
+        let recorded: Vec<Payload> = std::iter::from_fn(|| events.try_recv().ok()).map(|e| e.payload).collect();
+        assert!(recorded.iter().any(|p| matches!(p, Payload::TextDelta { item_id, delta } if item_id == "sub:kid-1:m1" && delta == "lo")));
+        assert!(recorded.iter().any(|p| matches!(p, Payload::ReasoningDelta { item_id, delta } if item_id == "sub:kid-1:r1" && delta == "ing")));
+
+        // collabAgentToolCall binds newThreadId, receiverThreadId, and agentsStates keys, and re-parents early items.
+        send("item/started", json!({
+            "threadId": id,
+            "turnId": "main-turn",
+            "item": {
+                "id": "collab-1",
+                "type": "collabAgentToolCall",
+                "tool": "spawnAgent",
+                "newThreadId": "kid-1",
+                "receiverThreadId": "kid-5",
+                "agentsStates": { "kid-6": { "status": "running" } }
+            }
+        }));
+        send("item/completed", json!({"threadId": "kid-5", "turnId": "t5", "item": {"id": "m5", "type": "agentMessage", "text": "from 5"}}));
+        send("item/completed", json!({"threadId": "kid-6", "turnId": "t6", "item": {"id": "m6", "type": "agentMessage", "text": "from 6"}}));
+
+        let snap = f.m.get_snapshot(&id).unwrap();
+        for sub_id in ["sub:kid-1:m1", "sub:kid-1:r1", "sub:kid-1:c1", "sub:kid-5:m5", "sub:kid-6:m6"] {
+            let it = snap.items.iter().find(|i| i.id == sub_id).unwrap();
+            assert_eq!(it.parent_tool_use_id.as_deref(), Some("collab-1"), "{sub_id}");
+        }
+        assert_eq!(message_items(&snap.items).count(), 0, "subagent messages never enter handover");
+
+        // Child turn/completed and thread/status/changed release native_work without completing parent's turn.
+        send("turn/completed", json!({"threadId": "kid-1", "turn": {"id": "kid-turn", "status": "completed"}}));
+        send("thread/status/changed", json!({"threadId": "kid-1", "status": {"type": "idle"}}));
+        assert!(!lock(&p.native_work).contains("kid-1"));
+        assert_eq!(f.m.get_snapshot(&id).unwrap().thread.active_turn_id.as_deref(), Some("main-turn"));
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn params_and_start_omit_approvals_reviewer_when_unset_and_preserve_workspace_write_sandbox() {
+        assert_eq!(params(Some("/w"), &CodexSettings::default()), json!({"cwd": "/w"}));
+        let with_pol = CodexSettings { approval_policy: Some("on-request".into()), ..Default::default() };
+        assert_eq!(params(Some("/w"), &with_pol), json!({"cwd": "/w", "approvalPolicy": "on-request", "approvalsReviewer": "user"}));
+
+        let f = FakeCodex::new();
+        let (p, id) = f.thread(CodexSettings::default()).await;
+        f.m.modify_summary(&id, |t| t.native_resume_id = Some("native".into()));
+
+        let full_sb = json!({"type": "workspaceWrite", "writableRoots": ["/extra"], "networkAccess": true});
+        std::fs::write(
+            f.dir.join("defaults"),
+            format!("\"result\":{}\n", json!({
+                "thread": {"id": "ephem-1"},
+                "model": "m",
+                "approvalPolicy": "untrusted",
+                "approvalsReviewer": "guardian",
+                "sandbox": full_sb,
+            })),
+        )
+        .unwrap();
+
+        let ws_write = CodexSettings { sandbox_mode: Some("workspace-write".into()), ..Default::default() };
+        start(&f.m, &p, &id, json!([]), Some("/w"), &ws_write, &CodexSettings::default()).await.unwrap();
+        assert_eq!(f.sent("thread/start").pop().unwrap(), json!({"ephemeral": true, "cwd": "/w", "sandbox": "workspace-write"}));
+        let sent_turn = f.sent("turn/start").pop().unwrap();
+        assert_eq!(sent_turn["sandboxPolicy"], full_sb);
+        assert!(sent_turn.get("approvalsReviewer").is_none());
+
+        // Resetting approval_policy copies approvalsReviewer when defaults provides a string.
+        start(&f.m, &p, &id, json!([]), Some("/w"), &CodexSettings::default(), &with_pol).await.unwrap();
+        let reset_with_rev = f.sent("turn/start").pop().unwrap();
+        assert_eq!((&reset_with_rev["approvalPolicy"], &reset_with_rev["approvalsReviewer"]), (&json!("untrusted"), &json!("guardian")));
+
+        // Minimal mock returning readOnly and no approvalsReviewer falls back cleanly.
+        std::fs::write(
+            f.dir.join("defaults"),
+            format!("\"result\":{}\n", json!({
+                "thread": {"id": "ephem-2"},
+                "model": "m",
+                "approvalPolicy": "on-request",
+                "sandbox": {"type": "readOnly"},
+            })),
+        )
+        .unwrap();
+        start(&f.m, &p, &id, json!([]), Some("/w"), &CodexSettings::default(), &with_pol).await.unwrap();
+        let reset_no_rev = f.sent("turn/start").pop().unwrap();
+        assert_eq!(reset_no_rev["approvalPolicy"], "on-request");
+        assert!(reset_no_rev.get("approvalsReviewer").is_none());
+
+        start(&f.m, &p, &id, json!([]), Some("/w"), &ws_write, &CodexSettings::default()).await.unwrap();
+        assert_eq!(f.sent("turn/start").pop().unwrap()["sandboxPolicy"], json!({"type": "workspaceWrite"}));
+        f.m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn command_approvals_support_available_decisions_and_execpolicy_amendments() {
+        let f = FakeCodex::new();
+        let (p, id) = f.thread(Default::default()).await;
+
+        let wire_amend = json!({"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["cargo", "test"]}});
+        approval(
+            &f.m,
+            &p,
+            &json!(901),
+            "item/commandExecution/requestApproval",
+            &json!({
+                "threadId": id,
+                "command": "cargo test --all",
+                "availableDecisions": ["accept", wire_amend, "decline"],
+            }),
+        );
+        let a1 = f.m.get_snapshot(&id).unwrap().pending_approvals.remove(0);
+        assert_eq!(a1.options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["accept", "accept_execpolicy", "decline"]);
+        assert_eq!(a1.options[1].label, "Always allow `cargo test`");
+        f.m.resolve_approval(
+            &a1.approval_id,
+            ApprovalResolution { decision: "accept_execpolicy".into(), revision: Some(a1.revision), answers: None, updated_input: None },
+        )
+        .unwrap();
+        assert_eq!(answer_to(&f, 901).await, json!({"decision": wire_amend}));
+
+        approval(
+            &f.m,
+            &p,
+            &json!(902),
+            "item/commandExecution/requestApproval",
+            &json!({
+                "threadId": id,
+                "command": "git status -sb",
+                "proposedExecpolicyAmendment": ["git", "status"],
+            }),
+        );
+        let a2 = f.m.get_snapshot(&id).unwrap().pending_approvals.remove(0);
+        assert_eq!(
+            a2.options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+            ["accept", "accept_session", "accept_execpolicy", "decline", "cancel"]
+        );
+        assert_eq!(a2.options[2].label, "Always allow `git status`");
+        f.m.resolve_approval(
+            &a2.approval_id,
+            ApprovalResolution { decision: "accept_execpolicy".into(), revision: Some(a2.revision), answers: None, updated_input: None },
+        )
+        .unwrap();
+        assert_eq!(
+            answer_to(&f, 902).await,
+            json!({"decision": {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["git", "status"]}}})
+        );
+
+        approval(
+            &f.m,
+            &p,
+            &json!(903),
+            "item/commandExecution/requestApproval",
+            &json!({
+                "threadId": id,
+                "command": "rm -rf tmp",
+                "suppressAlwaysAllowRule": true,
+                "proposedExecpolicyAmendment": ["rm", "-rf"],
+            }),
+        );
+        let a3 = f.m.get_snapshot(&id).unwrap().pending_approvals.remove(0);
+        assert!(!a3.options.iter().any(|o| o.id == "accept_execpolicy"));
+        f.m.resolve_approval(
+            &a3.approval_id,
+            ApprovalResolution { decision: "decline".into(), revision: Some(a3.revision), answers: None, updated_input: None },
+        )
+        .unwrap();
+        assert_eq!(answer_to(&f, 903).await, json!({"decision": "decline"}));
+        f.m.shutdown().await;
+    }
+
+    #[test]
+    fn native_item_formats_image_view_and_image_generation() {
+        let iv = native_item(&json!({"type": "imageView", "id": "iv-1", "path": "/tmp/a.png"}), Some("t1")).unwrap();
+        assert_eq!(
+            (iv.kind, iv.text.as_str(), iv.title.as_deref(), iv.tool_name.as_deref()),
+            (ChatItemKind::Artifact, "/tmp/a.png", Some("Viewed image"), Some("image_view"))
+        );
+
+        let started = native_item(&json!({"type": "imageGeneration", "id": "ig-1", "status": "inProgress"}), Some("t1")).unwrap();
+        assert_eq!(
+            (started.kind, started.role, started.title.as_deref(), started.tool_name.as_deref(), started.status.as_deref(), started.text.as_str()),
+            (ChatItemKind::ToolCall, ChatRole::Tool, Some("Image generation"), Some("image_generation"), Some("inProgress"), "")
+        );
+
+        let big = "A".repeat(5000);
+        let done = native_item(
+            &json!({
+                "type": "imageGeneration",
+                "id": "ig-1",
+                "status": "completed",
+                "revisedPrompt": "A neon skyline",
+                "savedPath": "/tmp/skyline.png",
+                "result": big,
+            }),
+            Some("t1"),
+        )
+        .unwrap();
+        assert_eq!(done.text, "A neon skyline\n\nSaved to: /tmp/skyline.png");
+        assert_eq!(done.metadata["result"], "<5000 bytes>");
+
+        let failed = native_item(
+            &json!({
+                "type": "imageGeneration",
+                "id": "ig-2",
+                "status": "failed",
+                "result": "AAAA",
+                "error": {"message": "generation failed"},
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!((failed.text.as_str(), failed.metadata["result"].as_str()), ("generation failed", Some("AAAA")));
+    }
+
+    #[tokio::test]
+    async fn live_skills_cache_records_mentions_refreshes_only_with_cwd_and_clears_on_retire() {
+        let f = FakeCodex::new();
+        let cwd = f.dir.display().to_string();
+        std::fs::write(
+            f.dir.join("skills"),
+            format!(
+                "{}\n",
+                json!({
+                    "data": [{
+                        "cwd": cwd,
+                        "skills": [
+                            {"name": "deploy", "shortDescription": "Ship release", "path": "/s/deploy/SKILL.md", "enabled": true},
+                            {"name": "legacy", "description": "Old flow", "path": "/s/legacy/SKILL.md", "enabled": false},
+                        ]
+                    }]
+                })
+            ),
+        )
+        .unwrap();
+
+        f.m.inner.codex.refresh_live_skills(Some(&cwd)).await;
+        assert_eq!(f.spawned(), 0, "refresh never spawns an app-server");
+        assert!(f.m.inner.codex.cached_live_commands(Some(&cwd)).0.is_empty());
+
+        probe(&f.m).await;
+        assert!(f.sent("skills/list").is_empty(), "probe never sends skills/list without cwd");
+        f.m.inner.codex.refresh_live_skills(None).await;
+        assert!(f.sent("skills/list").is_empty(), "refresh without cwd sends nothing");
+
+        let p = f.m.inner.codex.connection(&f.m).await.unwrap();
+        let used = mentioned_skills(&p, Some(&cwd), "please $deploy now").await;
+        assert_eq!(used, [("deploy".into(), "/s/deploy/SKILL.md".into())]);
+        let (enabled, disabled) = f.m.inner.codex.cached_live_commands(Some(&cwd));
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(
+            (enabled[0].name.as_str(), enabled[0].description.as_str(), enabled[0].source.as_str(), enabled[0].trigger.as_str(), enabled[0].argument_hint.as_deref()),
+            ("deploy", "Ship release", "skill", "$", None)
+        );
+        assert_eq!(disabled, HashSet::from(["legacy".to_owned()]));
+
+        f.m.reset_codex_runtime().await;
+        assert_eq!(f.m.inner.codex.cached_live_commands(Some(&cwd)), (Vec::new(), HashSet::new()));
+        f.m.inner.codex.connection(&f.m).await.unwrap();
+        f.m.inner.codex.refresh_live_skills(Some(&cwd)).await;
+        assert_eq!(f.m.inner.codex.cached_live_commands(Some(&cwd)).0.len(), 1);
+        f.m.shutdown().await;
     }
 }

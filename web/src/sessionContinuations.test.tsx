@@ -19,7 +19,7 @@ import SessionsView, { sidePanelAfter } from './components/SessionsView';
 import ApprovalCard from './components/studio/ApprovalCard';
 import { MessageAttachments } from './components/studio/ChatItemRenderer';
 import { composerAttachments, type ComposedTurn } from './components/studio/ComposerExtras';
-import { enqueueTurn, queueBaseline, readQueues, removeQueued, restoreDrafts } from './components/studio/promptQueue';
+import { enqueueTurn, queueBaseline, queueCanSteer, readQueues, removeQueued, restoreDrafts } from './components/studio/promptQueue';
 import SideChatPanel from './components/studio/SideChatPanel';
 import * as harnessStream from './components/studio/useHarnessStream';
 import type { ChatItem, HarnessThreadSummary, ProviderSettings, PublicAccount, SessionSummary } from './types';
@@ -105,7 +105,7 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
         onToast: noop, onActivateClaude: noop, onActivateCodex: noop, onActivateAntigravity: noop, onNavigated: noop, onOpenRelay: noop, onOpenPairing: noop });
       side = find(view, 'mainTitle')?.props;
       diffDrafts = find(view, 'onCommentLine')?.props.drafts;
-      search = find(view, 'aria-label', 'Search chats and prompts')?.props;
+      search = find(view, 'aria-label', 'Search sessions')?.props;
       retry = find(view, 'children', 'Retry')?.props.onClick;
       open = session => find(view, 'onOpenSplit')!.props.onOpen({ key: session.provider + ':' + session.id, session });
       const pane = find(view, 'paneKey');
@@ -1169,8 +1169,8 @@ test('a line comment survives leaving and reopening Sessions in the same window'
     await render().main.chrome.runCommand('diff');
     const drafts = render().diffDrafts;
     const panel = DiffPanel({ threadKey: archive, drafts, diff: '--- a/a.ts\n+++ b/a.ts\n@@ -0,0 +1 @@\n+value', ko: false, onClose() {}, onCommentLine() {} });
-    const inspector = panel.props.children;
-    const file = find(capturePanel(() => inspector.type(inspector.props))().view, 'section')!;
+    const inspector = find(panel, 'titleId', 'turn-diff-panel-title')!;
+    const file = find(capturePanel(() => (inspector.type as (props: any) => React.ReactElement)(inspector.props))().view, 'section')!;
     const rows = capturePanel(() => (file.type as React.MemoExoticComponent<any>).type(file.props));
     return { drafts, rows };
   };
@@ -1358,7 +1358,7 @@ test('an existing process can be stopped or answered while a fresh CLI probe is 
   const hook = spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({ ...real(...args), threads: [open], snapshotsById, capabilities: [{ provider: 'claude', available: false, supports_interrupt: false }] }));
   try {
     const { main, approval } = savedChat(undefined, false, summary, '{}', live)();
-    expect([!!main.onStop, main.stopDisabled, approval?.disabled, main.canSend]).toEqual([true, false, false, false]);
+    expect([!!main.onStop, main.stopDisabled, approval?.disabled, main.canSend]).toEqual([true, false, false, true]);
   } finally { hook.mockRestore(); }
 });
 
@@ -1381,20 +1381,82 @@ test('a message for a running Codex turn waits until Codex reads it, a command t
   } finally { hook.mockRestore(); Object.assign(api, original); }
 });
 
-test('Send now still stops the running turn when a CLI probe fails', async () => {
+test('Enter sends directly to the running turn during a cold or failed probe and on API credits', async () => {
+  const original = { ...api }, page = Object.getOwnPropertyDescriptor(globalThis, 'Element');
+  const real: (...args: any[]) => object = harnessStream.useHarnessStream;
+  let threads: HarnessThreadSummary[] = [], capabilities: unknown[] = [];
+  const hook = spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({ ...real(...args), threads, capabilities }));
+  try {
+    Object.assign(globalThis, { Element: class {} });
+    const steers: unknown[] = [], unexpected: string[] = [];
+    api.steerHarnessTurn = async (id, body) => { steers.push([id, body.expected_turn_id, body.prompt]); return { ok: true }; };
+    api.sendHarnessTurn = async thread_id => { unexpected.push('new'); return { ok: true, thread_id }; };
+    api.interruptHarnessTurn = async () => { unexpected.push('stop'); return { ok: true }; };
+    for (const provider of ['claude', 'codex', 'antigravity'] as const) {
+      for (const mode of ['cold', 'failed', 'ready', 'api']) {
+        const settings = { provider, ...(mode === 'api' && { api_credit_account_id: 'account' }) };
+        const active_turn_id = provider + '-' + mode;
+        threads = [{ ...thread('new', settings), status: 'running', active_turn_id }];
+        capabilities = mode === 'cold' ? [] : [{ provider, available: mode === 'ready', supports_steer: mode === 'ready' }];
+        const render = savedChat(undefined, true, { ...summary, provider }, JSON.stringify({ [live]: { text: prompt } }), live);
+        const { composer } = render();
+        const submit = () => find(composer, 'onSubmit')!.props.onSubmit({ preventDefault() {} });
+        const key = find(composer, 'data-composer')!.props.onKeyDown;
+        const event = { key: 'Enter', preventDefault() {}, currentTarget: { form: { requestSubmit: submit } } };
+        key({ ...event, shiftKey: true });
+        expect(steers).toEqual([]);
+        key(event);
+        await new Promise(resolve => setTimeout(resolve));
+        expect(steers.splice(0)).toEqual([['new', active_turn_id, prompt]]);
+        expect(unexpected).toEqual([]);
+        expect(readQueues()[live]).toBe(undefined);
+        expect(render().main.draft).toBe('');
+      }
+    }
+  } finally {
+    hook.mockRestore(); Object.assign(api, original);
+    if (page) Object.defineProperty(globalThis, 'Element', page); else Reflect.deleteProperty(globalThis, 'Element');
+  }
+});
+
+test('input waiting for an active ID can only join that turn', () => {
+  const current = { ...thread('new', { provider: 'codex' }), status: 'running' as const, active_turn_id: 'started' };
+  const head = { id: 1, turn: { prompt }, awaitingTurn: true, after: queueBaseline(current) };
+  expect(queueCanSteer(head, current)).toBe(true);
+  expect(queueCanSteer(head, { ...current, active_turn_id: undefined })).toBe(false);
+  expect(queueCanSteer(head, { ...current, epoch: 'restart' })).toBe(false);
+  expect(queueCanSteer(head, { ...current, last_completed_seq: 1 })).toBe(false);
+  expect(queueCanSteer({ ...head, held: true }, current)).toBe(false);
+  expect(queueCanSteer({ ...head, awaitingTurn: false }, current)).toBe(false);
+});
+
+test('a linked archive can steer before its history loads', async () => {
+  const original = { ...api }, calls: string[] = [];
+  const open = { ...thread('new', { provider: 'claude' }), native_resume_id: 'native', status: 'running' as const, active_turn_id: 'active' };
+  const hook = serve([open], true);
+  try {
+    api.getSessionDetail = async () => { throw new Error('History not ready'); };
+    api.steerHarnessTurn = async (_, body) => { calls.push(body.expected_turn_id); return { ok: true }; };
+    expect(await savedChat()().main.onSend({ prompt })).toBe(true);
+    expect(calls).toEqual(['active']);
+  } finally { hook.mockRestore(); Object.assign(api, original); }
+});
+
+test('Send now steers the existing process even if a launch probe failed', async () => {
   const open = { ...thread('new', { provider: 'claude' }), status: 'running' as const, active_turn_id: 'turn' };
   const real: (...args: any[]) => object = harnessStream.useHarnessStream;
   const hook = spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({ ...real(...args), threads: [open], capabilities: [{ provider: 'claude', available: false, supports_interrupt: false }] }));
-  const stops: unknown[] = [], original = api.interruptHarnessTurn;
+  const calls: unknown[] = [], original = { ...api };
   enqueueTurn(live, { turn: { prompt }, after: queueBaseline(open) });
   const id = readQueues()[live][0].id;
   try {
-    api.interruptHarnessTurn = async (thread, body) => { stops.push([thread, body.turn_id]); return { ok: true }; };
+    api.interruptHarnessTurn = async () => { calls.push('stop'); return { ok: true }; };
+    api.steerHarnessTurn = async (thread, body) => { calls.push([thread, body.expected_turn_id]); return { ok: true }; };
     const { composer } = savedChat(undefined, true, summary, '{}', live)();
     find(composer, 'onSendNow')!.props.onSendNow(id);
     await new Promise(resolve => setTimeout(resolve));
-    expect(stops).toEqual([['new', 'turn']]);
-  } finally { removeQueued(id); hook.mockRestore(); api.interruptHarnessTurn = original; }
+    expect(calls).toEqual([['new', 'turn']]);
+  } finally { removeQueued(id); hook.mockRestore(); Object.assign(api, original); }
 });
 
 test('retrying a lost native command reply reuses the receipt only until success', async () => {
@@ -1660,6 +1722,24 @@ test('only the unchanged initial prompt replays creation after the thread appear
       expect(await render().main.onSend({ prompt })).toBe(true);
       expect(calls.at(-1)).toEqual(calls.at(-2));
       expect(render().main.draft).toBe('');
+    }
+  } finally { hook.mockRestore(); Object.assign(api, original); }
+});
+
+test('a stale idle branch steers only its own running turn after a definitive rejection', async () => {
+  const original = { ...api }, branch = { ...thread('new', { provider: 'codex' }), detached_from_native: true, native_resume_id: 'branch' };
+  const running = { ...branch, status: 'running' as const, active_turn_id: 'branch-turn' };
+  const parent = { ...running, thread_id: 'original', native_resume_id: 'parent', active_turn_id: 'parent-turn' };
+  const hook = serve([branch, parent], true, 'codex');
+  try {
+    const calls: unknown[] = [];
+    api.sendHarnessTurn = async id => { calls.push(['send', id]); throw new HttpError(400, 'turn_active'); };
+    api.steerHarnessTurn = async (id, req) => { calls.push(['steer', id, req.expected_turn_id, req.prompt]); return { ok: true }; };
+    for (const now of [running, { ...running, epoch: 'reopened' }, { ...running, native_resume_id: 'parent' }, { ...running, status: 'stopping' as const }]) {
+      api.getHarnessThreads = async () => [parent, now];
+      const render = savedChat(summary, false, summary, '{}', live);
+      expect(await render().main.onSend({ prompt })).toBe(now === running);
+      expect(calls.splice(0)).toEqual(now === running ? [['send', 'new'], ['steer', 'new', 'branch-turn', prompt]] : [['send', 'new']]);
     }
   } finally { hook.mockRestore(); Object.assign(api, original); }
 });

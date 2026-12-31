@@ -1819,7 +1819,7 @@ pub fn fetch_session_transcript(ep: &str, bearer: &str, provider: &str, session_
 
 enum RemoteRequest<'a> {
     Quotas { lang: &'a str, range: &'a str },
-    SearchSessions { query: &'a str, provider: &'a str, limit: &'a str },
+    SearchSessions { query: &'a str, provider: &'a str, limit: &'a str, scope: &'a str },
     Action { route: &'static str, body: Value },
 }
 
@@ -1837,10 +1837,11 @@ impl RemoteRequest<'_> {
                     let q = url::form_urlencoded::Serializer::new(String::new()).append_pair("lang", lang).append_pair("range", range).finish();
                     get(&format!("/api/remote/quotas?{q}")).await?
                 }
-                Self::SearchSessions { query, provider, limit } => {
+                Self::SearchSessions { query, provider, limit, scope } => {
                     let q = {
                         let mut ser = url::form_urlencoded::Serializer::new(String::new());
                         ser.append_pair("q", query);
+                        ser.append_pair("scope", scope);
                         if !provider.is_empty() { ser.append_pair("provider", provider); }
                         if !limit.is_empty() { ser.append_pair("limit", limit); }
                         ser.finish()
@@ -1884,8 +1885,8 @@ impl RemoteRequest<'_> {
 
 fn nonempty(v: &str) -> Option<String> { (!v.is_empty()).then(|| v.to_owned()) }
 
-pub fn search_remote_sessions(ep: &str, b: &str, query: &str, provider: &str, limit: &str) -> String {
-    RemoteRequest::SearchSessions { query, provider, limit }.execute(ep, b, 15)
+pub fn search_remote_sessions(ep: &str, b: &str, query: &str, provider: &str, limit: &str, scope: &str) -> String {
+    RemoteRequest::SearchSessions { query, provider, limit, scope }.execute(ep, b, 15)
 }
 pub fn fetch_remote_quotas(ep: &str, b: &str, lang: &str, range: &str) -> String {
     RemoteRequest::Quotas { lang, range }.execute(ep, b, 25)
@@ -2527,7 +2528,7 @@ mod tests {
         use reqwest::StatusCode;
         use DohOutcome::{Error, NxDomain, Resolved};
         let fetch = RemoteRequest::Quotas { lang: "ko", range: "30d" };
-        let search_req = RemoteRequest::SearchSessions { query: "세로바", provider: "", limit: "50" };
+        let search_req = RemoteRequest::SearchSessions { query: "세로바", provider: "", limit: "50", scope: "overview" };
         let action = RemoteRequest::Action { route: "quotas/refresh", body: json!({}) };
         let activate = RemoteRequest::Action { route: "accounts/activate", body: json!({}) };
         let unavailable = json!({"error": "gateway unavailable"});
@@ -4066,7 +4067,7 @@ mod tests {
                 fetch_session_transcript(&ok, "gzip-token", "claude", "s"),
                 fetch_remote_quotas(&ok, "gzip-token", "ko", "30d"),
                 refresh_remote_quotas(&ok, "gzip-token", "", "", ""),
-                search_remote_sessions(&ok, "gzip-token", "q", "", ""),
+                search_remote_sessions(&ok, "gzip-token", "q", "", "", "all"),
                 upload_remote_attachment(&ok, "gzip-token", &file, "a.bin", ""),
                 upload_remote_attachment(&failed, "gzip-token", &file, "a.bin", ""),
             ]
@@ -4363,7 +4364,7 @@ mod tests {
         let parse = |r: String| serde_json::from_str::<Value>(&r).unwrap();
         assert_eq!(parse(fetch_session_transcript(&bases, "read-token", "codex", "s"))["transcript"], payload);
         assert_eq!(parse(fetch_remote_quotas(&bases, "read-token", "ko", "30d"))["quotas"], payload);
-        assert_eq!(parse(search_remote_sessions(&bases, "read-token", "q", "", ""))["search"], payload);
+        assert_eq!(parse(search_remote_sessions(&bases, "read-token", "q", "", "", "all"))["search"], payload);
         let dest = std::env::temp_dir().join(format!("nocap-retry-{}", rand::random::<u64>()));
         assert_eq!(parse(download_remote_attachment(&bases, "read-token", "file.bin", dest.to_str().unwrap()))["ok"], true);
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), payload.to_string());

@@ -216,24 +216,34 @@ impl<'a> Pool<'a> {
     }
 }
 
+/// The pool that limits `model` when switching accounts. An Antigravity account that reports no
+/// window for that model family is judged by its overall quota.
+fn switch_pool<'a>(provider: ProviderKind, windows: &'a [QuotaWindow], mode: Option<Session5hMode>, model: Option<&str>, now: DateTime<Utc>, threshold: u8) -> Pool<'a> {
+    let pool = select_pool(provider, windows, mode, model, Some(now), Some(threshold));
+    if provider == ProviderKind::Antigravity && model.is_some() && pool.windows.is_empty() {
+        return select_pool(provider, windows, mode, None, Some(now), Some(threshold));
+    }
+    pool
+}
+
 pub(crate) fn switch_for_model<'a>(acc: &'a AccountRecord, threshold: u8, now: DateTime<Utc>, model: Option<&str>) -> SwitchQuota<'a> {
-    let model = model.filter(|_| acc.provider != ProviderKind::Antigravity);
-    select_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), model, Some(now), Some(threshold)).switch_quota(threshold)
+    switch_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), model, now, threshold).switch_quota(threshold)
 }
 
 /// What is left in the scope of `model`. `None` when the readings do not show it.
 pub(crate) fn scope_remaining(acc: &AccountRecord, model: Option<&str>, now: DateTime<Utc>) -> Option<f64> {
     let pool = select_pool(acc.provider, &acc.windows, Some(acc.session_5h_mode()), model, Some(now), Some(0));
-    pool.switch_remaining().filter(|_| model.is_none() || pool.label != Some("Claude"))
+    // For a Claude login this label means only the shared limits were found. For Antigravity it names the 3P pool itself.
+    pool.switch_remaining().filter(|_| model.is_none() || acc.provider == ProviderKind::Antigravity || pool.label != Some("Claude"))
 }
 
 pub(crate) fn public_switch_quota_at<'a>(acc: &'a PublicAccount, threshold: u8, now: DateTime<Utc>, model: Option<&str>) -> SwitchQuota<'a> {
-    select_pool(acc.provider, &acc.windows, acc.session_5h_mode, model, Some(now), Some(threshold)).switch_quota(threshold)
+    switch_pool(acc.provider, &acc.windows, acc.session_5h_mode, model, now, threshold).switch_quota(threshold)
 }
 
 pub(crate) fn switch_display(provider: ProviderKind, windows: &[QuotaWindow], mode: Option<Session5hMode>, settings: &AutoFailoverSettings, model: Option<&str>) -> String {
     let threshold = if settings.provider_enabled(provider) { settings.threshold_percent } else { DEFAULT_SWITCH_THRESHOLD };
-    select_pool(provider, windows, mode, model, Some(Utc::now()), Some(threshold))
+    switch_pool(provider, windows, mode, model, Utc::now(), threshold)
         .lowest_meter().map_or_else(|| "—".into(), SwitchLimit::display)
 }
 
@@ -252,8 +262,16 @@ pub(crate) fn spare_remaining(provider: ProviderKind, windows: &[QuotaWindow], m
             && !pool.windows.iter().any(|w| is_primary_5h_window(w)) { return None; }
         pool.switch_remaining()
     };
-    if provider == ProviderKind::Antigravity && windows.iter().any(|w| ag_pool(w).is_some()) {
-        return [available(Some("gemini")), available(Some("claude"))].into_iter().flatten().max_by(f64::total_cmp);
+    if provider == ProviderKind::Antigravity {
+        // A known model can only use its own pool, even when the other one has more left.
+        if let Some(m) = model.filter(|m| !m.trim().is_empty()) {
+            let pool = select_pool(provider, windows, mode, Some(m), Some(now), Some(0));
+            if !pool.windows.is_empty() { return pool.switch_remaining(); }
+        }
+        if windows.iter().any(|w| ag_pool(w).is_some()) {
+            return [available(Some("gemini")), available(Some("claude"))].into_iter().flatten().max_by(f64::total_cmp);
+        }
+        return available(None);
     }
     let general = available(None)?;
     Some(if model.is_some() { general.min(available(model)?) } else { general })
@@ -290,7 +308,7 @@ fn select_pool<'a>(
                         .clone()
                         .filter(|w| {
                             ag_pool(w) == Some(name)
-                                && (primary(w) || !session && w.window_seconds.is_none()
+                                && (primary(w) || w.id.starts_with("cli-") || !session && w.window_seconds.is_none()
                                     || switch_threshold.is_none() && w.window_seconds.is_none_or(|s| s <= 21_600 || s >= 86_400))
                         })
                         .collect(),
@@ -300,7 +318,10 @@ fn select_pool<'a>(
                 if word(m, "gemini") {
                     return family("Gemini");
                 }
-                if claude(m) || word(m, "3p") {
+                // GPT models share the third-party pool. Outside account switching only GPT-OSS counts,
+                // so that a request for a Codex model is never planned on an Antigravity account.
+                let gpt = word(m, "gpt") && (switch_threshold.is_some() || word(m, "oss"));
+                if claude(m) || word(m, "3p") || gpt {
                     return family("Claude");
                 }
                 return Pool::default();
@@ -969,6 +990,88 @@ mod tests {
         assert!(is_account_depleted_for_failover(&acc, Some("gemini")));
         assert!(!resolve_record_model_quota(&acc, Some("unknown")).is_known);
         assert!(!is_account_depleted_for_failover(&acc, Some("unknown")));
+    }
+
+    #[test]
+    fn antigravity_switching_reads_the_pool_of_the_requested_model() {
+        const GEMINI: Option<&str> = Some("gemini-4-neon-high");
+        const OPUS: Option<&str> = Some("claude-opus-5-5-high");
+        const GPT: Option<&str> = Some("gpt-oss-120b-medium");
+        let limit = |acc: &AccountRecord, model| switch_for_model(acc, 5, now(), model).limit.map(|l| l.percent);
+        let spare = |acc: &AccountRecord, model| spare_remaining(acc.provider, &acc.windows, Some(acc.session_5h_mode()), model, now());
+
+        // Gemini is empty and the third-party pool has 75% left.
+        let mut acc = dual();
+        assert_eq!([None, GEMINI, OPUS, GPT].map(|m| limit(&acc, m)), [None, Some(0), None, None]);
+        assert_eq!([None, GEMINI, OPUS, GPT].map(|m| spare(&acc, m)), [Some(75.0), Some(0.0), Some(75.0), Some(75.0)]);
+        assert_eq!([GEMINI, OPUS, Some("mystery-1")].map(|m| scope_remaining(&acc, m, now())), [Some(0.0), Some(75.0), None]);
+        // A model of no known family is judged by the overall quota.
+        assert_eq!((limit(&acc, Some("mystery-1")), spare(&acc, Some("mystery-1"))), (None, Some(75.0)));
+
+        // The other way round, a third-party chat must leave although Gemini has quota.
+        for (w, left) in acc.windows.iter_mut().zip([80.0, 60.0, 3.0, 90.0]) {
+            w.remaining_percent = Some(left);
+        }
+        assert_eq!([None, GEMINI, OPUS, GPT].map(|m| limit(&acc, m)), [None, None, Some(3), Some(3)]);
+        assert_eq!([None, GEMINI, OPUS, GPT].map(|m| spare(&acc, m)), [Some(60.0), Some(60.0), Some(3.0), Some(3.0)]);
+
+        // An unreadable pool stays unknown instead of borrowing from the other one.
+        acc.windows[2].remaining_percent = None;
+        assert_eq!((spare(&acc, OPUS), spare(&acc, GEMINI)), (None, Some(60.0)));
+
+        // Without windows for the model, the overall quota counts.
+        acc.windows.truncate(2);
+        assert_eq!((limit(&acc, OPUS), spare(&acc, OPUS)), (None, Some(60.0)));
+        let plain = account(Antigravity, 4.0);
+        for model in [None, GEMINI, OPUS, GPT] {
+            assert_eq!((limit(&plain, model), spare(&plain, model)), (Some(4), Some(4.0)));
+        }
+    }
+
+    #[test]
+    fn codex_models_are_never_planned_on_antigravity() {
+        let dash = dashboard(vec![dual()]);
+        let plan = |model: &str| plan_execution(&dash, &RoutingQuery { model: Some(model.into()), ..Default::default() });
+        assert!(plan("gpt-5-codex").selected.is_none());
+        let oss = plan("gpt-oss-120b");
+        assert!(oss.ready_to_launch);
+        assert_eq!(oss.selected.unwrap().weekly_remaining, Some(75.0));
+    }
+
+    #[test]
+    fn antigravity_cli_limit_marks_exhaust_only_their_model_pool_even_with_5h_sessions() {
+        let cli_mark = |scope: &str| QuotaWindow {
+            id: format!("cli-{scope}"),
+            label: String::new(),
+            remaining_percent: Some(0.0),
+            used_percent: None,
+            window_seconds: None,
+            resets_at: Some(now() + Duration::minutes(30)),
+            extra_note: None,
+        };
+        let mut acc = dual();
+        for w in &mut acc.windows {
+            w.remaining_percent = Some(80.0);
+        }
+        acc.windows.push(cli_mark("claude"));
+        fn limit<'a>(a: &'a AccountRecord, model: Option<&str>) -> Option<(u8, &'a str)> {
+            switch_for_model(a, 5, now(), model).limit.map(|l| (l.percent, l.window.id.as_str()))
+        }
+        let spare = |a: &AccountRecord, model| spare_remaining(a.provider, &a.windows, Some(a.session_5h_mode()), model, now());
+        for m in [Some("claude"), Some("claude-opus-5-5-high"), Some("gpt-oss-120b-medium"), Some("gpt-5"), Some("3p")] {
+            assert_eq!(limit(&acc, m), Some((0, "cli-claude")), "{m:?}");
+            assert_eq!(spare(&acc, m), Some(0.0), "{m:?}");
+        }
+        assert_eq!(limit(&acc, Some("gemini-4-neon-high")), None);
+        assert_eq!(spare(&acc, Some("gemini-4-neon-high")), Some(80.0));
+        assert_eq!(limit(&acc, None), None, "first-party Gemini pool remains usable when unscoped");
+
+        acc.windows.pop();
+        acc.windows.push(cli_mark("gemini"));
+        assert_eq!(limit(&acc, Some("gemini-4-neon-high")), Some((0, "cli-gemini")));
+        assert_eq!(spare(&acc, Some("gemini-4-neon-high")), Some(0.0));
+        assert_eq!(limit(&acc, Some("claude-opus-5-5-high")), None);
+        assert_eq!(spare(&acc, Some("claude-opus-5-5-high")), Some(80.0));
     }
 
     #[test]

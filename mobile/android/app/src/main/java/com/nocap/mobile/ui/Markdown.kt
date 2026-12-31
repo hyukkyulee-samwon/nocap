@@ -62,6 +62,7 @@ internal object Markdown {
     private const val MAX_NESTING = 6
     // Bounds the search for a closing delimiter so pathological input stays linear-ish.
     private const val MAX_SPAN = 4_000
+    private val labelEnd = Regex("[\\p{P}\\p{S}]")
 
     private val heading = Regex("^ {0,3}(#{1,6})(?:[ \\t]+(.*?))?(?:[ \\t]+#+)?[ \\t]*$")
     private val rule = Regex("^ {0,3}(?:(?:\\*[ \\t]*){3,}|(?:-[ \\t]*){3,}|(?:_[ \\t]*){3,})$")
@@ -392,6 +393,24 @@ internal object Markdown {
             return -1
         }
 
+        // Some chat clients escape both pairs of stars when copying Korean
+        // labels. Recover only punctuation followed immediately by Hangul.
+        private fun escapedLabelEnd(open: Int, end: Int): Int {
+            val from = open + 4
+            if (from >= end || s[from].isWhitespace()) return -1
+            var i = from
+            val limit = minOf(end - 4, from + MAX_SPAN)
+            while (i < limit) {
+                if (s[i] == '\n' || s[i] == '\r') break
+                if (s.startsWith("\\*\\*", i)) {
+                    return if (i > from && s[i + 4] in '가'..'힣' && labelEnd.matchesAt(s, i - 1)) i else -1
+                }
+                val next = skipOpaque(i, end)
+                i = if (next == i) i + 1 else next
+            }
+            return -1
+        }
+
         private fun closeStrike(open: Int, end: Int): Int {
             val from = open + 2
             val limit = minOf(end, from + MAX_SPAN)
@@ -469,8 +488,15 @@ internal object Markdown {
                 val c = s[i]
                 when {
                     c == '\\' && i + 1 < end && s[i + 1] in ESCAPABLE -> {
-                        plain.append(s[i + 1])
-                        i += 2
+                        val close = if (nest && s.startsWith("\\*\\*", i)) escapedLabelEnd(i, end) else -1
+                        if (close >= 0) {
+                            flush()
+                            out += MdInline.Bold(parse(i + 4, close, depth + 1))
+                            i = close + 4
+                        } else {
+                            plain.append(s[i + 1])
+                            i += 2
+                        }
                     }
                     c == '`' -> {
                         val n = run(i, end, '`')

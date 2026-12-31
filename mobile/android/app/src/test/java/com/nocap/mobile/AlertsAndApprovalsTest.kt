@@ -350,6 +350,8 @@ class AlertsAndApprovalsTest {
         val unread = UnreadRules.advance(emptySet(), listOf(running), listOf(done), hidden, seen::get) { key, seq -> seen[key] = seq }
         assertEquals(setOf("chat"), unread)
         val visible = session.visibleThreadId(true, running.threadId)
+        assertEquals("chat", visible)
+        assertNull(session.visibleThreadId(true, running.threadId, focused = false))
         assertTrue(UnreadRules.advance(unread, listOf(done), listOf(done), visible, seen::get).isEmpty())
     }
 

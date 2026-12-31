@@ -17,7 +17,7 @@ export const botsTr = (lang: Lang) => (lang === 'ko' ? TR_KO : TR_EN);
 
 const PAIRS = {
   deckTag: ['FIELD INSTRUMENT // QUOTA-GATED BOTS', 'FIELD INSTRUMENT // QUOTA-GATED BOTS'],
-  deckTitle: ['쿼터 게이트 봇 & 결정 대기함', 'Quota-Gated Bots & Needs You'],
+  deckTitle: ['봇 관리', 'Manage bots'],
   deckSubtitle: [
     '보호 용량과 안전 마진을 통과한 잉여 쿼터로만 격리 실행되며, 변경 사항은 Needs You 승인 전까지 본 브랜치를 건드리지 않습니다.',
     'Runs strictly on surplus quota above Protected Capacity & safety margins in isolated CLI processes without polluting active sessions.',
@@ -32,21 +32,20 @@ const PAIRS = {
     'Read-only in Demo mode. Dry-run simulation and run history inspection remain available.',
   ],
 
-  tabBots: ['봇 플릿', 'Bots Fleet'],
-  tabNeedsYou: ['결정 대기함', 'Needs You'],
+  tabBots: ['내 봇', 'My bots'],
+  tabNeedsYou: ['승인 대기함', 'Needs You'],
 
-  metricArmed: ['무장 봇', 'ARMED'],
+  metricArmed: ['활성', 'Enabled'],
   metricRunning: ['실행 중', 'RUNNING'],
-  metricGated: ['게이트 보류', 'GATED'],
+  metricGated: ['실행 보류', 'On hold'],
   metricNeedsYou: ['결정 대기', 'NEEDS YOU'],
 
-  btnNewBot: ['새 봇', 'New Bot'],
   btnFromTemplate: ['템플릿', 'Templates'],
   btnRefresh: ['새로고침', 'Refresh'],
   btnDryRun: ['드라이런', 'Dry-Run'],
   btnRunNow: ['즉시 실행', 'Run'],
   btnRuns: ['실행 기록', 'Runs'],
-  btnEdit: ['편집', 'Edit'],
+  btnEdit: ['설정', 'Settings'],
   btnPause: ['일시정지', 'Pause'],
   btnEnable: ['활성화', 'Enable'],
   btnDelete: ['삭제', 'Delete'],
@@ -63,10 +62,10 @@ const PAIRS = {
   filterPending: ['대기 중', 'Pending'],
   filterHistory: ['전체 기록', 'All History'],
 
-  emptyFleetTitle: ['등록된 쿼터 게이트 봇이 없습니다', 'No quota-gated bots configured yet'],
+  emptyFleetTitle: ['등록된 봇이 없습니다', 'No bots yet'],
   emptyFleetBody: [
-    '검증된 읽기 전용 템플릿으로 시작하거나 커스텀 프롬프트와 크론·인터벌 스케줄로 새 봇을 구성하세요.',
-    'Start from one of the 5 verified templates or configure a custom schedule and quota admission policy.',
+    '대화 중에 “이 작업을 nocap 봇에 추가해줘”라고 요청해 보세요. 등록한 봇의 실행 시간과 프롬프트를 여기서 관리할 수 있습니다.',
+    'Ask your agent to add a task to nocap Bots. Manage schedules and prompts here.',
   ],
   emptyNeedsYouTitle: ['대기 중인 결정 항목이 없습니다', 'No items waiting on you'],
   emptyNeedsYouBody: [
@@ -102,11 +101,12 @@ const PAIRS = {
   labelNextRun: ['다음 실행', 'NEXT RUN'],
   labelLastRun: ['최근 실행', 'LAST RUN'],
   labelRunsToday: ['오늘 실행', 'RUNS TODAY'],
-  labelSpendToday: ['오늘 비용', 'SPEND TODAY'],
+  labelSpendToday: ['오늘 크레딧', 'CREDIT TODAY'],
+  labelApiEquivToday: ['API 환산 (구독)', 'API EQUIV.'],
   labelManualOnly: ['수동 전용', 'Manual only'],
   labelNeverRun: ['기록 없음', 'Never'],
   labelBackoffUntil: ['백오프 대기', 'Backoff until'],
-  labelAutoProvider: ['자동 잉여 선택', 'AUTO SURPLUS'],
+  labelAutoProvider: ['쿼터에 따라 자동 선택', 'Auto by quota'],
 
   simTitle: ['실시간 쿼터 게이트 시뮬레이터', 'Live Quota Gate Simulator'],
   simSubtitle: [
@@ -128,19 +128,27 @@ const PAIRS = {
   simCandidateDeny: ['차단', 'DENY'],
 
   editorNewTitle: ['새 쿼터 게이트 봇 구성', 'Configure Quota-Gated Bot'],
-  editorEditTitle: ['쿼터 게이트 봇 편집', 'Edit Quota-Gated Bot'],
+  editorEditTitle: ['봇 설정', 'Bot settings'],
   fieldName: ['봇 이름', 'Bot Name'],
   fieldDescription: ['설명 (선택)', 'Description (optional)'],
-  fieldCwd: ['작업 디렉터리 (절대 경로)', 'Working Directory (cwd)'],
+  fieldCwd: ['프로젝트 폴더 (작업 디렉터리)', 'Project Folder (Workspace)'],
+  fieldCwdHint: [
+    '봇(CLI)이 코드를 읽거나 격리 Git 워크트리를 만들 로컬 프로젝트 폴더입니다. [폴더 선택…] 또는 아래 감지된 프로젝트를 클릭해 바로 지정하세요.',
+    'Local project folder where the isolated CLI reads code or branches a Git worktree. Click Browse… or pick a detected project below.',
+  ],
+  btnPickFolder: ['폴더 선택…', 'Browse…'],
+  btnPickingFolder: ['열리는 중…', 'Opening…'],
+  recentProjectsLabel: ['감지된 로컬 프로젝트', 'Detected Projects'],
+  moreProjectsPlaceholder: ['다른 프로젝트 선택…', 'More projects…'],
   fieldProvider: ['대상 서비스 라우팅', 'Provider Routing'],
   fieldAccount: ['계정 고정 (선택)', 'Pin Account (optional)'],
   fieldAccountAny: ['게이트 최적 잉여 계정 자동 선택', 'Auto-select highest surplus account'],
   fieldModel: ['모델 오버라이드 (선택)', 'Model Override (optional)'],
   fieldPermission: ['권한 · 격리 수준', 'Permission & Isolation'],
-  fieldPrompt: ['실행 프롬프트 (Zero-Injection)', 'Execution Prompt (Zero-Injection)'],
+  fieldPrompt: ['실행 프롬프트', 'Prompt'],
 
   schedSection: ['스케줄 & 활성 시간대', 'Schedule & Active Hours'],
-  schedCron: ['크론 (5필드)', 'Cron (5-field)'],
+  schedCron: ['요일과 시각', 'Day and time'],
   schedInterval: ['반복 간격', 'Interval'],
   schedManual: ['수동 전용', 'Manual Only'],
   fieldCronExpr: ['크론 표현식 (분 시 일 월 요일)', 'Cron Expression (min hour dom mon dow)'],
@@ -156,8 +164,11 @@ const PAIRS = {
   fieldSafetyMargin: ['안전 마진 (%)', 'Safety Margin (%)'],
   field5hHeadroom: ['5h 창 최소 여유 (%)', 'Required 5h Headroom (%)'],
   fieldMaxQuotaAge: ['최대 쿼터 허용 경과 (분)', 'Max Quota Sync Age (mins)'],
-  fieldMaxRunsDay: ['일일 최대 실행 횟수 (1–48)', 'Daily Run Cap (1–48)'],
-  fieldMaxSpendDay: ['일일 비용 상한 USD (선택 · 실행 시작 전에 확인)', 'Daily Spend Cap USD (optional · checked before a run starts)'],
+  fieldMaxRunsDay: ['일일 최대 실행 횟수 (1–96)', 'Daily Run Cap (1–96)'],
+  fieldMaxSpendDay: [
+    '일일 API 환산·크레딧 상한 USD (선택 · 실행 시작 전에 확인)',
+    'Daily API-Equiv / Credit Cap USD (optional · checked before a run starts)',
+  ],
   fieldTriggerMode: ['게이트 트리거 조건', 'Quota Trigger Condition'],
   triggerScheduleOnly: ['스케줄 단독 (잉여 충분 시)', 'Schedule Only (surplus required)'],
   triggerIdle5h: ['유휴 100% 5h 타이머 감지 시', 'Idle 100% 5h Window Available'],
@@ -258,10 +269,10 @@ export function botPauseWarnings(bot: Pick<BotView, 'pending_needs_you_count' | 
 }
 
 const STATUS_LABELS: Record<BotStatus, [string, string]> = {
-  idle: ['대기 무장', 'ARMED'],
+  idle: ['대기 중', 'Ready'],
   running: ['실행 중', 'RUNNING'],
   paused: ['일시정지', 'PAUSED'],
-  blocked_by_gate: ['게이트 보류', 'GATED'],
+  blocked_by_gate: ['실행 보류', 'On hold'],
   needs_you: ['결정 대기', 'NEEDS YOU'],
   error: ['오류', 'ERROR'],
 };
@@ -418,21 +429,21 @@ const GATE_DENY_META: Record<string, { ko: [string, string]; en: [string, string
   outside_active_hours: {
     ko: [
       '활성 시간대 외 대기',
-      '현재 시각이 이 봇에 지정된 활성 실행 시간대 밖입니다.',
+      '현재 시각이 예약 실행 활성 시간대 밖입니다. ([즉시 실행] 버튼으로는 지금 바로 실행할 수 있습니다.)',
     ],
     en: [
       'Outside Active Hours',
-      'Current time in the bot timezone falls outside the configured active hours window.',
+      'Current time falls outside scheduled active hours. (You can still run immediately with [Run].)',
     ],
   },
   daily_run_cap_reached: {
     ko: [
-      '일일 최대 실행 횟수 도달',
-      '오늘 실행 횟수가 일일 상한(max_runs_per_day)에 도달해 내일까지 자동 실행을 멈춥니다.',
+      '일일 자동 실행 횟수 도달',
+      '오늘 예약 실행 횟수가 일일 상한(max_runs_per_day)에 도달해 내일까지 자동 실행을 멈춥니다. ([즉시 실행]은 가능합니다.)',
     ],
     en: [
-      'Daily Run Cap Reached',
-      'Bot has reached max_runs_per_day for today and will resume on the next day cycle.',
+      'Daily Scheduled Cap Reached',
+      'Scheduled runs reached max_runs_per_day until tomorrow. ([Run] can still execute manually.)',
     ],
   },
   daily_spend_cap_reached: {

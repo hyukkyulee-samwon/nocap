@@ -1,5 +1,6 @@
 import { claudeOnlyChat, imagePrice } from './components/ApiStudioView';
 import { commandOptions } from './components/studio/ComposerExtras';
+import { apiCreditSettings, defaultSettingsFor } from './components/studio/ProviderControlsBar';
 import { LEVELS, pairingLevelDescription } from './components/studio/RemotePairingModal';
 import type { ProviderKind, SlashCommandInfo } from './types';
 
@@ -39,6 +40,16 @@ test('web built-ins own their argument hints, including absent ones', () => {
     { ...builtin, name: 'review', description: 'Review my current changes and find issues', argument_hint: '[target]', execution: 'rpc' },
     { source: 'project', trigger: '/', name: 'custom', description: 'Project command', argument_hint: '[target]' },
   ])).toEqual(['[instructions]', '[target]']);
+
+  const agyOptions = commandOptions('antigravity', undefined, [
+    { ...builtin, name: 'goal', description: 'Run until finished', execution: 'passthrough' },
+    { ...builtin, name: 'live-acp-cmd', description: 'Advertised by agy acp', execution: 'passthrough' },
+    { ...builtin, name: 'open', description: 'TUI only', execution: 'local' },
+    { source: 'skill', trigger: '/', name: 'swarm', description: 'Coordinate swarm', execution: 'passthrough' },
+  ], false, false);
+  expect(agyOptions.some(o => o.text === '/live-acp-cmd' && o.group === 'builtin')).toEqual(true);
+  expect(agyOptions.some(o => o.text === '/open')).toEqual(false);
+  expect(agyOptions.filter(o => o.text === '/swarm').map(o => o.group)).toEqual(['skill']);
 });
 
 test('image price estimates apply the size multiplier before rounding to cents', () => {
@@ -57,4 +68,59 @@ test('web search is unavailable for Claude targets but available for mixed auto 
   expect(claudeOnlyChat('auto', '', 'claude', { ...ready, codex: 0 })).toEqual(true);
   expect(claudeOnlyChat('auto', '', 'claude', ready)).toEqual(false);
   expect(claudeOnlyChat('provider:antigravity', '', 'antigravity', ready)).toEqual(false);
+});
+
+test('defaultSettingsFor defaults all three providers to full YOLO auto-allow while apiCreditSettings downgrades to safe API defaults', () => {
+  expect(defaultSettingsFor('codex')).toEqual({
+    provider: 'codex',
+    approval_policy: 'never',
+    sandbox_mode: 'danger-full-access',
+  });
+  expect(defaultSettingsFor('claude')).toEqual({
+    provider: 'claude',
+    permission_mode: 'bypassPermissions',
+  });
+  expect(defaultSettingsFor('antigravity')).toEqual({
+    provider: 'antigravity',
+    mode: 'auto',
+  });
+
+  expect(defaultSettingsFor('codex', 'gpt-5.4')).toEqual({
+    provider: 'codex',
+    approval_policy: 'never',
+    sandbox_mode: 'danger-full-access',
+    model: 'gpt-5.4',
+  });
+  expect(defaultSettingsFor('claude', 'sonnet')).toEqual({
+    provider: 'claude',
+    permission_mode: 'bypassPermissions',
+    model: 'claude-sonnet-5-6',
+  });
+  expect(defaultSettingsFor('antigravity', 'gemini-2.5-pro')).toEqual({
+    provider: 'antigravity',
+    mode: 'auto',
+    model: 'gemini-2.5-pro',
+  });
+
+  expect(apiCreditSettings(defaultSettingsFor('codex'), 'credit-1')).toEqual({
+    provider: 'codex',
+    approval_policy: 'on-request',
+    sandbox_mode: 'workspace-write',
+    api_credit_account_id: 'credit-1',
+  });
+  expect(apiCreditSettings(defaultSettingsFor('claude'), 'credit-1')).toEqual({
+    provider: 'claude',
+    permission_mode: 'default',
+    api_credit_account_id: 'credit-1',
+  });
+  expect(apiCreditSettings({ provider: 'claude', permission_mode: 'plan' }, 'credit-1')).toEqual({
+    provider: 'claude',
+    permission_mode: 'plan',
+    api_credit_account_id: 'credit-1',
+  });
+  expect(apiCreditSettings(defaultSettingsFor('antigravity'), 'credit-1')).toEqual({
+    provider: 'antigravity',
+    mode: 'default',
+    api_credit_account_id: 'credit-1',
+  });
 });

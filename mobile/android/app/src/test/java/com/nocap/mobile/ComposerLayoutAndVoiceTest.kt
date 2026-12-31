@@ -168,42 +168,32 @@ class ComposerLayoutAndVoiceTest {
         }
     }
 
-    @Test fun narrowCodexControlsLeaveRoomForBothStopAndSteer() {
-        fun split(width: Float, stop: Boolean = true) =
-            ComposerRules.needsActionRow(width, paletteButtons = 2, showStop = stop, showSend = true)
-        // 280 dp window minus the composer and controls padding.
-        assertTrue(split(280f - 40f))
-        assertTrue(split(320f))
-        assertFalse(split(332f))
-        assertFalse(split(320f, stop = false))
+    @Test fun emptyEditorCollapsesAndTypingPreservesTheActionTargets() {
+        val ultra = 384f - 32
+        val collapsed = ComposerRules.dock(ultra, 1f, editing = false, stop = false, send = true)
+        assertTrue(collapsed.inline)
+        assertEquals(96, collapsed.trailingDp)
+        val typing = ComposerRules.dock(ultra, 1f, editing = true, stop = false, send = true)
+        assertFalse(typing.inline)
+        assertEquals(48, typing.toolbarDp)
+        assertFalse(ComposerRules.dock(ultra, 1.6f, false, false, true).inline)
     }
 
-    @Test fun expandedControlsAndPreviewLeaveAnEditableLineAndTheActionRowAboveTheKeyboard() {
-        val body = 640f - 24 - 320 - 56 - 2 - 34
-        val inner = body - 10 - 6
-        val editor = 44 + 8
-        val expanded = 16f + 48 + 48 + 48 // Next turn, primary chips, service tiers, palette.
-        assertTrue(ComposerRules.needsActionRow(320f, 2, showStop = true, showSend = true))
-        for (files in listOf(72f + 32, 0f)) {
-            val preview = minOf(files, ComposerRules.secondaryHeight(inner, editor, preview = true))
-            val controls = minOf(expanded, ComposerRules.secondaryHeight(inner - preview, editor, preview = false))
-            if (files > 0) assertTrue(preview >= 28f) // Remove button fits in the scrollable preview.
-            assertTrue(controls > 0f)
-            assertTrue(inner - preview - controls - 48 >= editor)
-        }
+    @Test fun expandedPreviewReservesAnEditableLineAndEveryAction() {
+        val body = 640f - 24 - 320 - 56 - 2 - 34 - 20
+        val dock = ComposerRules.dock(320f, 1f, editing = true, stop = true, send = true)
+        assertTrue(dock.previewHeight(body) >= 28f)
+        assertTrue(body - dock.previewHeight(body) - dock.toolbarDp >= 48)
+        assertEquals(0f, dock.previewHeight(70f))
     }
 
-    @Test fun stopAndSteerFitTogetherEvenWhenTheInputButtonsNeedAnotherRow() {
-        for (width in listOf(152, 180, 203, 204)) {
-            for ((expanded, ime) in listOf(true to false, false to false, false to true)) {
-                val palette = if (expanded || ime) 2 else 0
-                assertTrue(ComposerRules.needsActionRow(width.toFloat(), palette, showStop = true, showSend = true))
-                val separateInputs = ComposerRules.needsInputRow(width.toFloat(), showStop = true, showSend = true)
-                assertEquals(width < 204, separateInputs)
-                val stopStart = if (separateInputs) 0 else 2 * (48 + 4)
-                val steerStart = stopStart + 48 + 4
-                assertTrue(steerStart + 48 <= width)
-            }
+    @Test fun stopAndSteerFitTogetherEvenInSplitScreen() {
+        for (width in listOf(152, 180, 204, 239, 240, 280, 352)) {
+            val dock = ComposerRules.dock(width.toFloat(), 1f, editing = false, stop = true, send = true)
+            assertEquals(144, dock.trailingDp)
+            assertEquals(width < 240, dock.split)
+            assertTrue(dock.trailingDp + (if (dock.split) 0 else 96) <= width)
+            if (dock.inline) assertTrue(width - dock.trailingDp - 96 >= 112)
         }
     }
 

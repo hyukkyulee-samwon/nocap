@@ -4,14 +4,20 @@ import {
   Bot,
   CheckCircle2,
   Clock,
+  Folder,
+  FolderGit2,
+  FolderOpen,
   Gauge,
+  GitBranch,
   Loader2,
   RefreshCw,
   Shield,
   ShieldAlert,
 } from 'lucide-react';
+import { api } from '../../api';
+import { useWorkspaceFolderPicker } from '../workspaceFolder';
 import type { Lang } from '../../i18n';
-import type { ProviderKind, PublicAccount } from '../../types';
+import type { DiscoveredWorkspace, ProviderKind, PublicAccount, WorkspaceCwdCheck } from '../../types';
 import { Countdown, formatShortDate, maskIdentity, providerMeta } from '../../utils';
 import {
   botPauseWarnings,
@@ -40,6 +46,8 @@ import {
   defaultBotSchedule,
   defaultQuotaGatePolicy,
   formatAgeSecs,
+  simpleBotClock,
+  botIntervalSlots,
   maskBotPath,
   type BotPermissionMode,
   type BotScheduleKind,
@@ -117,12 +125,111 @@ export interface BotEditorModalProps {
   privacy: boolean;
   presentationMode: boolean;
   accounts: PublicAccount[];
+  workspaces?: readonly DiscoveredWorkspace[];
   onClose: () => void;
   onSaveCreate: (req: CreateBotRequest) => Promise<void>;
   onSaveUpdate: (id: string, req: UpdateBotRequest) => Promise<void>;
   onToast: (message: string) => void;
   /** Allow Undo after a discard or navigation away from Bots. */
   onDiscardDraft?: (snapshot: BotDraftSnapshot) => void;
+}
+
+export function matchesWorkspacePath(typedCwd: string, ws: Pick<DiscoveredWorkspace, 'cwd' | 'display_path'>): boolean {
+  const norm = (s: string) => (s.trim().length > 1 ? s.trim().replace(/\/+$/, '') : s.trim());
+  const cur = norm(typedCwd);
+  return Boolean(cur) && (cur === norm(ws.cwd) || cur === norm(ws.display_path));
+}
+
+export interface BotCwdDiagnostic {
+  tone: 'ok' | 'warn' | 'danger';
+  text: string;
+  branch?: string | null;
+  displayPath?: string | null;
+  blocking: boolean;
+}
+
+export function botCwdDiagnostic(
+  rawCwd: string,
+  check: WorkspaceCwdCheck | null,
+  permissionMode: BotPermissionMode,
+  lang: Lang,
+): BotCwdDiagnostic | null {
+  const t = botsTr(lang);
+  if (!rawCwd.trim() || !check) return null;
+  if (!check.valid_for_bot) {
+    let text: string;
+    switch (check.error_code) {
+      case 'tcc_top_level':
+        text = t(
+          'macOS 최상위 개인 폴더(~/Documents, ~/Desktop, ~/Downloads 등) 자체는 지정할 수 없습니다. 그 안의 프로젝트 하위 폴더를 선택해 주세요.',
+          'Top-level personal folders (~/Documents, ~/Desktop, ~/Downloads, etc.) cannot be used directly. Pick a project folder inside it.',
+        );
+        break;
+      case 'not_found':
+        text = t(
+          '존재하지 않는 폴더 경로입니다. [폴더 선택…] 또는 감지된 프로젝트에서 선택해 주세요.',
+          'Folder does not exist. Click Browse… or choose a detected project.',
+        );
+        break;
+      case 'not_directory':
+        text = t('파일이 아닌 폴더를 선택해 주세요.', 'Please choose a folder, not a file.');
+        break;
+      case 'not_absolute':
+        text = t(
+          "'/' 또는 '~/'로 시작하는 경로를 입력하거나 [폴더 선택…]을 눌러 주세요.",
+          "Enter a path starting with '/' or '~/', or click Browse….",
+        );
+        break;
+      default:
+        text = t(
+          '보안 보호 폴더(nocap 데이터·인증키·~/Library)는 작업 폴더로 지정할 수 없습니다.',
+          'Protected system or credential folders cannot be used as a bot workspace.',
+        );
+        break;
+    }
+    return { tone: 'danger', text, blocking: true };
+  }
+
+  if (permissionMode === 'worktree_write') {
+    if (!check.is_git_repo) {
+      return {
+        tone: 'warn',
+        text: t(
+          '이 폴더는 Git 저장소가 아닙니다. 격리 워크트리 모드는 Git 프로젝트 폴더가 필요하므로 Git 저장소를 선택하거나 권한을 [읽기 전용]으로 바꿔 주세요.',
+          'Not a Git repository. Worktree mode requires a Git project folder—pick a Git repository or switch Permission to Read-Only.',
+        ),
+        displayPath: check.display_path,
+        blocking: true,
+      };
+    }
+    if (check.has_commits === false) {
+      return {
+        tone: 'warn',
+        text: t(
+          '아직 첫 커밋이 없는 Git 저장소입니다. 커밋이 있는 저장소를 선택하거나 [읽기 전용] 모드를 사용해 주세요.',
+          'Git repository has no commits yet. Add an initial commit for Worktree mode, or switch to Read-Only.',
+        ),
+        displayPath: check.display_path,
+        blocking: true,
+      };
+    }
+  }
+
+  if (check.is_git_repo) {
+    return {
+      tone: 'ok',
+      text: t('Git 저장소 확인됨', 'Git repository ready'),
+      branch: check.branch ?? null,
+      displayPath: check.display_path,
+      blocking: false,
+    };
+  }
+  return {
+    tone: 'ok',
+    text: t('폴더 확인됨 · 일반 폴더 (읽기 전용 가능)', 'Folder verified · non-Git folder (Read-Only ready)'),
+    displayPath: check.display_path,
+    blocking: false,
+  };
 }
 
 type ProviderRoute = 'auto' | ProviderKind;
@@ -136,7 +243,7 @@ const CRON_PRESETS: readonly { labelKo: string; labelEn: string; expr: string }[
   { labelKo: '매일 21:00', labelEn: 'Daily 21:00', expr: '0 21 * * *' },
 ];
 
-const INTERVAL_PRESETS = [30, 60, 180, 360] as const;
+const INTERVAL_PRESETS = [15, 30, 60, 180, 360] as const;
 const TZ_PRESETS = ['local', 'utc', 'Asia/Seoul', 'America/Los_Angeles', 'America/New_York', 'Europe/London'] as const;
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 
@@ -185,7 +292,7 @@ export function formFromSeed(seed: BotEditorSeed, ko: boolean): BotDraftForm {
     withinDays: g.trigger.kind === 'expiring_api_credit' ? String(g.trigger.within_days) : '7',
     minRemUsd: g.trigger.kind === 'expiring_api_credit' ? String(g.trigger.min_remaining_usd) : '5',
     allowManual: g.allow_manual_accounts,
-    timeoutSecs: String(s?.timeout_secs ?? 300),
+    timeoutSecs: String(s?.timeout_secs ?? tpl?.default_timeout_secs ?? 300),
     notifySuccess: s?.notify_on_success ?? false,
     notifyNeedsYou: s?.notify_on_needs_you ?? true,
   };
@@ -295,6 +402,7 @@ export function BotEditorModal({
   privacy,
   presentationMode,
   accounts,
+  workspaces: propWorkspaces,
   onClose,
   onSaveCreate,
   onSaveUpdate,
@@ -319,6 +427,9 @@ export function BotEditorModal({
   const [model, setModel] = useState('');
   const [cwd, setCwd] = useState('');
   const [cwdFocused, setCwdFocused] = useState(false);
+  const { pickingFolder, pickFolder } = useWorkspaceFolderPicker(open && !privacy && !presentationMode ? seed : null);
+  const [fetchedWorkspaces, setFetchedWorkspaces] = useState<readonly DiscoveredWorkspace[]>([]);
+  const [cwdCheckState, setCwdCheckState] = useState<{ query: string; check: WorkspaceCwdCheck } | null>(null);
   const [prompt, setPrompt] = useState('');
   const [editingText, setEditingText] = useState<'description' | 'prompt' | null>(null);
   const maskDescription = privacy && !!description && editingText !== 'description';
@@ -377,6 +488,7 @@ export function BotEditorModal({
     setSimError(null);
     setFormError(null);
     setCwdFocused(false);
+    setCwdCheckState(null);
     setEditingText(null);
     setConfirmDiscard(false);
     setConfirmPause(false);
@@ -499,7 +611,7 @@ export function BotEditorModal({
       safety_margin_pct: Math.min(100, safeNum(safetyMargin, 0) ?? 10),
       require_5h_headroom_pct: Math.min(100, safeNum(headroom5h, 0) ?? 10),
       trigger,
-      max_runs_per_day: Math.min(48, Math.max(1, Math.round(safeNum(maxRunsPerDay, 1) ?? 6))),
+      max_runs_per_day: Math.min(96, Math.max(1, Math.round(safeNum(maxRunsPerDay, 1) ?? 6))),
       max_daily_spend_usd: safeNum(maxDailySpend, 0),
       allow_manual_accounts: allowManual,
     };
@@ -602,22 +714,97 @@ export function BotEditorModal({
 
   useEffect(() => () => simAbortRef.current?.abort(), []);
 
+  // Load discovered local workspaces when modal opens if parent hasn't supplied them yet
+  const hasPropWorkspaces = Boolean(propWorkspaces && propWorkspaces.length > 0);
+  useEffect(() => {
+    if (!open || privacy || presentationMode || hasPropWorkspaces) return;
+    let alive = true;
+    api
+      .getHarnessWorkspaces()
+      .then(list => {
+        if (alive) setFetchedWorkspaces(list);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [open, privacy, presentationMode, hasPropWorkspaces]);
+
+  const trimmedCwd = cwd.trim();
+  // Live debounced folder & Git repository validation
+  useEffect(() => {
+    if (!open || !trimmedCwd) {
+      setCwdCheckState(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      api
+        .checkHarnessCwd(trimmedCwd, ctrl.signal)
+        .then(check => {
+          if (!ctrl.signal.aborted) setCwdCheckState({ query: trimmedCwd, check });
+        })
+        .catch(() => {});
+    }, 180);
+    return () => {
+      ctrl.abort();
+      window.clearTimeout(timer);
+    };
+  }, [open, trimmedCwd]);
+
+  const workspaceChoices = useMemo(
+    () => (propWorkspaces && propWorkspaces.length > 0 ? propWorkspaces : fetchedWorkspaces),
+    [fetchedWorkspaces, propWorkspaces],
+  );
+  const activeCwdCheck = cwdCheckState?.query === trimmedCwd ? cwdCheckState.check : null;
+  const cwdDiag = useMemo(
+    () => botCwdDiagnostic(trimmedCwd, activeCwdCheck, permissionMode, lang),
+    [activeCwdCheck, lang, permissionMode, trimmedCwd],
+  );
+
+  const handlePickFolder = async () => {
+    if (saving || pickingFolder || privacy || presentationMode) return;
+    try {
+      const res = await pickFolder({
+        initialCwd: trimmedCwd || workspaceChoices[0]?.cwd,
+        prompt: t('봇이 실행될 프로젝트 폴더를 선택하세요', 'Choose the project folder where this bot will run'),
+      });
+      if (!res.cancelled && res.picked) {
+        setCwd(res.picked);
+        setFormError(null);
+      }
+    } catch {
+      onToast(
+        t(
+          '폴더 선택 창을 열지 못했습니다. 아래 감지된 프로젝트를 클릭하거나 경로를 직접 입력해 주세요.',
+          'Could not open the folder picker. Select a detected project below or enter a path.',
+        ),
+      );
+    }
+  };
+
   if (!open || !seed) return null;
 
   const isEdit = seed.mode === 'edit' && Boolean(seed.bot);
   const pauseTarget = editorPauseTarget(seed, liveBot, enabled);
   const minSurplusNum = draftRequest.gate?.min_surplus_pct ?? 15;
+  const clock = simpleBotClock(cronExpr);
+  const slots = schedTab === 'interval' ? botIntervalSlots(Number(everyMins), useActiveHours ? { start_hour: startHour, end_hour: endHour } : null) : 0;
   const needsWorktreeAck = permissionMode === 'worktree_write' && !worktreeWriteConfirmed;
 
   const handleSubmit = async (confirmed = false) => {
-    if (presentationMode || saving) return;
+    if (presentationMode || saving || pickingFolder || pendingSave.current) return;
 
     if (!name.trim()) {
       setFormError(t('봇 이름을 입력해 주세요.', 'Please enter a bot name.'));
       return;
     }
     if (!cwd.trim()) {
-      setFormError(t('작업 디렉터리(cwd) 경로를 입력해 주세요.', 'Please enter a working directory (cwd).'));
+      setFormError(t('프로젝트 폴더를 선택하거나 경로를 입력해 주세요.', 'Please choose or enter a project folder.'));
+      return;
+    }
+    if (cwdDiag?.blocking) {
+      setFormError(cwdDiag.text);
       return;
     }
     if (!prompt.trim()) {
@@ -676,7 +863,6 @@ export function BotEditorModal({
         <h2 id="bot-editor-title" className="min-w-0 flex-1 truncate text-sm font-bold tracking-tight">
           {isEdit ? txt.editorEditTitle : txt.editorNewTitle}
         </h2>
-        <ToneChip tone="muted">{txt.zeroInjectionBadge}</ToneChip>
         <CloseButton onClick={() => requestClose()} label={txt.btnClose} disabled={saving} />
       </header>
 
@@ -735,17 +921,144 @@ export function BotEditorModal({
             </div>
 
             <Field label={txt.fieldCwd}>
-              <Input
-                value={privacy && !cwdFocused && cwd.trim().length > 0 ? maskBotPath(cwd, true, presentationMode) : cwd}
-                onChange={v => {
-                  if (!privacy || cwdFocused) setCwd(v);
-                }}
-                onFocus={() => setCwdFocused(true)}
-                onBlur={() => setCwdFocused(false)}
-                placeholder="/path/to/repository"
-                className={`${INPUT_CLS} font-mono-num`}
-                required
-              />
+              <fieldset disabled={pickingFolder} className="min-w-0">
+              <div className="flex items-center gap-2">
+                <Input
+                  value={privacy && !cwdFocused && cwd.trim().length > 0 ? maskBotPath(cwd, true, presentationMode) : cwd}
+                  onChange={v => {
+                    if (!privacy || cwdFocused) {
+                      setCwd(v);
+                      if (formError) setFormError(null);
+                    }
+                  }}
+                  onFocus={() => setCwdFocused(true)}
+                  onBlur={() => setCwdFocused(false)}
+                  placeholder={ko ? '폴더 선택 또는 경로 입력 (예: ~/projects/my-app)' : '/path/to/repository'}
+                  className={`${INPUT_CLS} min-w-0 flex-1 font-mono-num`}
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={() => void handlePickFolder()}
+                  disabled={saving || pickingFolder || privacy || presentationMode}
+                  title={
+                    privacy
+                      ? t('프라이버시 모드를 끄면 폴더 탐색기를 열 수 있습니다.', 'Turn off privacy mode to browse folders.')
+                      : txt.btnPickFolder
+                  }
+                  className="te-key-primary inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {pickingFolder ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden />
+                  ) : (
+                    <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                  )}
+                  <span>{pickingFolder ? txt.btnPickingFolder : txt.btnPickFolder}</span>
+                </button>
+              </div>
+
+              {!privacy && !presentationMode && workspaceChoices.length > 0 && (
+                <div className="mt-2 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="te-label text-[10px] text-[var(--ink-muted)]">{txt.recentProjectsLabel}</span>
+                    {workspaceChoices.length > 6 && (
+                      <select
+                        aria-label={txt.moreProjectsPlaceholder}
+                        value={workspaceChoices.slice(6).find(ws => matchesWorkspacePath(cwd, ws))?.cwd ?? ''}
+                        onChange={e => {
+                          if (e.target.value) {
+                            setCwd(e.target.value);
+                            if (formError) setFormError(null);
+                          }
+                        }}
+                        className="cursor-pointer rounded-[5px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]"
+                      >
+                        <option value="">
+                          {txt.moreProjectsPlaceholder} (+{workspaceChoices.length - 6})
+                        </option>
+                        {workspaceChoices.slice(6).map(ws => (
+                          <option key={ws.cwd} value={ws.cwd}>
+                            {ws.name} ({ws.display_path}){ws.branch ? ` · ${ws.branch}` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {workspaceChoices.slice(0, 6).map(ws => {
+                      const selected = matchesWorkspacePath(cwd, ws);
+                      return (
+                        <button
+                          key={ws.cwd}
+                          type="button"
+                          aria-pressed={selected}
+                          title={ws.display_path}
+                          onClick={() => {
+                            setCwd(ws.cwd);
+                            if (formError) setFormError(null);
+                          }}
+                          className={`inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-[5px] px-2 py-1 text-[11px] font-semibold ${
+                            selected ? 'te-key-primary' : 'te-key text-[var(--ink-secondary)]'
+                          }`}
+                        >
+                          {ws.is_git_repo ? (
+                            <FolderGit2 className="h-3 w-3 shrink-0" aria-hidden />
+                          ) : (
+                            <Folder className="h-3 w-3 shrink-0" aria-hidden />
+                          )}
+                          <span className="max-w-36 truncate">{ws.name}</span>
+                          {ws.branch && (
+                            <span className="max-w-24 truncate font-mono-num text-[10px] opacity-75">
+                              · {ws.branch}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              </fieldset>
+              {!privacy && !presentationMode && (
+                cwdDiag ? (
+                  <p
+                    role={cwdDiag.blocking ? 'alert' : 'status'}
+                    className={`mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] leading-relaxed ${
+                      cwdDiag.tone === 'danger'
+                        ? 'text-[var(--danger-ink)]'
+                        : cwdDiag.tone === 'warn'
+                          ? 'text-[var(--warn-ink)]'
+                          : 'text-[var(--ok-ink)]'
+                    }`}
+                  >
+                    {cwdDiag.tone === 'ok' ? (
+                      cwdDiag.branch ? (
+                        <GitBranch className="h-3 w-3 shrink-0" aria-hidden />
+                      ) : (
+                        <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden />
+                      )
+                    ) : (
+                      <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+                    )}
+                    <span className="font-medium">{cwdDiag.text}</span>
+                    {cwdDiag.branch && (
+                      <code className="rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-px font-mono-num text-[10.5px] text-[var(--ink)]">
+                        {cwdDiag.branch}
+                      </code>
+                    )}
+                    {cwdDiag.displayPath && cwdDiag.tone === 'ok' && (
+                      <span className="truncate font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                        · {cwdDiag.displayPath}
+                      </span>
+                    )}
+                  </p>
+                ) : (
+                  <p className="mt-1.5 text-[10.5px] leading-relaxed text-[var(--ink-muted)]">
+                    {txt.fieldCwdHint}
+                  </p>
+                )
+              )}
             </Field>
 
             {/* Provider Routing & Account Pin */}
@@ -880,6 +1193,21 @@ export function BotEditorModal({
 
               {schedTab === 'cron' && (
                 <div className="space-y-2">
+                  {clock && <div className="grid grid-cols-2 gap-3">
+                    <Field label={t('반복 요일', 'Repeat on')}>
+                      <select className={INPUT_CLS} style={inputStyle} value={clock.day}
+                        onChange={e => setCronExpr(`${clock.minute} ${clock.hour} * * ${e.target.value}`)}>
+                        {clock.options.map(([id, kr, en]) => <option key={id} value={id}>{t(kr, en)}</option>)}
+                      </select>
+                    </Field>
+                    <Field label={t('실행 시각', 'Run at')}>
+                      <Input type="time" value={clock.time} required onChange={v => {
+                        if (v) { const [h, m] = v.split(':').map(Number); setCronExpr(`${m} ${h} * * ${clock.day}`); }
+                      }} />
+                    </Field>
+                  </div>}
+                  <details key={clock ? 'clock' : 'custom'} open={!clock}>
+                    <summary className="cursor-pointer text-xs text-[var(--ink-secondary)]">{t('직접 입력', 'Custom schedule')}</summary>
                   <Field label={txt.fieldCronExpr}>
                     <Input
                       value={cronExpr}
@@ -888,6 +1216,7 @@ export function BotEditorModal({
                       className={`${INPUT_CLS} font-mono-num`}
                     />
                   </Field>
+                  </details>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {CRON_PRESETS.map(p => (
                       <button
@@ -930,6 +1259,12 @@ export function BotEditorModal({
                 </div>
               )}
 
+              {slots > Number(maxRunsPerDay) && <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--ink-secondary)]">
+                <span>{t(`이 간격이면 하루 최대 ${slots}회 중 ${maxRunsPerDay}회까지만 실행합니다.`,
+                  `The daily cap allows ${maxRunsPerDay} of up to ${slots} scheduled checks.`)}</span>
+                {slots <= 96 && <button type="button" className="te-key rounded-md px-2 py-1" onClick={() => setMaxRunsPerDay(String(slots))}>
+                  {t(`한도 ${slots}회로 변경`, `Set cap to ${slots}`)}</button>}
+              </div>}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <Field label={txt.fieldTimezone}>
                   <input
@@ -1018,7 +1353,7 @@ export function BotEditorModal({
                   <Input type="number" min={1} max={1440} value={maxAgeMins} onChange={setMaxAgeMins} className={`${INPUT_CLS} font-mono-num`} />
                 </Field>
                 <Field label={txt.fieldMaxRunsDay}>
-                  <Input type="number" min={1} max={48} value={maxRunsPerDay} onChange={setMaxRunsPerDay} className={`${INPUT_CLS} font-mono-num`} />
+                  <Input type="number" min={1} max={96} value={maxRunsPerDay} onChange={setMaxRunsPerDay} className={`${INPUT_CLS} font-mono-num`} />
                 </Field>
                 <Field label={txt.fieldMaxSpendDay}>
                   <Input
@@ -1321,7 +1656,7 @@ export function BotEditorModal({
             </button>
             <button
               type="submit"
-              disabled={presentationMode || saving || needsWorktreeAck}
+              disabled={presentationMode || saving || pickingFolder || needsWorktreeAck}
               title={
                 presentationMode
                   ? txt.demoReadOnlyBanner

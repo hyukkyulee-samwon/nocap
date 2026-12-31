@@ -18,6 +18,8 @@ import com.nocap.mobile.ui.InboxRules
 import com.nocap.mobile.ui.ProjectGroupRules
 import com.nocap.mobile.ui.SearchQueryRules
 import com.nocap.mobile.ui.SessionGroups
+import com.nocap.mobile.ui.SessionView
+import com.nocap.mobile.ui.sections
 import com.nocap.mobile.ui.SessionUi
 import com.nocap.mobile.ui.TrackedCommand
 import com.nocap.mobile.ui.homeMinuteTicks
@@ -41,6 +43,43 @@ class HomeListRulesTest {
     )
     private val connected = MobileUiState(connection = ConnectionStatus("connected"), epoch = "epoch",
         threads = listOf(thread), recentSessions = listOf(twin))
+
+    @Test fun recentCombinesLiveAndMacByTimeWhileStatusPrioritizesAttention() {
+        val approval = thread.copy(threadId = "approval", nativeResumeId = null, pendingApprovalCount = 1uL)
+        val unread = thread.copy(threadId = "unread", nativeResumeId = null, updatedAt = "2026-12-26T13:00:00+01:00")
+        val newest = twin.copy(id = "latest", resumeId = "other", status = "idle", provider = "claude",
+            cwd = "/different", updatedAt = "2026-12-28T12:00:00Z")
+        val state = connected.copy(threads = listOf(approval, thread, unread), recentSessions = listOf(twin, newest))
+        val groups = SessionGroups(state, setOf("unread"), "")
+        val byStatus = groups.sections(SessionView.Status)
+        assertEquals(AgentInboxStatus.entries, byStatus.map { it.status })
+        assertEquals(listOf("live:approval", "live:live", "live:unread", "recent:claude:latest"),
+            byStatus.flatMap { it.entries }.map { it.key })
+        val newestFirst = groups.sections(SessionView.Recent).single()
+        assertNull(newestFirst.status)
+        assertEquals(listOf("recent:claude:latest", "live:live", "live:unread", "live:approval"),
+            newestFirst.entries.map { it.key })
+        assertEquals(AgentInboxStatus.Working, newestFirst.entries[1].status)
+        val offline = SessionGroups(state, setOf("live"), "", online = false)
+        assertEquals(AgentInboxStatus.Idle, offline.sections(SessionView.Recent).single().entries[1].status)
+        val filtered = SessionGroups(state, emptySet(), "", providerFilter = Provider.Claude)
+        assertEquals("recent:claude:latest", filtered.sections(SessionView.Recent).single().entries.single().key)
+    }
+
+    @Test fun recentOverridesSearchRankAndHandlesMissingDates() {
+        val old = twin.copy(id = "old", resumeId = "older", updatedAt = null, status = "idle")
+        val hit = RemoteSessionSearchHit("session", Provider.Codex, sessionId = old.id, title = old.title, session = old)
+        val groups = SessionGroups(connected.copy(recentSessions = listOf(old)), emptySet(), "review", listOf(hit))
+        assertEquals("recent:codex:old", groups.sections(SessionView.Status).single().entries.first().key)
+        assertEquals("live:live", groups.sections(SessionView.Recent).single().entries.first().key)
+        assertTrue(SessionGroups(connected, emptySet(), "nomatch").sections(SessionView.Recent).isEmpty())
+    }
+
+    @Test fun sessionViewPreferencePreservesTheMobileDefault() {
+        assertEquals(SessionView.Status, SessionView.restore(null))
+        assertEquals(SessionView.Status, SessionView.restore("invalid"))
+        for (view in SessionView.entries) assertEquals(view, SessionView.restore(view.name))
+    }
 
     @Test fun onlyAnIdleChatWithoutKnownWorkCanRequestAnEmptyClose() {
         val groups = SessionGroups(connected.copy(recentSessions = emptyList()), emptySet(), "")

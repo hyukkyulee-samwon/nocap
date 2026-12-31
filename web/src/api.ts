@@ -1,13 +1,14 @@
+import type { SessionSearchScope } from './sessionSearch';
 import type {
   AccountPerksSummary, ApiCreditsStatusResponse, ApprovalResolution, AttachmentRef, AttachmentUploadResponse,
   AutoFailoverResponse, AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings, BankedResetCredit, BillingInfo, CreateHarnessThreadRequest,
-  DashboardResponse, GitStatusInfo, HarnessThreadSummary, InstalledBrowser, LocalIsolationReport, ManagedWorktreeInfo, MenuBarMode,
-  NewsSnapshot, NotificationCategory, NotificationHistoryMutationResponse, NotificationHistoryResponse, NotificationSettings, OAuthSessionView, OpenNativeAppResp, ProbeResetResp, PromoEvent,
+  DashboardResponse, DiscoveredWorkspace, GitStatusInfo, HarnessThreadSummary, InstalledBrowser, LocalIsolationReport, ManagedWorktreeInfo, MenuBarMode,
+  NewsSnapshot, NotificationCategory, NotificationHistoryMutationResponse, NotificationHistoryResponse, NotificationSettings, OAuthSessionView, OpenNativeAppResp, PickFolderResponse, ProbeResetResp, PromoEvent,
   ProtectedCapacityPolicy, ProviderCapabilities, ProviderKind, ProviderSettings, RelayExecuteReply, RelayExecuteRequest, RelayPreview, RemoteDeviceInfo, RemotePairingInvite, RemoteStatus,
   ServiceStatusItem, SessionDetail, SessionSummary, SetupStatus, SideExchange, SideQuestionResponse,
-  SlashCommandInfo, StudioRunRequest, StudioRunResponse, TelegramStatus, ThreadCommandResponse,
+  SlashCommandInfo, StudioRunRequest, StudioRunResponse, SwarmSnapshot, TelegramStatus, ThreadCommandResponse,
   ThreadRecoverReply, ThreadRecoverReq, ThreadRecoveryReply, ThreadSnapshot,
-  UpdateStatus, UsageAnalytics, WorkspaceFileEntry, WorktreeMergeOutcome, WsClientMsg,
+  UpdateStatus, UsageAnalytics, WorkspaceCwdCheck, WorkspaceFileEntry, WorktreeMergeOutcome, WsClientMsg,
   RecapRange, RecapResponse, VaultExportResult, VaultSearchResponse, VaultSessionRecord, VaultStatusResponse, VaultSyncResult,
 } from './types';
 import type { Lang } from './i18n';
@@ -148,7 +149,7 @@ export const api = {
   uploadAttachmentFile,
   attachmentUrl,
   getHarnessThreads: () => request<HarnessThreadSummary[]>('/api/harness/threads'),
-  createHarnessThread: (body: CreateHarnessThreadRequest & { command_id?: string }) => request<HarnessThreadSummary>('/api/harness/threads', post(body)),
+  createHarnessThread: (body: CreateHarnessThreadRequest & { command_id?: string }) => request<HarnessThreadSummary>('/api/harness/threads', post(body), SLOW),
   getHarnessThread: (id: string, signal?: AbortSignal) => request<ThreadSnapshot>(tp(id), signal ? { signal } : undefined),
   closeHarnessThread: (id: string) => request<{ ok: boolean }>(tp(id), del()),
   getThreadRecovery: (id: string, signal?: AbortSignal) =>
@@ -164,15 +165,20 @@ export const api = {
   sendHarnessTurn: (id: string, body: CommandBody<'send_turn'> & { attachments?: AttachmentRef[] }) => request<{ ok: boolean; thread_id: string; turn_id?: string | null }>(`${tp(id)}/turns`, post(body)),
   askSideQuestion: (threadId: string, question: string, history: SideExchange[] = [], command_id?: string) => request<SideQuestionResponse>(`${tp(threadId)}/side-question`, post({ question, history, command_id }), SLOW),
   runThreadCommand: (threadId: string, command: string, argument?: string, command_id?: string) => request<ThreadCommandResponse>(`${tp(threadId)}/command`, post({ command, argument, command_id }), SLOW),
-  steerHarnessTurn: (id: string, body: CommandBody<'steer_turn'>) => request<{ ok: boolean }>(`${tp(id)}/steer`, post(body)),
+  steerHarnessTurn: (id: string, body: CommandBody<'steer_turn'> & { attachments?: AttachmentRef[] }) => request<{ ok: boolean }>(`${tp(id)}/steer`, post(body)),
   interruptHarnessTurn: (id: string, body: CommandBody<'interrupt_turn'>) => request<{ ok: boolean }>(`${tp(id)}/interrupt`, post(body)),
   updateHarnessSettings: (id: string, settings: ProviderSettings) => request<HarnessThreadSummary>(`${tp(id)}/settings`, patch({ settings })),
   switchHarnessCli: (id: string, provider: ProviderKind, settings?: ProviderSettings) => request<HarnessThreadSummary>(`${tp(id)}/switch`, post({ provider, settings }), SLOW),
+  detachHarnessSession: (id: string, provider?: ProviderKind, command_id?: string) => request<import('./types').DetachHarnessSessionResponse>(`${tp(id)}/detach`, post({ provider, command_id }), SLOW),
   setThreadRemoteShared: (threadId: string, shared: boolean) => request<HarnessThreadSummary>(`${tp(threadId)}/share`, patch({ remote_shared: shared })),
   resolveHarnessApproval: (id: string, resolution: ApprovalResolution) => request<{ ok: boolean }>(`/api/harness/approvals/${enc(id)}`, post(resolution)),
   getGitStatus: (cwd: string) => request<GitStatusInfo>(`/api/harness/git-status?cwd=${enc(cwd)}`),
-  removeWorktree: (path: string) => request<{ ok: boolean }>('/api/harness/worktrees', del({ path })),
-  listManagedWorktrees: (cwd: string) => request<ManagedWorktreeInfo[]>(`/api/harness/worktrees?cwd=${enc(cwd)}`),
+  getGitDiff: (cwd: string) => request<{ diff: string; truncated?: boolean }>(`/api/harness/git-diff?cwd=${enc(cwd)}`),
+  getHarnessWorkspaces: () => request<DiscoveredWorkspace[]>('/api/harness/workspaces'),
+  checkHarnessCwd: (cwd: string, signal?: AbortSignal) => request<WorkspaceCwdCheck>(`/api/harness/cwd-check?cwd=${enc(cwd)}`, signal ? { signal } : undefined),
+  pickHarnessFolder: (body?: { initial_cwd?: string; prompt?: string }, signal?: AbortSignal) => request<PickFolderResponse>('/api/harness/pick-folder', { ...post(body ?? {}), signal }, SLOW),
+  removeWorktree: (path: string) => request<{ ok: boolean }>('/api/harness/worktrees', del({ path }), SLOW),
+  listManagedWorktrees: (cwd: string) => request<ManagedWorktreeInfo[]>(`/api/harness/worktrees?cwd=${enc(cwd)}`, undefined, SLOW),
   mergeWorktree: (path: string, base_branch?: string) => request<WorktreeMergeOutcome>('/api/harness/worktrees/merge', post({ path, base_branch }), SLOW),
   pruneOrphanWorktrees: (cwd: string) => request<{ removed: string[] }>('/api/harness/worktrees/prune', post({ cwd }), SLOW),
 
@@ -237,7 +243,7 @@ export const api = {
     ),
 
   getSessions: (limit = 120, includeAgents = false) => request<SessionSummary[]>(`/api/sessions?limit=${limit}&include_agents=${includeAgents}`),
-  searchSessions: (q: string, includeAgents = false, limit = 40, provider?: ProviderKind | 'all') =>
+  searchSessions: (q: string, includeAgents = false, limit = 40, provider?: ProviderKind | 'all', scope: SessionSearchScope = 'all') =>
     request<{ query: string; truncated: boolean; hits: Array<{
       kind: 'thread' | 'session';
       provider: ProviderKind;
@@ -256,8 +262,9 @@ export const api = {
         message_count?: number; preview?: string | null; status?: string; turn_completed?: boolean;
         live_activity?: string | null; revision?: number;
       } | null;
-    }> }>(`/api/sessions/search?q=${enc(q)}&limit=${limit}&include_agents=${includeAgents}${provider && provider !== 'all' ? `&provider=${enc(provider)}` : ''}`),
+    }> }>(`/api/sessions/search?q=${enc(q)}&scope=${scope}&limit=${limit}&include_agents=${includeAgents}${provider && provider !== 'all' ? `&provider=${enc(provider)}` : ''}`),
   getSessionDetail: (provider: ProviderKind, id: string, full = false) => request<SessionDetail>(`/api/sessions/${enc(provider)}/${enc(id)}${full ? '?full=1' : ''}`),
+  getSessionSwarm: (provider: ProviderKind, id: string, signal?: AbortSignal) => request<SwarmSnapshot>(`/api/sessions/${enc(provider)}/${enc(id)}/swarm`, signal ? { signal } : undefined),
   openNativeApp: (payload: { provider: ProviderKind; prompt?: string; app_override?: string; resume_id?: string | null; cwd?: string | null; auto_paste?: boolean; auto_send?: boolean }) => request<OpenNativeAppResp>('/api/sessions/open', post(payload), SLOW),
   stopSessionRun: (payload: { provider: ProviderKind; session_id: string }) => request<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', post(payload)),
 

@@ -49,6 +49,9 @@ pub trait RemoteBridge: Send + Sync + 'static {
     }
     fn recent_cwds(&self) -> BridgeFuture<'_, Vec<RecentWorkspace>> { ready!(Vec::new()) }
     fn session_transcript<'a>(&'a self, _provider: Provider, _id: &'a str) -> BridgeFuture<'a, Result<RemoteSessionTranscript, String>> { ready!(Err("not_found".into())) }
+    fn session_swarm<'a>(&'a self, _provider: Provider, _id: &'a str) -> BridgeFuture<'a, Result<Value, (StatusCode, String)>> {
+        ready!(Err((StatusCode::NOT_FOUND, "not_found".into())))
+    }
     fn queue_session_prompt(&self, _device: AuthenticatedDevice, _provider: Provider, _id: String, _prompt: String) -> BridgeFuture<'_, Result<String, String>> { ready!(Err("unsupported".into())) }
     fn close_thread<'a>(&'a self, _device: AuthenticatedDevice, _thread_id: &'a str) -> BridgeFuture<'a, Result<(), String>> { ready!(Err("thread_not_found".into())) }
     #[allow(clippy::too_many_arguments)]
@@ -67,6 +70,11 @@ pub trait RemoteBridge: Send + Sync + 'static {
     fn upload_attachment_raw(&self, _device: AuthenticatedDevice, _upload: RawAttachmentUpload) -> BridgeFuture<'_, Result<AttachmentUploadResponse, String>> { ready!(Err("attachments_unsupported".into())) }
     fn get_attachment(&self, _device: AuthenticatedDevice, _id: String, _headers: HeaderMap) -> BridgeFuture<'_, Response> { ready!(error(StatusCode::NOT_FOUND, "attachment_not_found")) }
     fn steer_turn(&self, device: AuthenticatedDevice, thread_id: String, expected_turn_id: String, prompt: String, command_id: String) -> BridgeFuture<'_, Result<(), String>>;
+    /// `attachment_ids` are opaque ids returned by [`RemoteBridge::upload_attachment`] (never local paths).
+    fn steer_turn_with_attachments(&self, device: AuthenticatedDevice, thread_id: String, expected_turn_id: String, prompt: String, attachment_ids: Vec<String>, command_id: String) -> BridgeFuture<'_, Result<(), String>> {
+        if !attachment_ids.is_empty() { return ready!(Err("attachments_unsupported".into())); }
+        self.steer_turn(device, thread_id, expected_turn_id, prompt, command_id)
+    }
     fn interrupt_turn(&self, device: AuthenticatedDevice, thread_id: String, turn_id: Option<String>, command_id: String) -> BridgeFuture<'_, Result<(), String>>;
     fn resolve_approval(&self, device: AuthenticatedDevice, approval_id: String, resolution: ApprovalResolution) -> BridgeFuture<'_, Result<(), String>>;
     fn relay_preview(&self, _device: AuthenticatedDevice, _req: RemoteRelayPreviewReq) -> BridgeFuture<'_, Result<RemoteRelayPreview, String>> { ready!(Err("unavailable".into())) }
@@ -212,6 +220,7 @@ pub(super) fn build_remote_router_with_receipts(auth: RemoteAuthStore, bridge: A
         .route("/api/remote/sessions", get(recent_sessions))
         .route("/api/remote/sessions/search", get(search_sessions))
         .route("/api/remote/sessions/{provider}/{id}", get(session_transcript))
+        .route("/api/remote/sessions/{provider}/{id}/swarm", get(session_swarm))
         .route("/api/remote/threads", get(list_threads))
         .route("/api/remote/threads/{id}", get(snapshot))
         .route("/api/remote/threads/{id}/recovery", get(thread_recovery))
@@ -479,6 +488,7 @@ async fn recent_sessions(State(s): S) -> Response { json(s.bridge.recent_session
 
 #[derive(Deserialize, Default)]
 struct SearchSessionsParams {
+    #[serde(default)] scope: SessionSearchScope,
     #[serde(default)] q: String,
     #[serde(default)] provider: Option<String>,
     #[serde(default)] limit: Option<usize>,
@@ -496,7 +506,7 @@ async fn search_sessions(State(s): S, Query(p): Query<SearchSessionsParams>) -> 
         _ => None,
     });
     let limit = Some(p.limit.unwrap_or(30).clamp(1, 50));
-    json(s.bridge.search_sessions(RemoteSessionSearchQuery { q, provider, limit }).await)
+    json(s.bridge.search_sessions(RemoteSessionSearchQuery { q, provider, limit, scope: p.scope }).await)
 }
 
 async fn session_transcript(State(s): S, Path((provider, id)): Path<(String, String)>) -> Response {
@@ -505,6 +515,16 @@ async fn session_transcript(State(s): S, Path((provider, id)): Path<(String, Str
         && t.provider == p
     { return json(t); }
     error(StatusCode::NOT_FOUND, "session not found")
+}
+
+async fn session_swarm(State(s): S, Path((provider, id)): Path<(String, String)>) -> Response {
+    let Ok(p) = serde_json::from_value::<Provider>(Value::String(provider)) else {
+        return error(StatusCode::NOT_FOUND, "session not found");
+    };
+    match s.bridge.session_swarm(p, &id).await {
+        Ok(val) => json(val),
+        Err((status, msg)) => (status, Json(json!({ "error": msg }))).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -637,8 +657,10 @@ async fn create_thread(State(s): S, Extension(d): Device, Payload(p): Payload<Cr
 }
 
 #[derive(Deserialize)] struct AttachmentId { id: String }
+#[derive(Deserialize)] struct RemoteAttachment { #[serde(default)] id: Option<String>, #[serde(default)] path: Option<String> }
+impl RemoteAttachment { fn into_id(self) -> String { self.id.filter(|s| !s.is_empty()).or(self.path).unwrap_or_default() } }
 #[derive(Deserialize)] struct Turn { #[serde(default)] attachments: Option<Vec<AttachmentId>>, prompt: String, settings: Option<ProviderSettings>, command_id: String }
-#[derive(Deserialize)] struct Steer { expected_turn_id: String, prompt: String, command_id: String }
+#[derive(Deserialize)] struct Steer { #[serde(default)] attachments: Option<Vec<RemoteAttachment>>, expected_turn_id: String, prompt: String, command_id: String }
 #[derive(Deserialize)] struct Interrupt { turn_id: Option<String>, command_id: String }
 #[derive(Deserialize)] struct Activate { account_id: String }
 
@@ -822,7 +844,9 @@ async fn get_attachment(State(s): S, Extension(d): Device, Path(id): Path<String
     s.bridge.get_attachment(d, id, headers).await
 }
 async fn steer_turn(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<Steer>) -> Response {
-    ack(s.bridge.steer_turn(d, id, p.expected_turn_id, p.prompt, p.command_id).await)
+    let ids: Vec<String> = p.attachments.unwrap_or_default().into_iter().map(RemoteAttachment::into_id).collect();
+    if !ids.iter().all(|i| valid_attachment_id(i)) { return error(StatusCode::BAD_REQUEST, "attachment_not_allowed"); }
+    ack(s.bridge.steer_turn_with_attachments(d, id, p.expected_turn_id, p.prompt, ids, p.command_id).await)
 }
 async fn interrupt_turn(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<Interrupt>) -> Response {
     ack(s.bridge.interrupt_turn(d, id, p.turn_id, p.command_id).await)
@@ -997,5 +1021,72 @@ mod tests {
             let bytes = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body, "{result:?}");
         }
+    }
+
+    struct SwarmBridge;
+    impl RemoteBridge for SwarmBridge {
+        fn capabilities(&self) -> BridgeFuture<'_, Vec<ProviderCapabilities>> { ready!(Vec::new()) }
+        fn cook_order(&self) -> BridgeFuture<'_, Vec<CookOrderProjection>> { ready!(Vec::new()) }
+        fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>> { ready!(Vec::new()) }
+        fn get_snapshot(&self, _: String) -> BridgeFuture<'_, Option<ThreadSnapshot>> { ready!(None) }
+        fn create_thread(&self, _: AuthenticatedDevice, _: Provider, _: Option<String>, _: Option<String>, _: Option<ProviderSettings>, _: Option<String>, _: String) -> BridgeFuture<'_, Result<HarnessThreadSummary, String>> { ready!(Err("unsupported".into())) }
+        fn send_turn(&self, _: AuthenticatedDevice, _: String, _: String, _: Option<ProviderSettings>, _: String) -> BridgeFuture<'_, Result<Option<String>, String>> { ready!(Err("unsupported".into())) }
+        fn steer_turn(&self, _: AuthenticatedDevice, _: String, _: String, _: String, _: String) -> BridgeFuture<'_, Result<(), String>> { ready!(Err("unsupported".into())) }
+        fn interrupt_turn(&self, _: AuthenticatedDevice, _: String, _: Option<String>, _: String) -> BridgeFuture<'_, Result<(), String>> { ready!(Err("unsupported".into())) }
+        fn resolve_approval(&self, _: AuthenticatedDevice, _: String, _: ApprovalResolution) -> BridgeFuture<'_, Result<(), String>> { ready!(Err("unsupported".into())) }
+        fn handle_ws(&self, _: WebSocket, _: AuthenticatedDevice, _: broadcast::Receiver<String>) -> BridgeFuture<'_, ()> { ready!(()) }
+        fn session_swarm<'a>(&'a self, provider: Provider, id: &'a str) -> BridgeFuture<'a, Result<Value, (StatusCode, String)>> {
+            let id = id.to_owned();
+            Box::pin(async move {
+                if provider != Provider::Antigravity || id != "coord-1" {
+                    return Err((StatusCode::NOT_FOUND, "not_found".into()));
+                }
+                Ok(json!({
+                    "available": true,
+                    "swarm_id": id,
+                    "title": "Mobile Swarm",
+                    "head": 2,
+                    "members": [
+                        { "name": "coordinator", "conversation_id": "coord-1", "role": "coordinator", "state": "waiting", "killed": false, "last_read_seq": 2 }
+                    ],
+                    "board": [
+                        { "seq": 1, "agent": "coordinator", "text": "Kickoff", "mentions": [] }
+                    ],
+                    "screenshots": []
+                }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_session_swarm_requires_auth_and_returns_snapshot() {
+        use axum::{body::{Body, to_bytes}, extract::Request};
+        async fn dispatch<S: axum::ServiceExt<Request>>(r: &mut S, req: Request) -> S::Response
+        where S::Error: std::fmt::Debug { r.call(req).await.unwrap() }
+
+        let auth = RemoteAuthStore::new();
+        let phone = auth.redeem_invite(&auth.create_invite("https://fixture.invalid", 60, false, false).code, "Phone").unwrap();
+        let mut service = build_remote_router(auth, Arc::new(SwarmBridge)).into_service::<Body>();
+
+        let unauth = Request::get("/api/remote/sessions/antigravity/coord-1/swarm")
+            .body(Body::empty()).unwrap();
+        assert_eq!(dispatch(&mut service, unauth).await.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = Request::get("/api/remote/sessions/antigravity/coord-1/swarm")
+            .header(header::AUTHORIZATION, format!("Bearer {}", phone.bearer_token))
+            .body(Body::empty()).unwrap();
+        let reply = dispatch(&mut service, authed).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&to_bytes(reply.into_body(), 16_384).await.unwrap()).unwrap();
+        assert_eq!(body["available"], json!(true));
+        assert_eq!(body["swarm_id"], json!("coord-1"));
+        assert_eq!(body["title"], json!("Mobile Swarm"));
+        assert_eq!(body["members"][0]["name"], json!("coordinator"));
+        assert_eq!(body["board"][0]["text"], json!("Kickoff"));
+
+        let wrong_provider = Request::get("/api/remote/sessions/codex/coord-1/swarm")
+            .header(header::AUTHORIZATION, format!("Bearer {}", phone.bearer_token))
+            .body(Body::empty()).unwrap();
+        assert_eq!(dispatch(&mut service, wrong_provider).await.status(), StatusCode::NOT_FOUND);
     }
 }

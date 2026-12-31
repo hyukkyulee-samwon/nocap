@@ -45,13 +45,13 @@ export const PlanCard = memo(function PlanCard({ steps, text, ko, streaming = tr
       {stopped > 0 && <span>· {L(ko, `${stopped} stopped`, `중단 ${stopped}개`)}</span>}
       {failed > 0 && <span className="text-[var(--danger-ink)]">· {L(ko, `${failed} failed`, `실패 ${failed}`)}</span>}
     </header>
-    {text && <p className="whitespace-pre-wrap">{text}</p>}
+    {text && <p className="whitespace-pre-wrap leading-[1.55] [word-break:keep-all] [overflow-wrap:anywhere]">{text}</p>}
     <ol className="space-y-1.5">{rows.map((s, i) => {
       const [Icon, tone, style, en, kr] = stepLooks[!streaming && states[first + i] === 'active' ? 'pending' : states[first + i]];
       return <li key={first + i} className="flex items-start gap-2">
         {Icon ? <Icon role="img" aria-label={L(ko, en, kr)} size={14} className={'mt-0.5 shrink-0 ' + tone}/>
           : <span role="img" aria-label={L(ko, en, kr)} className="mt-0.5 grid size-3.5 shrink-0 place-items-center"><span className={`size-2 rounded-full bg-[var(--chat-accent)] ${pulse}`}/></span>}
-        <span className={'min-w-0 break-words ' + style}>{s.step}</span>
+        <span className={'min-w-0 leading-[1.55] [word-break:keep-all] [overflow-wrap:anywhere] ' + style}>{s.step}</span>
       </li>;
     })}</ol>
     {hidden > 0 && <button type="button" aria-expanded={all} onClick={() => setAll(v => !v)} className="rounded-md text-[11.5px] font-medium text-[var(--ink-secondary)] underline-offset-2 hover:text-[var(--ink)] hover:underline">
@@ -75,7 +75,7 @@ const AssistantRow = memo(function AssistantRow({ provider, lead, streaming, cla
   provider: ProviderKind; lead?: boolean; streaming?: boolean; className?: string; children: ReactNode;
 }) {
   return <div className={'min-w-0 ' + className}>
-    {lead && <header className="mb-1.5 flex items-center gap-2 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+    {lead && <header className="mb-2 flex items-center gap-2 text-[12px] font-semibold tracking-[-0.01em] text-[var(--ink-secondary)]">
       <span aria-hidden="true" className={'size-1.5 shrink-0 rounded-full bg-[var(--chat-accent)] ' + (streaming ? pulse : '')}/>{providerNames[provider]}
     </header>}{children}
   </div>;
@@ -202,7 +202,9 @@ export const MessageAttachments = memo(function MessageAttachments({ attachments
   </>;
 });
 
-export const ChatMessage = memo(function ChatMessage({ role, text, attachments, provider, timestamp, ko, redacted, lead = true, streaming, incomplete, bare }: {
+export const ChatMessage = memo(function ChatMessage({ role, text, attachments, provider, timestamp, ko, redacted, lead = true, streaming, incomplete, bare, agentId }: {
+  /** The helper agent that wrote this, when it was not the main one. */
+  agentId?: string;
   messageId?: string; archived?: boolean; incomplete?: boolean; completed?: boolean; role: ChatItem['role']; text: string;
   attachments?: ChatAttachmentMeta[]; provider: ProviderKind; timestamp?: string | null; ko: boolean; redacted?: boolean; lead?: boolean; streaming?: boolean; bare?: boolean;
 }) {
@@ -211,9 +213,9 @@ export const ChatMessage = memo(function ChatMessage({ role, text, attachments, 
   useLayoutEffect(() => { if (searching && long) setFull(true); }, [searching, long]);
   const shown = clipped ? text.slice(0, limit) + (user ? '\n…' : '\n\n…') : text, time = timestamp ? formatShortDate(timestamp, ko ? 'ko' : 'en') : '';
   const hasAttachments = !!attachments?.length, hasText = !!text.trim();
-  const quiet = 'opacity-75 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 motion-reduce:transition-none';
+  const quiet = 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-75 transition-opacity motion-reduce:transition-none';
   const footer = <footer className="flex min-h-4 flex-wrap items-center gap-1 text-[11px] text-[var(--ink-muted)]">
-    {clipped && !redacted && <button type="button" onClick={() => setFull(true)} className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] underline-offset-2 hover:underline">
+    {clipped && !redacted && <button type="button" onClick={() => setFull(true)} className="opacity-100 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] underline-offset-2 hover:underline">
       {L(ko, `Show all (${text.length.toLocaleString()} chars)`, `전체 보기 (${text.length.toLocaleString()}자)`)}
     </button>}
     {time && <span className={'font-mono-num px-1 ' + quiet}>{time}</span>}
@@ -224,18 +226,22 @@ export const ChatMessage = memo(function ChatMessage({ role, text, attachments, 
   if (user) {
     const showBubble = hasText || !hasAttachments;
     return <article className="group flex flex-col items-end gap-1.5">
-      {hasAttachments && <div className="flex max-w-[80%] min-w-0 justify-end">
+      {hasAttachments && <div className="flex max-w-[82%] sm:max-w-[76%] min-w-0 justify-end">
         <MessageAttachments attachments={attachments} ko={ko} redacted={redacted} alignEnd/>
       </div>}
-      {showBubble && <div className="max-w-[80%] min-w-0 rounded-[10px] border border-[var(--chat-user-border)] bg-[var(--chat-user-bg)] px-3.5 py-2 whitespace-pre-wrap break-words text-[14.5px] leading-[1.6] text-[var(--chat-user-ink)]">
+      {showBubble && <div className="chat-user-bubble max-w-[82%] sm:max-w-[76%] min-w-0 rounded-[16px] rounded-br-[6px] border border-[var(--chat-user-border)] bg-[var(--chat-user-bg)] px-4 py-2.5 whitespace-pre-wrap [word-break:keep-all] [overflow-wrap:anywhere] text-[14.75px] leading-[1.68] text-[var(--chat-user-ink)] shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
         {redacted ? L(ko, '[Prompt hidden in privacy mode]', '[프라이버시 모드에서 프롬프트를 숨겼습니다]') : shown}
       </div>}
       {footer}
     </article>;
   }
+  const helper = L(ko, 'Helper agent', '보조 에이전트');
   const reply = <article className="group min-w-0 space-y-1.5">
+    {agentId && <p title={redacted ? helper : `${helper} · ${agentId}`} className="flex w-fit max-w-full items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-px font-mono text-[10.5px] text-[var(--ink-muted)]">
+      <Bot size={11} role="img" aria-label={helper} className="shrink-0"/><span className="min-w-0 truncate">{redacted ? helper : agentId}</span>
+    </p>}
     {role !== 'assistant' && <p className="text-[11px] font-medium uppercase tracking-wide text-[var(--ink-muted)]">{role}</p>}
-    {(hasText || !hasAttachments) && <div className="chat-prose text-[15px] leading-[1.72]">{redacted ? <p className="text-[var(--ink-secondary)]">{L(ko, '[Response hidden in privacy mode]', '[프라이버시 모드에서 응답을 숨겼습니다]')}</p> : <LazyMarkdownContent text={shown}/>}</div>}
+    {(hasText || !hasAttachments) && <div className="chat-prose text-[14.75px] leading-[1.76] [word-break:keep-all] [overflow-wrap:anywhere]">{redacted ? <p className="text-[var(--ink-secondary)]">{L(ko, '[Response hidden in privacy mode]', '[프라이버시 모드에서 응답을 숨겼습니다]')}</p> : <LazyMarkdownContent text={shown}/>}</div>}
     {hasAttachments && <MessageAttachments attachments={attachments} ko={ko} redacted={redacted}/>}
     {footer}
   </article>;
@@ -388,6 +394,11 @@ export function durationLabel(sec: number, ko: boolean) {
 export const awaitsResult = (it: ChatItem) => { const m = rec(it.metadata); return rec(m?.block)?.type === 'tool_use' && !m?.tool_result; };
 /** The status to show. A call without a result is in progress, and once its turn is over nothing is claimed about it. */
 export const statusOf = (it: ChatItem) => (phaseOf(it.status) === 'done' && awaitsResult(it) ? 'in_progress' : it.status);
+/** The patch a step shows. A new file from Claude has no hunks of its own, so its content stands in once the call has succeeded. */
+function stepDiff(item: ChatItem) {
+  const patch = itemDiff(item); if (patch || item.kind !== 'tool_call') return patch;
+  const phase = phaseOf(statusOf(item)); return isChangePhase(phase) && !isActivePhase(phase) ? reviewDiff(item) : '';
+}
 const subagentTools = new Set(['invoke_subagent', 'Task', 'Agent']);
 export const isSubagentCall = (it: ChatItem) => it.kind === 'subagent' || (it.kind === 'tool_call' && subagentTools.has(it.tool_name ?? ''));
 const subagentsLabel = (n: number, ko: boolean) => L(ko, `Started ${n} subagents`, `에이전트 ${n}개 실행`);
@@ -508,16 +519,30 @@ export function toolSummary(item: ChatItem, provider: ProviderKind, ko: boolean,
     const input = rec(meta?.tool_input) ?? rec(rec(meta?.block)?.input), key = claudeArgs.find(n => str(input?.[n])), arg = key && str(input?.[key]);
     // The end of a path says which file it is, and what is looked for more than where.
     const path = key?.endsWith('path') ? shortPath(arg) : undefined, detail = (icon === Search && [str(input?.pattern), path].filter(Boolean).join(' · ')) || (path ?? arg);
-    if (item.tool_name === 'Edit') return { icon, name: input?.old_string === '' ? L(ko, 'Create', '파일 생성') : L(ko, 'Update', '파일 수정'), detail, call: !ko };
+    if (item.tool_name === 'Edit' || item.tool_name === 'MultiEdit' || item.tool_name === 'Write') {
+      const edits = Array.isArray(input?.edits) ? input.edits : undefined;
+      const creating = item.tool_name === 'Write' ? rec(meta?.tool_use_result)?.type !== 'update'
+        : edits ? edits.length > 0 && edits.every(e => rec(e)?.old_string === '') : input?.old_string === '';
+      return { icon, name: creating ? L(ko, 'Create', '파일 생성') : L(ko, 'Update', '파일 수정'), detail, call: !ko };
+    }
     const said = str(input?.description);
     if (item.tool_name === 'Bash') return { icon, name: 'Bash', say: said, detail, call: true, runsCommand: true, command: str(input?.command) };
     return { icon, name: item.tool_name, say: key === 'description' ? said : undefined, detail, call: true };
   }
   if (provider === 'codex') {
+    const args = rec(meta?.arguments);
     if (str(meta?.type) === 'webSearch') return { icon: Globe, name: tense(Globe, 'Searched', '검색함'), detail: str(meta?.query) };
-    if (subagent) return { icon: Bot, name: tense(Bot, 'Ran agent', '에이전트 실행함'), detail: str(meta?.prompt) ?? (item.tool_name === 'wait' ? undefined : item.tool_name) };
-    const tool = [str(meta?.server), item.tool_name].filter(Boolean).join('.');
-    if (tool) return { icon, name: tense(icon, 'Called', '호출함'), detail: tool, runsCommand: item.tool_name === 'exec_command' || item.tool_name === 'run_command' };
+    if (subagent) return { icon: Bot, name: tense(Bot, 'Ran agent', '에이전트 실행함'), detail: str(meta?.prompt) ?? str(args?.prompt) ?? str(args?.message) ?? titled ?? (item.tool_name === 'wait' ? undefined : item.tool_name) };
+    // A live call is already named `server/tool`.
+    const tool = item.tool_name?.includes('/') ? item.tool_name : [str(meta?.server), item.tool_name].filter(Boolean).join('.');
+    const argKey = ['file_path', 'path', 'query', 'pattern', 'url', 'cmd', 'command', 'prompt', 'message', 'workdir', 'cwd', 'input'].find(k => str(args?.[k]));
+    const rawArg = argKey && str(args?.[argKey]), argDetail = argKey?.endsWith('path') || argKey === 'workdir' || argKey === 'cwd' ? shortPath(rawArg) : rawArg;
+    const said = !argDetail ? str(args?.toolSummary) ?? str(args?.description) : undefined;
+    if (tool) return {
+      icon, name: argDetail || said ? (running ? doingLabel(icon, ko) : tool) : tense(icon, 'Called', '호출함'),
+      say: said, detail: argDetail ? (running ? `${tool} · ${argDetail}` : argDetail) : tool, call: !running && Boolean(argDetail || said),
+      runsCommand: item.tool_name === 'exec_command' || item.tool_name === 'run_command', command: str(args?.cmd) ?? str(args?.command),
+    };
   }
   return { icon, name: generic };
 }
@@ -557,7 +582,15 @@ function Step({ ko, streaming, icon: Icon, name, say, detail, call, status, deni
   </div>;
 }
 
-const INDENT_LEVELS = 4, AUTO_OPEN_AGENTS = 8;
+const INDENT_LEVELS = 4, AUTO_OPEN_AGENTS = 8, AUTO_DIFF_LINES = 240;
+const commandTools = new Set(['Bash', 'run_command', 'exec_command', 'shell', 'shell_command', 'local_shell']);
+const runsCommand = (it: ChatItem) => it.kind === 'command' || commandTools.has(it.tool_name ?? '');
+const countLines = (s: string, cap = AUTO_DIFF_LINES + 1) => {
+  if (!s) return 0;
+  let n = 1;
+  for (let at = s.indexOf('\n'); at >= 0 && n < cap; at = s.indexOf('\n', at + 1)) n++;
+  return n;
+};
 /** Indented wrappers around a node. Past the cap, nesting costs no width. */
 const IndentContext = createContext(0);
 /** Subagents that start closed because their turn has too many siblings. */
@@ -586,16 +619,18 @@ export function failedPatchMessage(phase: Phase | undefined, text: string, patch
 const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, children }: { item: ChatItem; provider: ProviderKind; ko: boolean; streaming: boolean; children?: ReactNode }) {
   const [choice, setChoice] = useState<boolean>(), [raw, setRaw] = useState(false), hasChildren = Children.count(children) > 0;
   useReveal([item], setChoice);
-  const { icon, name, say, detail, call, command, output: legacyOut } = toolSummary(item, provider, ko, streaming);
-  const text = item.text || legacyOut || '', status = statusOf(item), phase = phaseOf(status), patch = itemDiff(item), stats = subagentStats(item, ko);
-  const folded = useContext(FoldContext).has(item.id);
+  const { icon, name, say, detail, call, runsCommand: isCmd, command, output: legacyOut } = toolSummary(item, provider, ko, streaming);
+  const text = item.text || legacyOut || '', status = statusOf(item), phase = phaseOf(status), patch = stepDiff(item), stats = subagentStats(item, ko);
+  const folded = useContext(FoldContext).has(item.id), patchLines = countLines(patch);
   // A running command opens to show its output, but not when the agent has put into words what it does.
-  const open = choice ?? ((hasChildren && !folded) || item.kind === 'file_change' || item.kind === 'diff' || (item.kind === 'command' && ((streaming && isActivePhase(phase) && !say) || phase === 'failed')));
+  const open = choice ?? ((hasChildren && !folded)
+    || ((item.kind === 'file_change' || item.kind === 'diff' || Boolean(patch)) && patchLines <= AUTO_DIFF_LINES)
+    || ((item.kind === 'command' || Boolean(isCmd) || runsCommand(item)) && ((streaming && isActivePhase(phase) && !say) || phase === 'failed')));
   const lines = provider === 'claude' && !patch && (item.kind === 'tool_call' || item.kind === 'command') ? text.trim().split('\n') : [];
   const preview = lines[0] ? <><pre className={outCls + ' max-h-[5.2em] overflow-hidden'}>{lines.slice(0, 3).join('\n').slice(0, 480)}</pre>{lines.length > 3 && <p className="text-[var(--ink-muted)]">{L(ko, `… +${lines.length - 3} lines`, `… +${lines.length - 3}줄`)}</p>}</> : undefined;
   const failure = failedPatchMessage(phase, item.text, patch);
   const content: ReactNode = patch ? <>{failure && <pre className={outCls + ' max-h-60'}>{failure}</pre>}<UnifiedDiff diff={patch} ko={ko}/></>
-    : (item.kind === 'command' || command) && (command || item.cwd || text) ? <div className="overflow-hidden rounded-[8px] border border-[var(--chat-term-border)] bg-[var(--chat-term-bg)] font-mono text-[11.5px] leading-relaxed text-[var(--chat-term-ink)]">
+    : (item.kind === 'command' || Boolean(isCmd) || runsCommand(item) || command) && (command || item.cwd || text) ? <div className="overflow-hidden rounded-[8px] border border-[var(--chat-term-border)] bg-[var(--chat-term-bg)] font-mono text-[11.5px] leading-relaxed text-[var(--chat-term-ink)]">
       {command && <p className="whitespace-pre-wrap break-all border-b border-dashed border-[var(--chat-term-border)] px-3 py-2"><span aria-hidden="true" className="select-none text-[var(--chat-term-muted)]">$ </span>{command}</p>}
       {item.cwd && <p className={'truncate px-3 pt-2 text-[var(--chat-term-muted)] ' + (text ? '' : 'pb-2')}>{item.cwd}</p>}
       {text && <pre className="max-h-96 overflow-auto p-3">{text}</pre>}
@@ -616,7 +651,7 @@ const Block = memo(function Block({ item, provider, ko, redacted, bare, lead, li
   item: ChatItem; provider: ProviderKind; ko: boolean; redacted?: boolean; bare?: boolean; lead?: boolean; live?: boolean; streaming: boolean; activeTurnId?: string; children?: ReactNode;
 }) {
   const { kind, text, title } = item;
-  if (kind === 'message') return <ChatMessage messageId={item.id} role={item.role} text={text} attachments={parseAttachments(item.metadata)} timestamp={item.timestamp} provider={provider} ko={ko} redacted={redacted} bare={bare} lead={lead} streaming={live} incomplete={streaming && isWritingReply(item, activeTurnId)} completed={isCompletedReply(item, activeTurnId)}/>;
+  if (kind === 'message') return <ChatMessage messageId={item.id} agentId={str(rec(item.metadata)?.agent_id)?.trim()} role={item.role} text={text} attachments={parseAttachments(item.metadata)} timestamp={item.timestamp} provider={provider} ko={ko} redacted={redacted} bare={bare} lead={lead} streaming={live} incomplete={streaming && isWritingReply(item, activeTurnId)} completed={isCompletedReply(item, activeTurnId)}/>;
   if (kind === 'plan') return item.plan_steps?.length || text?.trim() ? <PlanCard steps={item.plan_steps ?? []} text={text} ko={ko} streaming={streaming}/> : null;
   const switched = cliSwitch(item);
   if (switched) return <Divider>{switched.from && switched.to ? L(ko, `${providerNames[switched.to]} continues from here`, `여기서부터 ${providerNames[switched.to]}`) : text}</Divider>;
@@ -663,7 +698,7 @@ function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[
   const visit = (item: ChatItem, top: boolean) => {
     // A thought is not a step, or the parts would not add up to the count.
     if (!stepKinds.has(item.kind) || item.kind === 'reasoning') return;
-    const s = toolSummary(item, provider, ko, streaming), p = phaseOf(statusOf(item)), sec = durationOf(item), patch = itemDiff(item);
+    const s = toolSummary(item, provider, ko, streaming), p = phaseOf(statusOf(item)), sec = durationOf(item), patch = stepDiff(item);
     only = count++ ? undefined : s; if (s.runsCommand) cmds++; if (s.icon === FileText) reads++; if (s.icon === Search) searches++; if (s.icon === Pencil) edits++; if (isSubagentCall(item)) agents++;
     if (streaming && (!p || isActivePhase(p))) running++; else if (isActivePhase(p)) cut++; else if (top) ended.push({ id: item.id, failed: p === 'failed', summary: s });
     if (p === 'failed') failed++; if (isAutoDenied(item, provider)) denied++; else if (p === 'stopped') stopped++;
@@ -728,7 +763,8 @@ const ActivityGroup = memo(function ActivityGroup({ items, current, children, ..
   // Nobody tells when one in the background ends.
   const outcome = items.every(isSubagentCall) ? busy > 0 && !items.some(inBackground) ? L(ko, `${busy} subagent${busy === 1 ? '' : 's'} working`, `에이전트 ${busy}개 작업 중`) : subagentsLabel(items.length, ko)
     : !count ? working ? L(ko, 'Thinking', '생각하는 중') : L(ko, 'Thought', '생각') : L(ko, `${count} steps`, `${count}개 단계${done ? ' 완료' : ''}`);
-  return <section className={indent ? card : 'min-w-0'}>
+  const calmBar = 'min-w-0 rounded-lg border border-transparent bg-[color-mix(in_srgb,var(--ink)_3%,transparent)] transition-colors';
+  return <section className={indent ? (open || halted ? card : calmBar) : 'min-w-0'}>
     <button type="button" aria-expanded={!!open} aria-controls={panel} onClick={() => setOpen(v => !v)} className="flex w-full min-w-0 items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)]">
       {working ? <span aria-label={L(ko, 'In progress', '진행 중')} role="img" className={`mx-1 size-1.5 shrink-0 rounded-full bg-[var(--chat-accent)] ${open ? '' : pulse}`}/>
         : <Icon size={14} aria-hidden="true" className={'shrink-0 ' + (failed ? 'text-[var(--danger-ink)]' : denied ? 'text-[var(--warn-ink)]' : done ? 'text-[var(--ok-ink)]' : 'text-[var(--ink-muted)]')}/>}
@@ -751,7 +787,7 @@ const ActivityGroup = memo(function ActivityGroup({ items, current, children, ..
 }, sameActivityGroup);
 
 const SubagentFold = memo(function SubagentFold({ items, ko, streaming, children }: { items: ChatItem[]; ko: boolean; streaming: boolean; children: ReactNode }) {
-  const [open, setOpen] = useState(false), phases = items.map(it => phaseOf(it.status));
+  const [open, setOpen] = useState(false), phases = items.map(it => phaseOf(statusOf(it)));
   useReveal(items, setOpen);
   const status = phases.some(isActivePhase) ? 'in_progress' : phases.includes('failed') ? 'failed' : phases.every(p => p === 'done') ? 'completed' : undefined;
   return <Step ko={ko} streaming={streaming} icon={Bot} name={subagentsLabel(items.length, ko)} status={status} open={open} onToggle={() => setOpen(v => !v)}>{children}</Step>;
@@ -1025,9 +1061,11 @@ function turnsByLastRow(rows: ChatItem[][], items: ChatItem[]) {
 /** Seconds from the user's message to the agent's last word, for a turn with steps. A restored chat has no times of its own. */
 function workedFor(rows: ChatItem[][], { id, first, last, items, mute }: Turn) {
   const next = (i: number, by: number) => { do i += by; while (rows[i] && isLocal(rows[i][0])); return i; };
-  const same = (i: number) => !!id && rows[i]?.[0].turn_id === id, end = items[items.length - 1];
+  let endIdx = items.length - 1;
+  while (endIdx >= 0 && items[endIdx].kind === 'artifact') endIdx--;
+  const same = (i: number) => !!id && rows[i]?.[0].turn_id === id, end = items[endIdx];
   // Nothing tells when a stopped turn ended. A compaction, or a message sent into the turn, splits it: the work went on below.
-  if (end.kind !== 'message' || mute || !isChangePhase(phaseOf(end.status)) || same(next(last, 1))) return undefined;
+  if (!end || end.kind !== 'message' || mute || !isChangePhase(phaseOf(end.status)) || same(next(last, 1))) return undefined;
   let start = next(first, -1); while (same(next(start, -1))) start = next(start, -1);
   const prompt = rows[start]?.[0]; if (!prompt || !isPrompt(prompt)) return undefined;
   if (!rows.slice(start, last + 1).some(run => run.some(it => stepKinds.has(it.kind) && it.kind !== 'reasoning'))) return undefined;
@@ -1102,7 +1140,7 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
     const current = activeTurnId && turn.id ? turn.id === activeTurnId : i === rows.length - 1;
     if (streaming && (current || working(turn.items))) return [];
     const id = turn.items[0].id, sec = workedFor(rows, turn);
-    return [sec !== undefined && <p key={'worked:' + id} className="mt-2 text-[11.5px] text-[var(--ink-muted)]">{L(ko, `Worked for ${durationLabel(sec, ko)}`, `${durationLabel(sec, ko)} 동안 작업함`)}</p>,
+    return [sec !== undefined && <p key={'worked:' + id} className="mt-1.5 text-[11px] text-[var(--ink-muted)]/80">{L(ko, `Worked for ${durationLabel(sec, ko)}`, `${durationLabel(sec, ko)} 동안 작업함`)}</p>,
       !redacted && <ChangedFilesCard key={'files:' + id} items={turn.items} descendants={children} provider={rowProviders[i]} ko={ko} cwd={cwd}/>];
   };
   return <RevealContext.Provider value={reveal}><FoldContext.Provider value={folded}><div>
@@ -1110,7 +1148,7 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
     {visible.flatMap((run, idx) => {
       const i = start + idx, it = run[0], before = rows[i - 1]?.[0];
       return [<RunRow key={it.id} run={run} childrenMap={children} provider={rowProviders[i]} skin={rowProviders[i] === provider ? undefined : rowProviders[i]} ko={ko} redacted={redacted} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest && inActiveTurn(it)} current={!!streaming && i === rows.length - 1 && inActiveTurn(it)} streaming={streaming ?? true}
-        gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-6' : 'mt-3.5'} activeTurnId={activeTurnId}/>, ...afterTurn(i)];
+        gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-8' : 'mt-3.5'} activeTurnId={activeTurnId}/>, ...afterTurn(i)];
     })}
   </div></FoldContext.Provider></RevealContext.Provider>;
 });

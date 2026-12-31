@@ -4,6 +4,8 @@ import type { ChatItem, ProviderKind, SideExchange } from '../../types';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
 import { isComposerSendKey, SendKeyToggle, sideCommandFor, sidePromotion, useComposerGuard, useComposerSendKey } from './ComposerExtras';
 import type { StudioSnapshot } from './useHarnessStream';
+import { useComposerHeight } from './composerInput';
+import { RightPanelResize } from './RightPanelResize';
 import { followsLatest } from './paneScroll';
 
 export interface SideChatSession { provider?: ProviderKind; threadId?: string; temporary?: boolean; exchanges: SideExchange[]; asking?: string; notice?: string; }
@@ -18,7 +20,7 @@ const voice: Record<ProviderKind, [string, string, string, string, string]> = {
 const tool = 'inline-flex cursor-pointer items-center justify-center gap-1 rounded-[5px] px-2 py-1 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-40';
 const muted = 'text-xs text-[var(--ink-muted)]', speaker = 'mb-1 text-[11px] font-semibold text-[var(--ink-secondary)]';
 const toolKinds = new Set<ChatItem['kind']>(['command', 'file_change', 'tool_call', 'subagent']);
-const panelCls = 'absolute inset-y-0 right-0 z-30 flex w-[clamp(300px,26vw,440px)] max-w-full shrink-0 flex-col border-l border-[var(--border)] bg-[var(--surface)] shadow-lg lg:static lg:z-auto lg:shadow-none';
+const panelCls = 'ws-right-panel flex min-w-0 shrink-0 flex-col border-l border-[var(--border)] bg-[var(--surface)]';
 const OVER_SEL = '[role="dialog"], [aria-modal="true"], dialog[open], [role="listbox"], [role="menu"], [data-controls-open]';
 /** These use Escape themselves, or are not the panel's to answer for. */
 const OWN_ESC_SEL = 'input, textarea, select, [contenteditable], [data-diff-panel], [role="search"]';
@@ -59,6 +61,7 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
   const [showEarlier, setShowEarlier] = useState(false);
   const viewport = useRef<HTMLDivElement>(null), field = useRef<HTMLTextAreaElement>(null), follow = useRef(true), guard = useComposerGuard(), [sendKey] = useComposerSendKey();
   const { threadId, exchanges, asking, notice } = session;
+  useComposerHeight(field, draft, 112, !privacy);
   const lastTop = useRef(0);
   useLayoutEffect(() => { if (busy) follow.current = true; }, [busy]);
   useLayoutEffect(() => {
@@ -95,17 +98,21 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
   async function send() { if (!canSend) return; try { await onSend(draft.trim()); } catch (e) { onError(e); } }
   const copyAnswer = async () => { try { await navigator.clipboard.writeText(answer); } catch (e) { onError(e); } };
   const t = (kr: string, en: string) => ko ? kr : en, promotion = sidePromotion(session, provider);
-  const actions: [string, boolean, () => void, React.ReactNode, string?][] = [
+  const actions: [string, boolean, () => void, React.ReactNode, string?, string?][] = [
     ...(active && onStop ? [[ko ? '중단' : 'Stop', status === 'stopping', onStop, <Square key="s" size={10} fill="currentColor"/>] as [string, boolean, () => void, React.ReactNode]] : []),
     [ko ? '복사' : 'Copy', !answer, () => void copyAnswer(), <Copy key="c" size={12}/>],
-    [claude ? (ko ? '메인 입력창 삽입' : 'Insert into main') : (ko ? '메인 입력창에 삽입' : 'Insert into main composer'), !answer, () => onInsert(answer), <ArrowDownLeft key="i" size={12}/>],
+    [claude ? (ko ? '메인 입력창 삽입' : 'Insert into main') : (ko ? '메인 입력창에 삽입' : 'Insert into main composer'), !answer, () => onInsert(answer), <ArrowDownLeft key="i" size={12}/>, undefined, t('메인에 삽입', 'Insert')],
     [claude ? t('분기', 'Fork') : t('2분할로 승격', 'Promote to Pane B'), busy || !promotion, onPromote, claude ? <GitFork key="p" size={12}/> : <Columns2 key="p" size={12}/>,
-      !promotion && exchanges.length ? t('다른 CLI에서 받은 답변입니다. 원래 CLI로 전환해 주세요.', 'This answer came from another CLI. Switch back to promote it.') : undefined],
+      !promotion && exchanges.length ? t('다른 CLI에서 받은 답변입니다. 원래 CLI로 전환해 주세요.', 'This answer came from another CLI. Switch back to promote it.') : undefined, claude ? t('분기', 'Fork') : t('분할', 'Split')],
     [ko ? '초기화' : 'Clear', waiting || !!asking, () => { setDraft(''); setShowEarlier(false); onClear(); }, <RotateCcw key="r" size={12}/>],
   ];
+  const toolbar = <div className="side-composer-actions flex min-w-0 items-center gap-0.5">
+    {actions.map(([lbl, dis, fn, icon, hint, short]) => <button key={lbl} type="button" className={tool} disabled={dis} aria-label={lbl} title={hint || lbl} onClick={fn}>{icon}{short && <span>{short}</span>}</button>)}
+  </div>;
   return <aside ref={panel} data-drawer-open="" aria-label={title} data-provider-skin={provider} className={panelCls} onKeyDown={e => { if (e.key === 'Escape' && !e.repeat && !e.defaultPrevented && !guard.blocked()) { e.stopPropagation(); onClose(); } }}>
+    <RightPanelResize panel="side" ko={ko}/>
     <header className="space-y-2 border-b border-dashed border-[var(--border)] px-4 py-3">
-      <div className="flex items-center gap-2"><MessageSquareDashed size={16} className="text-[var(--chat-accent)]"/><h2 className="flex-1 text-sm font-semibold">{title}</h2><button type="button" className={tool} onClick={onClose} aria-label={ko ? '닫기' : 'Close'}><X size={15}/></button></div>
+      <div className="flex items-center gap-2"><MessageSquareDashed size={16} className="text-[var(--chat-accent)]"/><h2 className="flex-1 text-sm font-semibold">{title}</h2><button type="button" className={tool} onClick={onClose} title={ko ? 'Esc 닫기' : 'Esc to close'} aria-label={ko ? '닫기' : 'Close'}><X size={15}/></button></div>
       <p className={muted}>{target} · {ko ? hintKo : hintEn}</p>
       <span title={privacy ? undefined : mainTitle} className="inline-flex max-w-full items-center gap-1 rounded-[4px] border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 font-mono text-[10px] text-[var(--ink-muted)]"><Link2 size={11} className="shrink-0"/><span className="truncate">{ko ? '메인 대화 맥락 참조 중' : 'Linked to main chat'}{!privacy && mainTitle && ' · ' + mainTitle}</span></span>
     </header>
@@ -125,16 +132,18 @@ export default function SideChatPanel({ ko, privacy, mainTitle, provider, sessio
         {error && <p role="alert" className="break-words text-xs text-[var(--danger-ink)]">{error}</p>}
       </>}
     </div>
-    <div className="flex flex-wrap items-center gap-x-0.5 gap-y-1 border-t border-dashed border-[var(--border)] px-2 py-1.5">
-      {actions.map(([lbl, dis, fn, icon, hint]) => <button key={lbl} type="button" className={tool} disabled={dis} title={hint} onClick={fn}>{icon}{lbl}</button>)}
-      {!privacy && <SendKeyToggle ko={ko} compact className="ml-auto"/>}
-      <button type="button" className={tool + (privacy ? ' ml-auto' : '')} onClick={onClose}>{ko ? 'Esc 닫기' : 'Esc to close'}</button>
+    <div className="side-composer mx-3 mb-3 mt-1 shrink-0">
+      {privacy ? toolbar : <form className="rounded-[10px] border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] px-3 pb-2.5 pt-3 transition-colors focus-within:border-[var(--chat-composer-focus)]"
+        style={{ boxShadow: 'var(--chat-composer-shadow)' }} {...guard.formEvents} onSubmit={e => guard.submit(e, () => void send())}>
+        <textarea ref={field} rows={1} value={draft} onChange={e => setDraft(e.target.value)}
+          onKeyDown={e => { if (!guard.blocked() && isComposerSendKey(e, sendKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }}
+          aria-label={title} placeholder={ko ? phKo : phEn} className="block min-h-9 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]"/>
+        <div className="mt-1.5 flex items-center gap-1.5">
+          {toolbar}
+          <SendKeyToggle ko={ko} compact className="ml-auto"/>
+          <button type="submit" disabled={!canSend} aria-label={ko ? '전송' : 'Send'} className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-[7px] bg-[var(--chat-send-bg)] text-[var(--chat-send-ink)] enabled:hover:bg-[var(--chat-send-hover)] disabled:cursor-default disabled:opacity-35"><ArrowUp size={18}/></button>
+        </div>
+      </form>}
     </div>
-    {!privacy && <form className="te-well mx-3 mb-3 mt-1 flex items-end gap-2 rounded-[8px] p-2 focus-within:border-[var(--ink-muted)]" {...guard.formEvents} onSubmit={e => guard.submit(e, () => void send())}>
-      <textarea ref={field} rows={2} value={draft} onChange={e => setDraft(e.target.value)}
-        onKeyDown={e => { if (!guard.blocked() && isComposerSendKey(e, sendKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }}
-        aria-label={title} placeholder={ko ? phKo : phEn} className="min-w-0 flex-1 resize-none bg-transparent p-1 text-sm outline-none"/>
-      <button type="submit" disabled={!canSend} aria-label={ko ? '전송' : 'Send'} className="te-key-primary cursor-pointer rounded-[6px] p-2 disabled:opacity-35"><ArrowUp size={14}/></button>
-    </form>}
   </aside>;
 }

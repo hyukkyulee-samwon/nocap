@@ -45,7 +45,11 @@ fn thread(id: &str, shared: bool) -> HarnessThreadSummary {
         remote_shared: shared,
         api_credit_route: None,
         parent_thread_id: None,
-        interrupted_reason: None, cli_sessions: vec![],
+        interrupted_reason: None,
+        native_synced_at: None,
+        native_synced_message_count: None,
+        detached_from_native: false,
+        cli_sessions: vec![],
     }
 }
 

@@ -72,22 +72,17 @@ internal object ComposerRules {
         return turn.toWireJson().toByteArray().size + 36 <= MAX_COMMAND_BYTES
     }
 
-    /** Reserve Material's 48 dp touch targets for each action, plus 4 dp action gaps. */
-    private fun actionWidth(showStop: Boolean, showSend: Boolean): Int {
-        val actions = 2 + (if (showStop) 1 else 0) + (if (showSend) 1 else 0)
-        return actions * 48 + (actions - 1) * 4
+    // The mic and send/stop buttons never shrink. The editor gets its own line before
+    // the remaining space becomes narrower than a short hint at the user's text scale.
+    data class Dock(val inline: Boolean, val split: Boolean, val trailingDp: Int) {
+        val toolbarDp get() = if (split) 96 else 48
+        fun previewHeight(height: Float) = (height - toolbarDp - 48).coerceAtLeast(0f)
     }
 
-    fun needsActionRow(widthDp: Float, paletteButtons: Int, showStop: Boolean, showSend: Boolean): Boolean =
-        widthDp < 48 + paletteButtons * 40 + actionWidth(showStop, showSend)
-
-    fun needsInputRow(widthDp: Float, showStop: Boolean, showSend: Boolean): Boolean =
-        widthDp < actionWidth(showStop, showSend)
-
-    // The preview is measured first. Leave room for the controls below the editor even when both scroll.
-    fun secondaryHeight(heightDp: Float, editorDp: Int, preview: Boolean): Float {
-        val spare = (heightDp - editorDp - 48).coerceAtLeast(0f)
-        return if (preview) spare - minOf(48f, spare / 2) else spare
+    fun dock(width: Float, fontScale: Float, editing: Boolean, stop: Boolean, send: Boolean): Dock {
+        val trailing = 48 * (1 + (if (stop) 1 else 0) + (if (send) 1 else 0))
+        val free = width - 96 - trailing // Add and Settings each take 48 dp.
+        return Dock(!editing && free >= 112 * fontScale.coerceAtLeast(1f), free < 0, trailing)
     }
 
     // A hardware Enter during composition belongs to the IME (it commits the

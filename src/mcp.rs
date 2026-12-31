@@ -339,6 +339,7 @@ Use `nocap` directly inside chat to tell the user which AI account (OpenAI Codex
 - `nocap cook [--bar] [--task <task>] [--model <model>] [--duration <mins>] [--fallback]` — Check task fit, model quota, and interruption risk.
 - `nocap run [--dry-run] [--task <task>] [--model <model>] [--duration <mins>] [--fallback]` — Preview or launch. Only --fallback relaxes task matching.
 - `nocap sessions [--active] [--provider <name>] [--limit <1-50>] [--json]` — Recent session metadata only.
+- `nocap bots create [--dry-run] --json` reads one bot definition from stdin. Preview first. Example: `{{"name":"Build check","cwd":"/path/to/project","prompt":"Summarize build results","schedule":{{"schedule":{{"kind":"interval","every_mins":15}}}},"gate":{{"max_runs_per_day":96}}}}`. Defaults are manual only, read only, automatic provider, six runs/day. Use the user's agreed project, task, schedule and permissions.
 - `nocap bots [list|templates|dry-run <id>|run <id>|runs <id> [--limit 1..50]|needs-you [--all]|respond <item_id> <action_id> [--note <txt>]] [--json] [--lang ko|en]` — Inspect Quota-Gated Bots, simulate Quota Gate admission, trigger runs, view redacted run logs, and resolve Needs You decisions.
 - `nocap status [--lang ko|en]` — Full quota breakdown for every connected account + 30-day local-TZ deadline agenda + codex-reset.com odds.
 - `nocap perks [--country CODE] [--json] [--lang ko|en]` — Show subscription benefits, claim status, and availability in the selected country.

@@ -1,24 +1,30 @@
+import RequestTrail from './studio/RequestTrail';
+import { useDeliveryLog, recordDelivery, writerConflict } from './studio/requestHistory';
+import { publishVisibleSessions } from '../sessionVisibility';
+import { localSearchFields, readSearchScope, searchScopes } from '../sessionSearch';
 import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import {
   ArrowDown, ArrowLeftRight, ArrowUp, ArrowUpRight, Bot, ChevronDown, Columns2, Copy, Download, FileText, Flame,
   Folder, FolderOpen, GitBranch, GitFork, KeyRound, ListPlus, Maximize2, MessageSquareDashed, Mic, MicOff, Minimize2,
-  PanelLeftClose, Plus, RefreshCw, Search, ShieldAlert, Smartphone, Square, X,
+  PanelLeftClose, Plus, RefreshCw, Search, ShieldAlert, Smartphone, Square, Unlink, X,
 } from 'lucide-react';
 import { api, HttpError, type RelayPreviewRequest } from '../api';
 import type { Lang } from '../i18n';
 import type {
-  ApiCreditAccountSummary, ApprovalRequest, BurnRecommendation, ChatAttachmentMeta, ChatItem, CreateHarnessThreadRequest, GitStatusInfo,
+  ApiCreditAccountSummary, BurnRecommendation, ChatAttachmentMeta, ChatItem, CliSession, CreateHarnessThreadRequest, GitStatusInfo,
   HarnessThreadSummary, ManagedWorktreeInfo, LiveRateLimit, ProviderCapabilities, ProviderKind, ProviderSettings, PublicAccount,
-  RemoteSessionTranscript, SessionDetail, SessionMessage, SessionSummary, ThreadRunStatus, TurnTokenUsage,
+  RemoteSessionTranscript, SessionDetail, SessionMessage, SessionSummary, SwarmSnapshot, ThreadRunStatus, TurnTokenUsage,
 } from '../types';
+import type { NocapCustomLinkDetail } from './MarkdownContent';
 import { shortcutOf } from '../shortcuts';
 import { isWindowResetElapsed, maskIdentity, useNow } from '../utils';
 import { accountQuota, percent as pctText } from './ThreeChannelMixer';
 import { settingsEq, useCommandId, useHarnessStream, type StudioSnapshot } from './studio/useHarnessStream';
 import { CloseButton, isModalOpen, ModalShell, useEscape, useSearchEscape } from './modalShared';
-import PunchedTapeStrip, { TapeAnchor, type TapeSelection } from './studio/PunchedTapeStrip';
 import { useVoice } from './studio/useVoice';
+import { approvalGate, confirmFollowup, declineChoice, gateKey, isQueueKey, waitingApproval, type ApprovalGate } from './studio/approvalFollowup';
+import { useComposerHeight } from './studio/composerInput';
 import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, CliPicker, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
 import ChatItemRenderer, { cliSwitch, ConversationSearchContext, countsAsChange, isLocal, isPrompt, parseAttachments, PlanCard, PriorConversation, PrivateTranscript, ReadingPlaceContext, reconcileHistory, reviewDiff, subscriptionLimitMessage, type HistoryBoundary } from './studio/ChatItemRenderer';
 import { LiveDirection } from './studio/LiveDirection';
@@ -28,20 +34,25 @@ import {
   useComposerGuard, useComposerImages, useComposerPicker, useComposerSendKey, type ComposedTurn,
 } from './studio/ComposerExtras';
 import {
-  dispatchingQueues, enqueueTurn, findQueued, migrateQueue, patchQueued, popClosedPane, pushClosedPane, queueBaseline, QueuedPromptStrip, queueReleased,
+  dispatchingQueues, enqueueTurn, findQueued, migrateQueue, patchQueued, popClosedPane, pushClosedPane, queueBaseline, queueCanSteer, QueuedPromptStrip, queueReleased,
   readClosed, readQueues, removeQueued, restoreDrafts, saveClosedDraft, takeQueueText, useDraftUpdater, usePersistedDrafts, useQueuedTurns, type QueuedTurn,
 } from './studio/promptQueue';
+import { RightPanelResize } from './studio/RightPanelResize';
 import type { SideChatSession } from './studio/SideChatPanel';
 import { createDiffDrafts, DiffPanel, DiffStat, type DiffLineComment } from './studio/DiffDrawer';
-import { ClaudeProfilePill, countChats, detectWorktree, managedWt, OrcaHerdrSidebar, providerOrder, stripMarkdownPreview, toRows, type ChatRow, type ProviderFilter } from './studio/SessionTree';
+import { folderPickerBusy, useWorkspaceFolderPicker } from './workspaceFolder';
+import { ClaudeProfilePill, countChats, detectWorktree, managedWt, OrcaHerdrSidebar, SessionListPicker, useSessionListView, providerOrder, stripMarkdownPreview, toRows, useUnreadSessions, type ChatRow, type ProviderFilter } from './studio/SessionTree';
 import {
-  ConversationSearch, isFarFromTop, readingWidth, ScrollTopButton, SIDEBAR_WIDTH_VAR,
+  ConversationSearch, isFarFromTop, ScrollTopButton, SIDEBAR_WIDTH_VAR,
   SidebarReopen, SidebarResizeHandle, StatusDot, useSidebarResize, useStoredFlag, useStoredState, WorkspaceLanding,
 } from './studio/sessionChrome';
+
+const readingWidth = (wide: boolean) => 'transition-[max-width] duration-200 ease-out motion-reduce:transition-none ' + (wide ? 'max-w-[64rem]' : 'max-w-[48rem]');
 
 import InterruptedRecoveryCard from './studio/InterruptedRecoveryCard';
 const SideChatPanel = lazy(() => import('./studio/SideChatPanel'));
 const ApprovalCard = lazy(() => import('./studio/ApprovalCard'));
+const SwarmBoardModal = lazy(() => import('./studio/SwarmBoardModal'));
 const emptySideChat: SideChatSession = { exchanges: [] };
 const compactNum = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
 const L = (ko: boolean, en: string, kr: string) => (ko ? kr : en);
@@ -55,14 +66,21 @@ const dangerBox = 'rounded-[8px] border border-[var(--danger-border)] bg-[var(--
 const chipBase = 'min-w-0 shrink items-center gap-1 rounded-[4px] border border-[var(--chat-pill-border)] px-1.5 text-[10.5px] leading-[18px] text-[var(--ink-secondary)]';
 const metaChip = 'hidden ' + chipBase;
 
-export type SessionsNavigation = { kind: 'new' | 'pairing' } | { kind: 'thread'; threadId: string } | { kind: 'search'; query: string };
+export type SessionsNavigation =
+  | { kind: 'new'; cwd?: string; prompt?: string; provider?: ProviderKind; isolate?: boolean }
+  | { kind: 'pairing' }
+  | { kind: 'thread'; threadId: string }
+  | { kind: 'search'; query: string };
 type ApiSessionLaunch = { provider: ProviderKind; accountId: string; seq: number; commandId: string };
 type PaneId = 'a' | 'b';
 interface FindState { open: boolean; nonce: number; pane: PaneId; key: string | null; }
 type CookRank = Pick<BurnRecommendation, 'rank' | 'account_id' | 'provider' | 'label' | 'session_5h_mode'> & { session_remaining?: number | null; weekly_remaining?: number | null };
-type LocalCommand = 'side' | 'diff' | 'fork' | 'clear' | 'new' | 'copy' | 'export' | 'worktree' | 'status' | 'compact' | 'review' | 'mcp' | 'skills';
+type LocalCommand = 'fork-writer' | 'side' | 'diff' | 'fork' | 'clear' | 'new' | 'copy' | 'export' | 'worktree' | 'status' | 'compact' | 'review' | 'mcp' | 'skills';
 type CreditControls = { apiCreditChoices: { id: string; label: string }[]; apiModelChoices: string[]; apiModelsForAccount: (selector: string) => string[]; apiDefaultModels?: string[]; };
-interface NewChatSeed { provider?: ProviderKind; settings?: ProviderSettings; cwd?: string; prompt?: string; error?: string; fromHandoff?: boolean; }
+interface LaunchDraft { prompt: string; cwd: string; isolate: boolean; provider: ProviderKind }
+interface NewChatSeed { draftKey?: string; provider?: ProviderKind; settings?: ProviderSettings; cwd?: string; prompt?: string; error?: string; fromHandoff?: boolean; isolate?: boolean; }
+export const launchDraftKey = (cwd: string | null | undefined, privacy: boolean, handoff: boolean) =>
+  privacy || handoff ? undefined : cwd === undefined ? 'default' : 'project:' + (cwd ?? '');
 export const newChatPrompt = (seed: string | undefined, saved: string, privacy: boolean) => privacy ? '' : seed ?? saved;
 
 interface SessionsViewProps {
@@ -97,7 +115,9 @@ const baseName = (p?: string | null) => p?.split('/').filter(Boolean).pop() ?? '
 const holds = (r: ChatRow, k: string | null, lid: string | null) => r.key === k || (!!lid && r.thread?.thread_id === lid);
 const usesNativeApi = (s?: ProviderSettings) => !!s?.api_credit_account_id && s.provider !== 'claude';
 const isActiveThread = (t: HarnessThreadSummary) => (!!t.active_turn_id && t.status !== 'idle' && t.status !== 'error') || t.status === 'running' || t.status === 'needs_approval' || t.status === 'stopping';
-const steerTurnId = (t?: HarnessThreadSummary, c?: ProviderCapabilities) => (c?.supports_steer && (t?.status === 'running' || t?.status === 'needs_approval') ? t.active_turn_id : undefined);
+// Launch probes can be cold or fail while the existing process still accepts input.
+const steerTurnId = (t?: HarnessThreadSummary, c?: ProviderCapabilities) =>
+  ((!c?.available || c.supports_steer) && t?.status === 'running' && !waitingApproval(t) ? t.active_turn_id : undefined);
 /** The newer of the polled thread summary and the streamed snapshot. */
 const freshThread = (listed?: HarnessThreadSummary, snapshot?: StudioSnapshot | null) => (listed && (!snapshot || (listed.epoch === snapshot.epoch && listed.last_seq >= snapshot.seq)) ? listed : snapshot?.thread);
 const planSettings = (s: ProviderSettings): ProviderSettings => (s.provider === 'antigravity' ? { ...s, mode: 'plan' } : s.provider === 'claude' ? { ...s, permission_mode: 'plan' } : s);
@@ -113,6 +133,10 @@ const rememberThreadArchive = (tid: string, key: string) => {
   const s = readThreadArchives(); if (s[tid] === key) return; delete s[tid];
   try { localStorage.setItem(ARCHIVES_KEY, JSON.stringify(Object.fromEntries([...Object.entries(s), [tid, key]].slice(-200)))); } catch {}
 };
+const forgetThreadArchive = (tid: string) => {
+  const s = readThreadArchives(); if (!(tid in s)) return; delete s[tid];
+  try { localStorage.setItem(ARCHIVES_KEY, JSON.stringify(s)); } catch {}
+};
 
 const harnessErrors: Record<string, [string, string]> = {
   antigravity_desktop_only: ['Antigravity desktop chat. Continue in CLI or open app.', 'Antigravity 앱 전용 대화입니다. CLI에서 이어가거나 앱에서 열어 주세요.'],
@@ -123,6 +147,7 @@ const harnessErrors: Record<string, [string, string]> = {
   not_a_nocap_worktree: ['Only nocap-created worktrees can be removed.', 'nocap에서 만든 Worktree만 삭제할 수 있습니다.'],
   worktree_remove_failed: ['Could not remove worktree.', 'Worktree를 삭제할 수 없습니다.'], git_unavailable: ['Git is unavailable.', 'Git을 사용할 수 없습니다.'],
   switched_session_unavailable: ['Cannot resume this chat after switching accounts. Open a new chat.', '계정 전환 후 이 채팅을 이어갈 수 없습니다. 새 채팅을 열어 주세요.'],
+  session_not_linked: ['This chat is already separated from the original session.', '이미 원본 세션과 분리되어 있습니다.'],
   remote_cwd_not_allowed: ['Folder is not an allowed workspace.', '허용되지 않은 작업 폴더입니다.'], session_unavailable: ['Conversation cannot be loaded.', '이 대화를 불러올 수 없습니다.'],
   approval_scope_required: ['This device cannot answer approvals.', '이 기기에는 승인 권한이 없습니다.'], approval_expired: ['Approval expired.', '승인 요청이 만료되었습니다.'],
   approval_not_pending: ['Approval no longer pending.', '이미 처리되었거나 종료된 승인 요청입니다.'], agy_login_required: ['Sign in to Antigravity first.', 'Antigravity 로그인이 필요합니다.'],
@@ -191,6 +216,7 @@ const harnessErrors: Record<string, [string, string]> = {
   merge_conflict: ['Merge canceled because of conflicts. Nothing was changed.', '충돌이 있어 병합을 취소했습니다. 바뀐 내용은 없습니다.'],
   merge_failed: ['Merge failed. Run git status in the destination folder before retrying.', '병합하지 못했습니다. 다시 시도하기 전에 병합 대상 폴더에서 git status를 실행해 주세요.'],
   merge_abort_failed: ['Git could not abort the merge. Run git status in the destination folder before retrying.', 'Git이 병합을 중단하지 못했습니다. 다시 시도하기 전에 병합 대상 폴더에서 git status를 실행해 주세요.'],
+  worktree_busy: ['Finish or stop the running turn in this worktree first.', '이 Worktree에서 실행 중인 턴을 먼저 마치거나 중단해 주세요.'],
   worktree_protected: ['This worktree is still in use.', '아직 사용 중인 Worktree입니다.'],
   version_probe_failed: ['Could not run the CLI. Check its installation.', 'CLI를 실행할 수 없습니다. 설치 상태를 확인해 주세요.'],
   attachment_write_failed: ['Could not save the attachment. Try again.', '첨부 파일을 저장하지 못했습니다. 다시 시도해 주세요.'],
@@ -209,6 +235,8 @@ const nativeFormatErrors = new Set([
   'Missing Gemini function name', 'Invalid Gemini function arguments', 'Gemini returned a malformed function call',
 ]);
 const errCodes = Object.keys(harnessErrors).filter(k => !k.includes(' '));
+export const isCodexWriterConflict = writerConflict;
+const writerMessage = (ko: boolean) => L(ko, 'Another Codex window has this chat open for writing.', '다른 Codex 창이 이 대화에 연결돼 있습니다.');
 export const knownErr = (raw: string, ko: boolean, hidden = false) => {
   const frame = /^(?:(OpenAI Codex|Antigravity) rejected the request \(status (\d+)\)|(OpenAI response failed|Gemini stream failed))(: [\s\S]*)?$/.exec(raw);
   if (frame) {
@@ -217,6 +245,7 @@ export const knownErr = (raw: string, ko: boolean, hidden = false) => {
     const prefix = failure ? harnessErrors[failure][1] : `${provider}에서 요청을 거부했습니다(상태 코드 ${status})`;
     return L(ko, raw, prefix + reason);
   }
+  if (isCodexWriterConflict(raw)) return writerMessage(ko);
   if (nativeFormatErrors.has(raw)) return hidden ? undefined : harnessErrors.native_format_error[ko ? 1 : 0];
   if (raw.includes(' ') && Object.hasOwn(harnessErrors, raw)) return hidden ? undefined : harnessErrors[raw][ko ? 1 : 0];
   // What follows a code can contain another one: a conflict in rate_limit.py is not a rate limit.
@@ -243,6 +272,22 @@ export function mergedText({ merged_branch: from, base_branch: into, message }: 
 }
 const toastLine = (t: string) => { const l = t.split('\n').map(p => p.trim()).filter(Boolean).join(' · '); return l.length > 320 ? l.slice(0, 319) + '…' : l; };
 const fileNameFor = (t: string) => t.replace(/[^\p{L}\p{N}\-_ ]/gu, '').trim().slice(0, 48).replace(/\s+/g, '-') || 'session';
+export function decodeFileUriPath(href: string): string {
+  let rawPath = '';
+  try {
+    const u = new URL(href);
+    const host = u.hostname && u.hostname.toLowerCase() !== 'localhost' ? `//${u.hostname}` : '';
+    rawPath = host + u.pathname;
+  } catch {
+    rawPath = href.replace(/^file:(?:\/\/(?:localhost)?)?/i, '').replace(/[?#][\s\S]*$/, '');
+  }
+  if (/^\/[A-Za-z]:\//.test(rawPath)) rawPath = rawPath.slice(1);
+  try {
+    return decodeURIComponent(rawPath);
+  } catch {
+    return rawPath;
+  }
+}
 const WS_ERRS = ['workspace_required', 'cwd_not_found', 'remote_cwd_not_allowed', 'not_a_git_repo', 'git_repo_has_no_commits'];
 
 export const exportStarted = (name: string, ko: boolean) => L(ko, `Started exporting ${name}.md`, `${name}.md 내보내기를 시작했습니다.`);
@@ -360,7 +405,7 @@ const createSessionThread = (body: CreateHarnessThreadRequest & { command_id: st
 const capForSettings = (cap: ProviderCapabilities | undefined, s?: ProviderSettings): ProviderCapabilities | undefined =>
   !s || !usesNativeApi(s) ? cap : {
     provider: s.provider, available: true, surface: s.provider === 'codex' ? 'openai_responses_api' : 'gemini_api',
-    supports_streaming: true, supports_interrupt: true, supports_approvals: true, supports_live_settings: true, supports_steer: false,
+    supports_streaming: true, supports_interrupt: true, supports_approvals: true, supports_live_settings: true, supports_steer: true,
     slash_commands: [], permission_modes: [], approval_policies: [], sandbox_modes: [], models: cap?.models ?? [], observed_at: cap?.observed_at ?? '',
   };
 const sideSettings = (p: ProviderSettings): ProviderSettings | undefined => (p.api_credit_account_id ? p : p.provider === 'antigravity' ? { provider: 'antigravity', model: p.model, effort: p.effort, mode: p.mode ?? 'auto' } : undefined);
@@ -405,6 +450,10 @@ export function createSideThreadStore() {
   };
 }
 const sideThreads = createSideThreadStore();
+/** Closes a dropped temporary Codex copy, which would otherwise keep its app-server alive. One promoted to a pane stays open. */
+const closeTemporarySide = (side?: SideChatSession) => {
+  if (side?.temporary && side.threadId && sideThreads.read().has(side.threadId)) void api.closeHarnessThread?.(side.threadId)?.catch(() => {});
+};
 function createSideStore<T>(value: T) {
   const listeners = new Set<() => void>();
   return {
@@ -496,8 +545,8 @@ export function pickedCliRequest(summary: Pick<SessionSummary, 'provider' | 'id'
     ...(image ? { wait_for_prompt: true } : { initial_prompt: flattenTurn(turn).trim() }) };
 }
 export function branchOptions(name: 'clear' | 'new' | 'fork' | 'worktree', source: { provider: ProviderKind; id: string; liveId?: string; settings: ProviderSettings }, staged?: ProviderSettings) {
-  const settings = source.liveId ? source.settings : staged?.provider === source.provider ? staged : undefined;
-  if (name === 'fork') return { settings, continue_from: { provider: source.provider, session_id: source.id }, wait_for_prompt: true };
+  const settings = source.liveId ? source.settings : staged?.provider === source.provider ? staged : defaultSettingsFor(source.provider);
+  if (name === 'fork') return { settings, fork: true, continue_from: { provider: source.provider, session_id: source.id }, wait_for_prompt: true };
   return { settings, create_worktree: name === 'worktree' || undefined };
 }
 /** With an empty composer the copy waits for the first message, as a fork does: nocap writes none in the user's name. */
@@ -525,12 +574,15 @@ function useGitStatus(cwd: string | null | undefined, refreshKey?: unknown, menu
     // independently of the slower orphan scan across all worktrees.
     const force = menuOpen || prev.current.cwd === cwd && prev.current.refreshKey !== refreshKey;
     prev.current = { cwd, refreshKey }; if (!cwd) return;
-    if (force) gitCache.delete(cwd);
+    if (force) {
+      gitCache.delete(cwd);
+      if (!menuOpen) setLoaded(null);
+    }
     let alive = true; const cached = gitCache.get(cwd);
     const req = !force && cached && Date.now() - cached.at < 10_000 ? Promise.resolve(cached.value)
       : (!force && gitPending.get(cwd)) || (() => {
         const p = api.getGitStatus(cwd).catch(() => null).then(v => {
-          if (gitPending.get(cwd) === p) { gitCache.delete(cwd); gitCache.set(cwd, { at: Date.now(), value: v }); if (gitCache.size > 64) gitCache.delete(gitCache.keys().next().value!); gitPending.delete(cwd); }
+          if (gitPending.get(cwd) === p) { gitCache.delete(cwd); if (v) gitCache.set(cwd, { at: Date.now(), value: v }); if (gitCache.size > 64) gitCache.delete(gitCache.keys().next().value!); gitPending.delete(cwd); }
           return v;
         });
         gitPending.set(cwd, p); return p;
@@ -615,6 +667,56 @@ async function openNativeWithToast({ provider, prompt, appOverride, resumeId, cw
   return !!res.copied_prompt;
 }
 
+// The local thread ID may belong to a previous CLI. Open only the native
+// Codex session associated with this pane, never an ID parsed from an error.
+function useWriterNotice(workspace: Workspace, chrome: PaneChrome, nativeId: string | null | undefined, cwd: string | null | undefined,
+  draft: string, active: boolean, lastError?: string | null) {
+  const { ko, privacy, privacyRef, onToast } = workspace;
+  const [refused, setRefused] = useState<string | null>(null);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const [opening, setOpening] = useState(false);
+  const [forking, setForking] = useState(false);
+  const fork = async () => {
+    if (forking || privacyRef.current) return;
+    setForking(true);
+    try { await chrome.runCommand('fork-writer'); }
+    catch (e) { onToast(failText(e, ko, privacyRef.current)); }
+    finally { setForking(false); }
+  };
+  const persisted = isCodexWriterConflict(lastError) ? lastError ?? null : null;
+  useEffect(() => { setRefused(null); setDismissed(null); }, [nativeId, active]);
+  const report = (e: unknown) => {
+    if (!nativeId || active || workspace.presentationMode || !isCodexWriterConflict(errorMessage(e))) return false;
+    setDismissed(null);
+    setRefused(nativeId);
+    return true;
+  };
+  const clear = () => { setRefused(null); setDismissed(persisted); };
+  const show = nativeId && !active && !workspace.presentationMode && (refused === nativeId || (persisted && persisted !== dismissed));
+  const copy = !privacy && !!draft.trim();
+  const open = async () => {
+    if (!nativeId || opening || privacyRef.current) return;
+    setOpening(true);
+    try {
+      await openNativeWithToast({ provider: 'codex', resumeId: nativeId, cwd, prompt: copy ? draft : undefined, ko, privacyRef, onToast });
+    } catch { onToast(L(ko, 'Could not open Codex.', 'Codex를 열지 못했습니다.')); }
+    finally { setOpening(false); }
+  };
+  const notice = show && <div role="alert" className={`mx-auto flex w-full flex-wrap items-center gap-2 ${warnBox}`}>
+    <span className="min-w-36 flex-1 leading-relaxed">{writerMessage(ko)}</span>
+    {!privacy && <button type="button" disabled={opening || forking} onClick={() => void fork()}
+      className="te-key inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-semibold disabled:opacity-50">
+      <GitFork size={14} aria-hidden="true"/>{forking ? L(ko, 'Forking…', '분기 중…') : L(ko, 'Continue in a fork', '분기해서 계속하기')}
+    </button>}
+    {!privacy && <button type="button" disabled={opening || forking} onClick={() => void open()}
+      className="te-key inline-flex min-h-8 cursor-pointer items-center gap-1 rounded-md px-2 text-xs font-semibold disabled:opacity-50">
+      <ArrowUpRight size={14} aria-hidden="true"/>{copy ? L(ko, 'Copy text and open Codex', '텍스트 복사 후 Codex에서 열기') : L(ko, 'Open in Codex', 'Codex에서 열기')}
+    </button>}
+    <ToolBtn label={L(ko, 'Dismiss', '닫기')} onClick={clear}><X size={14}/></ToolBtn>
+  </div>;
+  return { report, clear, notice };
+}
+
 const ToolBtn = ({ label, title, onClick, disabled, pressed, className = paneTool, children }: { label: string; title?: string; onClick: () => void; disabled?: boolean; pressed?: boolean; className?: string; children: React.ReactNode }) =>
   <button type="button" onClick={onClick} disabled={disabled} aria-pressed={pressed} title={title ?? label} aria-label={label} className={className}>{children}</button>;
 
@@ -622,7 +724,7 @@ interface PaneChrome {
   pane: PaneId; split: boolean; focused: boolean; onFocus: () => void; onToggleSplit: () => void; onClose?: () => void;
   diffOpen: boolean; onToggleDiff: () => void; sideOpen: boolean; toggleSide: () => void;
   runCommand: (name: LocalCommand, argument?: string, loaded?: SessionMessage[]) => Promise<void>; privateDraft: boolean;
-  sidebarOpen: boolean; onOpenSidebar: () => void; onNewChat: () => void; wide: boolean; toggleWide: () => void;
+  sidebarOpen: boolean; onOpenSidebar: () => void; onRevealSession: () => void; onNewChat: () => void; wide: boolean; toggleWide: () => void;
   find: FindState; openFind: () => void; closeFind: () => void;
 }
 
@@ -671,6 +773,21 @@ function RelayButton({ onClick, ko }: { onClick: () => void; ko: boolean }) {
   </button>;
 }
 
+function SwarmHeaderButton({ swarm, onClick, ko }: { swarm: SwarmSnapshot; onClick: () => void; ko: boolean }) {
+  const total = swarm.members.length;
+  const working = swarm.members.filter(m => !m.killed && m.state.trim().toLowerCase() === 'working').length;
+  const badge = working > 0 ? `${working}/${total}` : String(total);
+  const title = working > 0
+    ? L(ko, `Open Swarm UI (${working}/${total} working)`, `스웜 보드 열기 (${total}명 중 ${working}명 작업 중)`)
+    : L(ko, `Open Swarm UI (${total} members)`, `스웜 보드 열기 (팀원 ${total}명)`);
+  return <button type="button" onClick={onClick} title={title} aria-label={title}
+    className="te-key inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-2 text-[11px] font-semibold">
+    {working > 0 ? <StatusDot status="working" decorative/> : <Bot size={13} className="text-[var(--provider-antigravity)]"/>}
+    <span>{L(ko, 'Swarm', '스웜')}</span>
+    {total > 0 && <span className="rounded-[4px] bg-[var(--surface-subtle)] px-1 font-mono-num text-[10px] text-[var(--ink-secondary)]">{badge}</span>}
+  </button>;
+}
+
 function RelayNotice({ onClick, ko, others = [], onSwitch, disabled, stops }: { onClick: () => void; ko: boolean; others?: ProviderKind[]; onSwitch?: (next: ProviderKind) => void; disabled?: boolean; stops?: boolean }) {
   return <div className={warnBox + ' mt-2 flex flex-wrap items-center justify-between gap-2'}>
     {L(ko, 'Usage limit reached. You can also continue with another service.', '사용 한도에 도달했습니다. 다른 서비스로도 대화를 이어갈 수 있습니다.')}
@@ -683,19 +800,29 @@ function RelayNotice({ onClick, ko, others = [], onSwitch, disabled, stops }: { 
   </div>;
 }
 
-function PaneHeader({ chrome, ko, privacy, provider, presentationMode, onRelay, title, cwd, project, gitKey, status, diff, children, nativeApi, onError }: {
-  presentationMode?: boolean; onRelay?: () => void; chrome: PaneChrome; ko: boolean; privacy: boolean; provider?: ProviderKind; title: string; cwd?: string | null; project?: string | null; gitKey?: unknown; status?: React.ReactNode; nativeApi?: boolean; diff?: string; children?: React.ReactNode; onError?: (e: unknown) => void;
+function PaneHeader({ chrome, ko, privacy, provider, presentationMode, onRelay, swarm, onOpenSwarm, title, cwd, project, gitKey, status, diff, children, nativeApi, onError }: {
+  presentationMode?: boolean; onRelay?: () => void; swarm?: SwarmSnapshot | null; onOpenSwarm?: () => void; chrome: PaneChrome; ko: boolean; privacy: boolean; provider?: ProviderKind; title: string; cwd?: string | null; project?: string | null; gitKey?: unknown; status?: React.ReactNode; nativeApi?: boolean; diff?: string; children?: React.ReactNode; onError?: (e: unknown) => void;
 }) {
   const folder = project?.trim() || baseName(cwd), sideLbl = provider ? sideTitle(provider, ko) : '';
+  const locate = L(ko, 'Show in session list', '세션 목록에서 찾기');
+  const titleClass = 'min-w-0 truncate text-[13px] font-semibold tracking-[-0.01em] ' +
+    (chrome.split && !chrome.focused ? 'text-[var(--ink-secondary)]' : 'text-[var(--ink)]');
   return <header className="@container relative z-20 flex h-11 shrink-0 items-center gap-2 border-b border-dashed border-[var(--chat-header-border)] bg-[var(--chat-header-bg)] pl-3 pr-1.5">
     {chrome.split && chrome.focused && <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-[var(--signal)]"/>}
     {chrome.pane === 'a' && !chrome.sidebarOpen && <SidebarReopen ko={ko} onOpen={chrome.onOpenSidebar} onNewChat={chrome.onNewChat}/>}
-    {provider && <ProviderMark provider={provider} size={16} className="text-[var(--ink)]"/>}
-    <h2 title={title} className={'min-w-0 truncate text-[13px] font-semibold tracking-[-0.01em] ' + (chrome.split && !chrome.focused ? 'text-[var(--ink-secondary)]' : 'text-[var(--ink)]')}>{title}</h2>
-    {folder && <span title={privacy ? undefined : cwd ?? folder} className={`${metaChip} max-w-40 @[360px]:inline-flex`}><Folder size={11} aria-hidden="true" className="shrink-0"/><span className="truncate">{privacy ? L(ko, 'workspace', '워크스페이스') : folder}</span></span>}
+    <h2 className={titleClass}>
+      {provider ? <button type="button" onClick={chrome.onRevealSession}
+        aria-label={`${locate} · ${title}`} title={[locate, title, !privacy && cwd].filter(Boolean).join('\n')}
+        className="flex h-8 max-w-full cursor-pointer items-center gap-2 rounded-[5px] px-1 text-left transition-colors hover:bg-[var(--surface-hover)] focus-visible:outline-offset-[-2px]">
+        <ProviderMark provider={provider} size={16} className="shrink-0 text-[var(--ink)]"/>
+        <span className="min-w-0 truncate">{title}</span>
+        {folder && <span className={`${metaChip} max-w-40 @[360px]:inline-flex`}><Folder size={11} aria-hidden="true" className="shrink-0"/><span className="truncate">{privacy ? L(ko, 'workspace', '워크스페이스') : folder}</span></span>}
+      </button> : title}
+    </h2>
     {!presentationMode && <GitBadge cwd={cwd} refreshKey={gitKey} privacy={privacy} ko={ko}/>}
     {status}
     <div className="ml-auto flex shrink-0 items-center gap-0.5 pl-1">
+      {swarm?.available && onOpenSwarm && <SwarmHeaderButton swarm={swarm} onClick={onOpenSwarm} ko={ko}/>}
       {onRelay && <RelayButton onClick={onRelay} ko={ko}/>}
       {diff !== undefined && !privacy && <ToolBtn label={L(ko, 'Turn diff', '턴 변경 사항 (Diff)')} pressed={chrome.diffOpen} onClick={chrome.onToggleDiff}><span aria-hidden="true" className="font-mono-num text-[13px] leading-none">±</span><span className="hidden @[540px]:inline">{L(ko, 'Diff', '변경 사항')}</span><span className="hidden @[540px]:inline-flex"><DiffStat diff={diff}/></span></ToolBtn>}
       <ToolBtn label={chrome.split ? L(ko, 'Close split view', '2분할 닫기') : L(ko, 'Split into two panes', '2분할로 보기')} pressed={chrome.split} onClick={chrome.onToggleSplit}><Columns2 size={14} aria-hidden="true"/><span className="hidden @[540px]:inline">{L(ko, 'Split', '2분할')}</span></ToolBtn>
@@ -807,7 +934,7 @@ const PaneViewport = ({ scroll, chrome, ko, directed, className = '', children }
   };
   return <div className={'relative flex-1 ' + (directed ? 'min-h-[96px]' : 'min-h-[180px]')}>
     <ReadingPlaceContext.Provider value={place}><ConversationSearchContext.Provider value={chrome.find.open && searching}>
-      <div ref={scroll.viewport} {...scroll.input} onScroll={scroll.onScroll} onClickCapture={e => { if (e.target instanceof Element && e.target.closest('button[aria-expanded]:not([aria-haspopup]), summary')) scroll.unfollow(); /* what was opened stays where it is */ }} className="h-full overflow-y-auto px-4"><div ref={content} className={`mx-auto ${className} ${readingWidth(chrome.wide)}`}>{children}</div></div>
+      <div ref={scroll.viewport} {...scroll.input} onScroll={scroll.onScroll} onClickCapture={e => { if (e.target instanceof Element && e.target.closest('button[aria-expanded]:not([aria-haspopup]), summary')) scroll.unfollow(); /* what was opened stays where it is */ }} className="h-full overflow-y-auto px-5 sm:px-8 md:px-10"><div ref={content} className={`mx-auto ${className} ${readingWidth(chrome.wide)}`}>{children}</div></div>
     </ConversationSearchContext.Provider></ReadingPlaceContext.Provider>
     {scroll.behind && <button type="button" onClick={() => scroll.jumpBottom(true)} className="te-key absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 cursor-pointer items-center gap-1 rounded-[6px] px-3 py-1.5 text-xs font-medium"><ArrowDown size={13}/>{L(ko, 'Latest messages', '최신 메시지')}</button>}
     {scroll.far && <ScrollTopButton ko={ko} onClick={scroll.jumpTop}/>}
@@ -862,8 +989,7 @@ interface Workspace {
   presentationMode: boolean;
   agentLabels: Map<string, string>;
   onOpenRelay: SessionsViewProps['onOpenRelay'];
-  selection?: TapeSelection & { paneKey: string };
-  selectEvent: (paneKey: string, id: string) => void;
+  onOpenSwarm: (sessionId: string) => void;
   voice: ReturnType<typeof useVoice>; ko: boolean; privacy: boolean; onToast: (m: string) => void;
   accounts: PublicAccount[]; capabilities: ProviderCapabilities[]; connected: boolean;
   onActivateCodex: (a: PublicAccount) => void; onActivateClaude: (a: PublicAccount) => void; onActivateAntigravity: (a: PublicAccount) => void;
@@ -879,6 +1005,7 @@ const activateFor = (w: Workspace, p: ProviderKind) => ({ codex: w.onActivateCod
 const CLOSED_FIND: FindState = { open: false, nonce: 0, pane: 'a', key: null };
 
 interface PaneOps {
+  revealSession: (pane: PaneId) => void;
   toggleSide: (k: string) => void; runLocal: (p: PaneId, k: string, n: LocalCommand, a?: string, loaded?: SessionMessage[]) => Promise<void>; openNewChat: (p?: ProviderKind, c?: string | null) => void;
   setPrimaryKey: React.Dispatch<React.SetStateAction<string | null>>; setSecondaryKey: React.Dispatch<React.SetStateAction<string | null>>; setSplitOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setFocusedPane: React.Dispatch<React.SetStateAction<PaneId>>; setSideKey: React.Dispatch<React.SetStateAction<string | null>>; setDiffOpen: React.Dispatch<React.SetStateAction<boolean>>; setSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -898,6 +1025,7 @@ function usePaneChrome(
     toggleSide: () => { const k = pane === 'a' ? panes.current.primaryKey : panes.current.secondaryKey; if (k) { opsRef.current.setFocusedPane(pane); opsRef.current.toggleSide(k); } },
     runCommand: async (n, arg, loaded) => { const k = pane === 'a' ? panes.current.primaryKey : panes.current.secondaryKey; if (k) await opsRef.current.runLocal(pane, k, n, arg, loaded); },
     onToggleDiff: () => { const n = panes.current; opsRef.current.setSideKey(null); opsRef.current.setDiffOpen(v => !(v && n.focus === pane)); if (n.splitOpen) opsRef.current.setFocusedPane(pane); },
+    onRevealSession: () => opsRef.current.revealSession(pane),
     onOpenSidebar: () => opsRef.current.setSidebarOpen(true), onNewChat: () => opsRef.current.openNewChat(), openFind: () => openFind(pane),
   }), [pane, splitOpen, focused, hasClose, isSide, isDiff, isPriv, sidebarOpen, wide, toggleWide, paneFind, closeFind, openFind, panes, opsRef]);
 }
@@ -925,11 +1053,6 @@ export default function SessionsView({
   const [sidePanel, setSideKey] = useReducer(sidePanelAfter, null), sideKey = sidePanel?.key ?? null;
   const panes = useRef({ primaryKey, secondaryKey: paneBKey, splitOpen, focus, sidePanel });
   useLayoutEffect(() => { panes.current = { primaryKey, secondaryKey: paneBKey, splitOpen, focus, sidePanel }; });
-  const [selection, setSelection] = useState<Workspace['selection']>();
-  const selectEvent = useCallback((paneKey: string, id: string) => setSelection({ paneKey, id }), []);
-  useEffect(() => {
-    if (selection && selection.paneKey !== primaryKey && selection.paneKey !== paneBKey) setSelection(undefined);
-  }, [selection, primaryKey, paneBKey]);
   const [find, setFind] = useState<FindState>(CLOSED_FIND);
   const openFind = useCallback((p: PaneId) => setFind(f => ({ open: true, nonce: f.nonce + 1, pane: p, key: p === 'a' ? panes.current.primaryKey : panes.current.secondaryKey })), []);
   const closeFind = useCallback(() => setFind(f => (f.open ? { ...f, open: false } : f)), []);
@@ -943,11 +1066,13 @@ export default function SessionsView({
   const extraThreads = useMemo(() => [...new Set([liveB, sideChatThreadId].filter((id): id is string => !!id && id !== liveA))], [liveA, liveB, sideChatThreadId]);
   const didInitialSelectRef = useRef(false);
   const [pinnedSearchSessions, setPinnedSearchSessions] = useState<Record<string, SessionSummary>>({});
+  const [listView, setListView] = useSessionListView();
   const [sidebarFilter, setSidebarFilter] = useStoredState<'all' | ProviderKind>('nocap-sessions-workspace-filter', r => (r === 'antigravity' || r === 'claude' || r === 'codex' ? r : 'all'), String);
+  const [scope, setScope] = useStoredState('nocap-sessions-search-scope', readSearchScope, String);
   const [searchNonce, setSearchNonce] = useState(0);
-  const normalizedQuery = deferredQuery.normalize('NFC').trim();
-  const isDeepQuery = normalizedQuery.length >= 2 || (normalizedQuery.length === 1 && /[\uAC00-\uD7A3\u4E00-\u9FFF\u3040-\u30FF]/.test(normalizedQuery));
-  const deepScopeKey = `${normalizedQuery}\0${showAgents ? '1' : '0'}\0${sidebarFilter}\0${searchNonce}`;
+  const normalizedQuery = (query && deferredQuery).normalize('NFC').trim();
+  const isDeepQuery = (scope !== 'all' && normalizedQuery.length > 0) || normalizedQuery.length >= 2 || (normalizedQuery.length === 1 && /[\uAC00-\uD7A3\u4E00-\u9FFF\u3040-\u30FF]/.test(normalizedQuery));
+  const deepScopeKey = `${scope}\0${normalizedQuery}\0${showAgents ? '1' : '0'}\0${sidebarFilter}\0${searchNonce}`;
   const [deepSearch, setDeepSearch] = useState<{ scopeKey: string; hits: Awaited<ReturnType<typeof api.searchSessions>>['hits']; error: string | null }>({ scopeKey: '', hits: [], error: null });
   useEffect(() => {
     if (presentationMode || privacy || !isDeepQuery) {
@@ -957,12 +1082,12 @@ export default function SessionsView({
     setDeepSearch(prev => ({ scopeKey: deepScopeKey, hits: prev.scopeKey === deepScopeKey ? prev.hits : [], error: null }));
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void api.searchSessions(normalizedQuery, showAgents, 40, sidebarFilter)
+      void api.searchSessions(normalizedQuery, showAgents, 40, sidebarFilter, scope)
         .then(res => { if (!cancelled) setDeepSearch({ scopeKey: deepScopeKey, hits: res.hits, error: null }); })
         .catch(() => { if (!cancelled) setDeepSearch({ scopeKey: deepScopeKey, hits: [], error: 'search_failed' }); });
     }, 220);
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [normalizedQuery, isDeepQuery, deepScopeKey, presentationMode, privacy, showAgents, sidebarFilter]);
+  }, [normalizedQuery, isDeepQuery, deepScopeKey, presentationMode, privacy, showAgents, sidebarFilter, scope]);
   const activeDeepHits = useMemo(() => (deepSearch.scopeKey === deepScopeKey && !privacy && !presentationMode ? deepSearch.hits : []), [deepSearch, deepScopeKey, privacy, presentationMode]);
   const deepSearchFailed = deepSearch.scopeKey === deepScopeKey && !!deepSearch.error && !privacy && !presentationMode;
   const extraSearchSessions = useMemo<SessionSummary[]>(() => {
@@ -1096,9 +1221,9 @@ export default function SessionsView({
     return () => window.removeEventListener('nocap:reopen-closed-session', onReopen);
   }, []);
   const [newChatSeed, setNewChatSeed] = useState<NewChatSeed | null>(null), lastNewSettings = useRef<ProviderSettings>(defaultSettingsFor('codex'));
-  const lastNewPrompt = useRef('');
+  const launchDrafts = useRef(new Map<string, LaunchDraft>());
   const cookProvider = useMemo(() => cookRanking.find(r => stream.capabilities.find(c => c.provider === r.provider)?.available !== false)?.provider, [cookRanking, stream.capabilities]);
-  const searchInputRef = useRef<HTMLInputElement | null>(null), shortcuts = useRef({ newChat: () => {}, find: () => {}, toggleSide: () => {}, reopen: () => {}, canFind: false, canReopen: false });
+  const searchInputRef = useRef<HTMLInputElement | null>(null), shortcuts = useRef({ newChat: (_nav?: Extract<SessionsNavigation, { kind: 'new' }>) => {}, find: () => {}, toggleSide: () => {}, reopen: () => {}, canFind: false, canReopen: false });
   const searchEscape = useSearchEscape(query, () => setQuery(''));
   const focusSearch = useCallback(() => { setSidebarOpen(true); setTimeout(() => { searchInputRef.current?.focus(); searchInputRef.current?.select(); }, 20); }, [setSidebarOpen]);
   useEffect(() => {
@@ -1187,21 +1312,59 @@ export default function SessionsView({
   }, [stream.indexLoaded, threadById, clearMissingThread]);
   const linkedThreads = useMemo(() => {
     const byNat = new Map<string, HarnessThreadSummary>(), map = new Map<string, HarnessThreadSummary>();
-    for (const t of stream.threads) { byNat.set(`${t.provider}:${t.thread_id}`, t); if (t.native_resume_id) byNat.set(`${t.provider}:${t.native_resume_id}`, t); for (const c of t.cli_sessions ?? []) if (c.native_resume_id) byNat.set(`${c.provider}:${c.native_resume_id}`, t); }
+    for (const t of stream.threads) {
+      if (!t.detached_from_native) byNat.set(`${t.provider}:${t.thread_id}`, t);
+      if (t.native_resume_id) byNat.set(`${t.provider}:${t.native_resume_id}`, t);
+      for (const c of t.cli_sessions ?? []) if (isActiveCliLink(c)) byNat.set(`${c.provider}:${c.native_resume_id}`, t);
+    }
     for (const s of knownSessions) {
       const k = sessionKey(s), lid = archiveLinks[k]?.threadId;
       const t = (lid && threadById.get(lid)) ?? (s.resume_id ? byNat.get(`${s.provider}:${s.resume_id}`) : undefined) ?? byNat.get(`${s.provider}:${s.id}`);
-      if (t && usedCli(t, s.provider)) map.set(k, t);
+      if (t && isThreadOf(t, s, lid)) map.set(k, t);
     }
     return map;
   }, [knownSessions, archiveLinks, stream.threads, threadById]);
+  // Include both panes when wide, only the front pane when narrow, and the visible side chat.
+  const viewed = new Set<string>();
+  const addViewed = (key: string | null | undefined) => {
+    if (!key || presentationMode || newChatSeed) return;
+    viewed.add(key);
+    const liveId = liveIdOf(key), thread = liveId ? threadById.get(liveId) : linkedThreads.get(key);
+    const archive = sessionByKey.get(key);
+    if (archive?.resume_id) viewed.add(archive.provider + ':' + archive.resume_id);
+    if (thread) {
+      viewed.add('live:' + thread.thread_id);
+      if (thread.native_resume_id) viewed.add(thread.provider + ':' + thread.native_resume_id);
+    }
+  };
+  addViewed(visibleA); addViewed(visibleB);
+  if (sideChatThreadId) addViewed('live:' + sideChatThreadId);
+  const viewedKeys = JSON.stringify([...viewed]);
+  useLayoutEffect(() => { publishVisibleSessions(JSON.parse(viewedKeys)); }, [viewedKeys]);
+  useLayoutEffect(() => () => publishVisibleSessions([]), []);
+  useEffect(() => {
+    if (!stream.indexLoaded) return;
+    setArchiveLinks(prev => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [k, link] of Object.entries(prev)) {
+        const t = threadById.get(link.threadId), s = sessionByKey.get(k);
+        if (t && s && !isThreadOf(t, s, link.threadId)) { changed = true; continue; }
+        next[k] = link;
+      }
+      return changed ? next : prev;
+    });
+  }, [stream.indexLoaded, threadById, sessionByKey]);
   const openA = liveA ?? (primaryKey && linkedThreads.get(primaryKey)?.thread_id) ?? null;
   const openB = splitOpen ? liveB ?? (paneBKey && linkedThreads.get(paneBKey)?.thread_id) ?? null : null;
   useLayoutEffect(() => { sideThreads.setPanes(openA, openB); return () => sideThreads.setPanes(); }, [openA, openB]);
   const observedModels = useMemo(() => Array.from(new Set(sessions.flatMap(s => { const m = s.provider === 'antigravity' && defaultSettingsFor('antigravity', s.model).model; return m ? [m] : []; }))), [sessions]);
   const tA = liveA ? stream.snapshotsById[liveA]?.thread : undefined, tB = liveB ? stream.snapshotsById[liveB]?.thread : undefined;
   useEffect(() => {
-    for (const [lid, prov, nid] of [[liveA, tA?.provider, tA?.native_resume_id], [liveB, tB?.provider, tB?.native_resume_id]] as [string | null, ProviderKind | undefined, string | undefined][]) {
+    for (const [lid, prov, nid] of [
+      [liveA, tA?.provider, tA?.native_resume_id],
+      [liveB, tB?.provider, tB?.native_resume_id],
+    ] as [string | null, ProviderKind | undefined, string | undefined][]) {
       if (!lid || !prov || !nid) continue; const a = sessionByNative.get(`${prov}:${nid}`); if (!a) continue;
       const k = sessionKey(a); rememberThreadArchive(lid, k); setArchiveLinks(p => (p[k]?.threadId === lid ? p : { ...p, [k]: { threadId: lid } }));
     }
@@ -1262,29 +1425,33 @@ export default function SessionsView({
   }, [needle, compactNeedle]);
   // A chat that several CLIs took turns on is one row, not one for each CLI's own session.
   const sidebarSessions = useMemo(() => sideThreadIds.size ? sessions.filter(s => !sideThreadIds.has(linkedThreads.get(sessionKey(s))?.thread_id ?? '')) : sessions, [sessions, linkedThreads, sideThreadIds]);
-  const mergedSessions = useMemo(() => (extraSearchSessions.length ? [...sidebarSessions, ...extraSearchSessions] : sidebarSessions).filter(s => {
-    const t = linkedThreads.get(sessionKey(s)); return !t || (!t.cli_sessions?.length && !sideThreadIds.has(t.thread_id));
-  }), [sidebarSessions, extraSearchSessions, linkedThreads, sideThreadIds]);
-  const filtered = useMemo(() => (!needle ? mergedSessions : mergedSessions.filter(s => deepBySession.has(sessionKey(s)) || matchesLocal(privacy ? [providerStyle[s.provider].short] : [s.title, s.project, s.last_user_message, s.last_assistant_message]))), [mergedSessions, needle, privacy, deepBySession, matchesLocal]);
+  // Keep a search-only archive visible after clearing search while its pane is open.
+  const mergedSessions = useMemo(() => knownSessions.filter(s => {
+    const key = sessionKey(s), t = linkedThreads.get(key);
+    if (t && (t.cli_sessions?.length || sideThreadIds.has(t.thread_id))) return false;
+    return !pinnedSearchSessions[key] || key === primaryKey || (splitOpen && key === paneBKey)
+      || extraSearchSessions.includes(s) || sessions.includes(s);
+  }), [knownSessions, linkedThreads, sideThreadIds, pinnedSearchSessions, primaryKey, splitOpen, paneBKey, extraSearchSessions, sessions]);
+  const filtered = useMemo(() => (!needle ? mergedSessions : mergedSessions.filter(s => deepBySession.has(sessionKey(s)) || matchesLocal(privacy ? [providerStyle[s.provider].short] : localSearchFields(scope, s)))), [mergedSessions, needle, privacy, deepBySession, matchesLocal, scope]);
   const sidebarThreads = useMemo(() => {
     const merged = new Set(filtered.flatMap(s => linkedThreads.get(sessionKey(s))?.thread_id ?? []));
-    return stream.threads.filter(t => !merged.has(t.thread_id) && !sideThreadIds.has(t.thread_id) && (!needle || deepByThread.has(t.thread_id) || matchesLocal(privacy ? [providerStyle[t.provider].short] : [t.title, t.cwd, t.provider])));
-  }, [filtered, linkedThreads, sideThreadIds, stream.threads, needle, privacy, deepByThread, matchesLocal]);
+    return stream.threads.filter(t => !merged.has(t.thread_id) && !sideThreadIds.has(t.thread_id) && (!needle || deepByThread.has(t.thread_id) || matchesLocal(privacy ? [providerStyle[t.provider].short] : localSearchFields(scope, t))));
+  }, [filtered, linkedThreads, sideThreadIds, stream.threads, needle, privacy, deepByThread, matchesLocal, scope]);
+  const deliveryLog = useDeliveryLog();
   const rows = useMemo(() => {
-    const base = toRows(filtered, linkedThreads, sidebarThreads);
+    const base = toRows(filtered, linkedThreads, sidebarThreads, deliveryLog);
     if (!activeDeepHits.length) return base;
     const enriched = base.map(r => {
       const hit = (r.thread ? deepByThread.get(r.thread.thread_id) : undefined) ?? (r.session ? deepBySession.get(sessionKey(r.session)) : undefined);
-      return hit?.match_snippet ? { ...r, matchRole: hit.match_role, matchSnippet: hit.match_snippet } : r;
+      return hit?.match_snippet && (hit.match_role === 'user' || hit.match_role === 'assistant') ? { ...r, matchRole: hit.match_role, matchSnippet: hit.match_snippet } : r;
     });
     return enriched.sort((a, b) => {
       const ra = (a.thread ? deepRank.get('live:' + a.thread.thread_id) : undefined) ?? (a.session ? deepRank.get(sessionKey(a.session)) : undefined) ?? Number.MAX_SAFE_INTEGER;
       const rb = (b.thread ? deepRank.get('live:' + b.thread.thread_id) : undefined) ?? (b.session ? deepRank.get(sessionKey(b.session)) : undefined) ?? Number.MAX_SAFE_INTEGER;
       return ra !== rb ? ra - rb : b.time - a.time;
     });
-  }, [filtered, linkedThreads, sidebarThreads, activeDeepHits, deepByThread, deepBySession, deepRank]);
+  }, [deliveryLog, filtered, linkedThreads, sidebarThreads, activeDeepHits, deepByThread, deepBySession, deepRank]);
   const found = useMemo(() => searching ? searchResultCount(rows, sidebarFilter) : 0, [searching, rows, sidebarFilter]);
-  const activeRows = useMemo(() => rows.filter(row => row.state === 'streaming' || row.state === 'approval' || row.state === 'running'), [rows]);
   const aliases = useRef(new Map<string, string>());
   const agentLabels = useMemo(() => {
     const labels = new Map(aliases.current);
@@ -1301,10 +1468,34 @@ export default function SessionsView({
   useLayoutEffect(() => { aliases.current = agentLabels; }, [agentLabels]);
   const isSelectedRow = useCallback((r: ChatRow) => holds(r, primaryKey, liveA), [primaryKey, liveA]);
   const isSplitRow = useCallback((r: ChatRow) => splitOpen && holds(r, secondaryKey, liveB), [splitOpen, secondaryKey, liveB]);
-  const unreadDone = useMemo(() => { const s = new Set(stream.unreadDoneIds); for (const k of stream.unreadDoneIds) s.add(k.slice(5)); return s; }, [stream.unreadDoneIds]);
+  const allTrackedRows = useMemo(() => {
+    if (loading) return [] as ChatRow[];
+    const merged = new Set(mergedSessions.flatMap(s => linkedThreads.get(sessionKey(s))?.thread_id ?? []));
+    const allThreads = stream.threads.filter(t => !merged.has(t.thread_id) && !sideThreadIds.has(t.thread_id));
+    return toRows(mergedSessions, linkedThreads, allThreads, deliveryLog);
+  }, [deliveryLog, loading, mergedSessions, linkedThreads, stream.threads, sideThreadIds]);
+  const visibleRowKeys = useMemo(() => {
+    const s = new Set<string>();
+    if (primaryKey) s.add(primaryKey);
+    if (liveA) { s.add('live:' + liveA); s.add(liveA); }
+    if (splitOpen) {
+      if (secondaryKey) s.add(secondaryKey);
+      if (liveB) { s.add('live:' + liveB); s.add(liveB); }
+    }
+    for (const r of allTrackedRows) if (isSelectedRow(r) || isSplitRow(r)) s.add(r.key);
+    return s;
+  }, [primaryKey, liveA, splitOpen, secondaryKey, liveB, allTrackedRows, isSelectedRow, isSplitRow]);
+  const { unreadDoneIds: unreadDone, markRowRead, markAllRead } = useUnreadSessions(allTrackedRows, visibleRowKeys, stream.unreadDoneIds, stream.markRead);
   const counts = useMemo(() => countChats(sidebarSessions, linkedThreads, stream.threads.filter(t => !sideThreadIds.has(t.thread_id))), [sidebarSessions, linkedThreads, sideThreadIds, stream.threads]);
   const recentCwds = useMemo(() => { const s = new Set<string>(), d: string[] = []; for (const x of sessions) if (x.cwd && !x.cwd.includes('/scratch-workspaces/') && !s.has(x.cwd)) { s.add(x.cwd); d.push(x.cwd); } return d; }, [sessions]);
+  const attentionRows = rows.filter(r => r.attention && (sidebarFilter === 'all' || r.provider === sidebarFilter));
+  const nextAttention = attentionRows[(attentionRows.findIndex(focus === 'a' ? isSelectedRow : isSplitRow) + 1) % Math.max(1, attentionRows.length)];
   function openRow(row: ChatRow, pane: PaneId) {
+    if (row.attention && row.thread) {
+      const threadId = row.thread.thread_id;
+      setDeepLinkThread(prev => ({ threadId, nonce: (prev?.nonce ?? 0) + 1 }));
+    }
+    markRowRead(row);
     if (row.session) {
       const k = sessionKey(row.session);
       if (!sessions.some(s => sessionKey(s) === k)) {
@@ -1318,18 +1509,27 @@ export default function SessionsView({
       if (!priorMessagesByThreadId[tid]) api.getSessionDetail(row.session.provider, row.session.id).then(l => rememberPrior(tid, withAttachments(l.messages, l.items))).catch(() => {});
     } else place(pane, row.key);
   }
-  const openNewChat = useCallback((presetProvider?: ProviderKind, presetCwd?: string | null) => {
+  const openNewChat = useCallback((presetProvider?: ProviderKind, presetCwd?: string | null, handoff?: { prompt?: string; isolate?: boolean }) => {
     if (presentationMode) return;
-    const provider = presetProvider ?? cookProvider ?? lastNewSettings.current.provider;
+    const draftKey = launchDraftKey(presetCwd, privacy, !!handoff), draft = draftKey ? launchDrafts.current.get(draftKey) : undefined;
+    const provider = presetProvider ?? draft?.provider ?? cookProvider ?? lastNewSettings.current.provider;
     const settings = provider === lastNewSettings.current.provider ? lastNewSettings.current : defaultSettingsFor(provider);
-    setNewChatSeed({ provider, settings, cwd: presetCwd !== undefined ? presetCwd ?? '' : privacy ? '' : recentCwds[0] ?? '' });
+    const hasHandoff = Boolean(handoff?.prompt);
+    setNewChatSeed({
+      draftKey, provider,
+      settings,
+      cwd: draft?.cwd ?? (presetCwd !== undefined ? presetCwd ?? '' : privacy ? '' : recentCwds[0] ?? ''),
+      prompt: handoff?.prompt,
+      isolate: handoff?.isolate ?? draft?.isolate,
+      fromHandoff: hasHandoff || undefined,
+    });
   }, [cookProvider, privacy, recentCwds, presentationMode]);
   function sourceFor(key: string) {
     const lid = liveIdOf(key), t = lid ? freshThread(threadById.get(lid), stream.snapshotsById[lid]) : linkedThreads.get(key);
     if (t) return { provider: t.provider, id: t.thread_id, liveId: t.thread_id as string | undefined, cwd: t.cwd, title: t.title, settings: t.settings, model: t.model ?? t.settings.model };
     const a = sessionByKey.get(key);
-    // Settings staged for another CLI are for the next message only.
-    if (a) { const staged = archivedSettingsByKey[key], s = staged?.provider === a.provider ? staged : defaultSettingsFor(a.provider); return { provider: a.provider, id: a.id, liveId: undefined, cwd: a.cwd ?? undefined, title: a.title, settings: s, model: s.model ?? a.model ?? undefined }; }
+    // Settings staged for another CLI are for the next message only. Unedited archives default to YOLO while leaving model unpinned.
+    if (a) { const staged = archivedSettingsByKey[key], s: ProviderSettings = staged?.provider === a.provider ? staged : defaultSettingsFor(a.provider); return { provider: a.provider, id: a.id, liveId: undefined, cwd: a.cwd ?? undefined, title: a.title, settings: s, model: s.model ?? a.model ?? undefined }; }
   }
   type PaneSource = NonNullable<ReturnType<typeof sourceFor>>;
   useLayoutEffect(() => sideDraftMemory.connect(result => {
@@ -1340,10 +1540,10 @@ export default function SessionsView({
   const threadsRef = useRef(stream.threads);
   useLayoutEffect(() => { threadsRef.current = stream.threads; }, [stream.threads]);
   const [deepLinkThread, setDeepLinkThread] = useState<{ threadId: string; nonce: number } | null>(null);
-  useLayoutEffect(() => { shortcuts.current = { newChat: () => openNewChat(), find: () => openFind(focus), toggleSide: () => { if (focusKey) toggleSide(focusKey); }, reopen: reopenClosedSession, canReopen: !presentationMode, canFind: !!liveIdOf(focusKey) || (!!focusKey && sessionByKey.has(focusKey)) }; });
+  useLayoutEffect(() => { shortcuts.current = { newChat: (nav?: Extract<SessionsNavigation, { kind: 'new' }>) => openNewChat(nav?.provider, nav?.cwd, nav?.prompt ? { prompt: nav.prompt, isolate: nav.isolate } : undefined), find: () => openFind(focus), toggleSide: () => { if (focusKey) toggleSide(focusKey); }, reopen: reopenClosedSession, canReopen: !presentationMode, canFind: !!liveIdOf(focusKey) || (!!focusKey && sessionByKey.has(focusKey)) }; });
   useEffect(() => {
     if (!navigation) return;
-    if (navigation.kind === 'new') shortcuts.current.newChat();
+    if (navigation.kind === 'new') shortcuts.current.newChat(navigation);
     else {
       setNewChatSeed(null);
       if (navigation.kind === 'search') { if (navigation.query) setQuery(navigation.query); focusSearch(); }
@@ -1390,30 +1590,211 @@ export default function SessionsView({
   }, [ko, place, stream.remember, onApiSessionLaunchConsumed]);
   useEffect(() => { if (pendingApiSessionLaunch && !waitingForLaunchCwd && !apiLaunchBusy && handledApiSeq.current !== pendingApiSessionLaunch.seq) void launchApiSession(pendingApiSessionLaunch, launchCwd); }, [pendingApiSessionLaunch, launchCwd, waitingForLaunchCwd, apiLaunchBusy, launchApiSession]);
   const reloadSessionsCb = useCallback(() => void loadSessions(false), [loadSessions]);
+  const [swarmModalSessionId, setSwarmModalSessionId] = useState<string | null>(null);
+  const [swarmBySessionId, setSwarmBySessionId] = useState<Record<string, SwarmSnapshot>>({});
+  const openSwarmModal = useCallback((id: string) => setSwarmModalSessionId(id), []);
+  const resolveAgySessionId = useCallback((key: string | null | undefined, includeCrossCli = false): string | null => {
+    if (!key) return null;
+    const lid = liveIdOf(key);
+    if (lid) {
+      const t = freshThread(threadById.get(lid), stream.snapshotsById[lid]);
+      if (t?.provider === 'antigravity') {
+        if (t.native_resume_id) return t.native_resume_id;
+        if (!t.detached_from_native) {
+          const saved = readThreadArchives()[lid];
+          if (saved?.startsWith('antigravity:')) {
+            const s = sessionByKey.get(saved);
+            return s?.id || s?.resume_id || saved.slice('antigravity:'.length) || null;
+          }
+        }
+      }
+      if (includeCrossCli && t) {
+        const cli = t.cli_sessions?.find(c => c.provider === 'antigravity' && isActiveCliLink(c));
+        if (cli?.native_resume_id) return cli.native_resume_id;
+        if (!t.detached_from_native) {
+          const saved = readThreadArchives()[lid];
+          if (saved?.startsWith('antigravity:')) return saved.slice('antigravity:'.length) || null;
+        }
+      }
+      return null;
+    }
+    const s = sessionByKey.get(key);
+    if (s?.provider === 'antigravity') return s.id || s.resume_id || null;
+    if (key.startsWith('antigravity:')) return key.slice('antigravity:'.length) || null;
+    return null;
+  }, [threadById, stream.snapshotsById, sessionByKey]);
+  const agyIdA = useMemo(() => resolveAgySessionId(primaryKey), [resolveAgySessionId, primaryKey]);
+  const agyIdB = useMemo(() => (splitOpen ? resolveAgySessionId(paneBKey) : null), [resolveAgySessionId, splitOpen, paneBKey]);
+  const agyRevFor = useCallback((key: string | null, agyId: string | null) => {
+    if (!key || !agyId) return '';
+    const lid = liveIdOf(key);
+    if (lid) {
+      const t = freshThread(threadById.get(lid), stream.snapshotsById[lid]);
+      return `${t?.status ?? ''}:${t?.last_completed_seq ?? 0}`;
+    }
+    const s = sessionByKey.get(key);
+    const w = stream.watchedTranscript;
+    const wRev = w && w.provider === 'antigravity' && w.id === agyId ? (w.revision ?? 0) : 0;
+    return `${s?.updated_at ?? ''}:${s?.revision ?? 0}:${wRev}`;
+  }, [threadById, stream.snapshotsById, sessionByKey, stream.watchedTranscript]);
+  const agyProbeScope = `${agyIdA ?? ''}|${agyRevFor(primaryKey, agyIdA)}||${agyIdB ?? ''}|${agyRevFor(splitOpen ? paneBKey : null, agyIdB)}`;
+  useEffect(() => {
+    if (typeof api.getSessionSwarm !== 'function') return;
+    const ids = [...new Set([agyIdA, agyIdB].filter((x): x is string => !!x))];
+    if (!ids.length) return;
+    const ctrl = new AbortController();
+    for (const id of ids) {
+      void api.getSessionSwarm('antigravity', id, ctrl.signal)
+        .then(snap => {
+          if (!ctrl.signal.aborted && snap && typeof snap === 'object') {
+            setSwarmBySessionId(prev => ({ ...prev, [id]: snap }));
+          }
+        })
+        .catch(() => {});
+    }
+    return () => ctrl.abort();
+  }, [agyIdA, agyIdB, agyProbeScope]);
+  const openAntigravityConversation = useCallback((rawId: string) => {
+    const id = rawId.trim().replace(/^\/+|\/+$/g, '');
+    if (!id) return;
+    setSwarmModalSessionId(null);
+    setShowAgents(true);
+    setSidebarFilter(prev => (prev !== 'all' && prev !== 'antigravity' ? 'all' : prev));
+    const archiveKey = `antigravity:${id}`;
+    const liveMatch = threadsRef.current.find(t => t.thread_id === id || (t.provider === 'antigravity' && t.native_resume_id === id));
+    const linked = linksRef.current.get(archiveKey);
+    const targetLiveId = liveMatch?.thread_id ?? linked?.thread_id;
+    if (!targetLiveId && !archives.current.sessionByKey.has(archiveKey)) {
+      setPinnedSearchSessions(prev => prev[archiveKey] ? prev : {
+        ...prev,
+        [archiveKey]: {
+          id,
+          resume_id: id,
+          provider: 'antigravity',
+          provider_name: 'Antigravity',
+          title: id,
+          project: null,
+          cwd: null,
+          last_user_message: null,
+          last_assistant_message: null,
+          updated_at: new Date().toISOString(),
+          status: 'idle',
+          message_count: 0,
+          model: null,
+          native_app: 'Antigravity',
+          is_background_worker: true,
+          cli_resumable: true,
+        },
+      });
+      if (typeof api.getSessionDetail === 'function') {
+        void api.getSessionDetail('antigravity', id)
+          .then(d => { if (d?.summary) setPinnedSearchSessions(prev => ({ ...prev, [archiveKey]: d.summary })); })
+          .catch(() => {});
+      }
+    }
+    const targetKey = targetLiveId ? `live:${targetLiveId}` : archiveKey;
+    const now = panes.current;
+    const targetPane: PaneId =
+      now.primaryKey === archiveKey || now.primaryKey === targetKey
+        ? 'a'
+        : now.splitOpen && (now.secondaryKey === archiveKey || now.secondaryKey === targetKey)
+          ? 'b'
+          : now.focus;
+    didInitialSelectRef.current = true;
+    place(targetPane, targetKey, targetLiveId ? archiveKey : undefined, true);
+  }, [place, setShowAgents, setSidebarFilter]);
+  const customLinkRef = useRef({
+    ko,
+    onToast,
+    swarmModalSessionId,
+    resolveAgySessionId,
+    openAntigravityConversation,
+  });
+  useLayoutEffect(() => {
+    customLinkRef.current = {
+      ko,
+      onToast,
+      swarmModalSessionId,
+      resolveAgySessionId,
+      openAntigravityConversation,
+    };
+  });
+  useEffect(() => {
+    const onCustomLink = (ev: Event) => {
+      const detail = (ev as CustomEvent<NocapCustomLinkDetail | undefined>).detail;
+      if (!detail || typeof detail !== 'object') return;
+      const { ko: isKo, onToast: notify, swarmModalSessionId: openSwarmId, resolveAgySessionId: resolveAgy, openAntigravityConversation: openConv } = customLinkRef.current;
+      if (detail.kind === 'swarm') {
+        const now = panes.current;
+        const candidates = now.focus === 'b'
+          ? [now.secondaryKey, now.primaryKey]
+          : [now.primaryKey, now.splitOpen ? now.secondaryKey : null];
+        const agyId = candidates.map(k => resolveAgy(k, true)).find((x): x is string => !!x) ?? openSwarmId;
+        if (agyId) {
+          setSwarmModalSessionId(agyId);
+        } else {
+          notify(L(isKo, 'Open an Antigravity session to view its Swarm UI.', '스웜 보드를 보려면 Antigravity 세션을 먼저 열어 주세요.'));
+        }
+        return;
+      }
+      if (detail.kind === 'conversation') {
+        openConv(detail.id);
+        return;
+      }
+      if (detail.kind === 'file') {
+        const decoded = decodeFileUriPath(detail.href);
+        if (!decoded) return;
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(decoded).then(
+            () => notify(L(isKo, `Copied path: ${decoded}`, `경로 복사됨: ${decoded}`)),
+            () => notify(L(isKo, 'Copy failed', '복사 실패')),
+          );
+        } else {
+          notify(L(isKo, `Copied path: ${decoded}`, `경로 복사됨: ${decoded}`));
+        }
+      }
+    };
+    window.addEventListener('nocap:custom-link', onCustomLink);
+    return () => window.removeEventListener('nocap:custom-link', onCustomLink);
+  }, []);
   const queueOps = useRef<Pick<QueueApi, 'add' | 'sendNow'>>({ add: () => {}, sendNow: () => {} });
   const queueApi = useMemo<QueueApi>(() => ({
     add: (key, turn, plan) => queueOps.current.add(key, turn, plan), sendNow: id => queueOps.current.sendNow(id), maskDraft: key => setChatDrafts(p => ({ ...p, privateDrafts: { ...p.privateDrafts, [key]: true } })),
   }), []);
   const workspace = useMemo<Workspace>(() => ({
-    poolThreshold, presentationMode, agentLabels, onOpenRelay, selection, selectEvent,
+    poolThreshold, presentationMode, agentLabels, onOpenRelay, onOpenSwarm: openSwarmModal,
     voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, capabilities: stream.capabilities, connected: stream.connected,
     refreshStream: stream.refresh, rememberThread: stream.remember, observedModels, creditControlsFor, setArchiveLinks, archivedSettingsByKey,
     setArchivedSettingsByKey, migrateKey, queue: queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessions: reloadSessionsCb,
     watchedTranscript: stream.watchedTranscript, watchEnded: stream.watchEnded,
-  }), [poolThreshold, presentationMode, agentLabels, onOpenRelay, selection, selectEvent, voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, migrateKey, queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
+  }), [poolThreshold, presentationMode, agentLabels, onOpenRelay, openSwarmModal, voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, migrateKey, queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
   const [archiveDiff, setArchiveDiff] = useState<{ key: string; diff: string } | null>(null);
   const focusLive = liveIdOf(focusKey), focusSnapshot = focusLive ? stream.snapshotsById[focusLive] : undefined;
-  const focusDiff = useMemo(() => {
+  const focusTurnDiff = useMemo(() => {
     if (!diffOpen || sideVisible || privacy) return '';
     return focusLive ? turnDiff(focusSnapshot) : archiveDiff?.key === focusKey ? archiveDiff.diff : '';
   }, [diffOpen, sideVisible, privacy, focusLive, focusSnapshot, archiveDiff, focusKey]);
+  // Edits made through a shell never reach the turn's items. Once the chat has loaded without any, show the folder's uncommitted changes.
+  const [gitDiff, setGitDiff] = useState<{ cwd: string; diff: string; truncated?: boolean } | null>(null);
+  const turnDiffEmpty = diffOpen && !sideVisible && !privacy && !focusTurnDiff && (focusLive ? !!focusSnapshot : !!focusKey && archiveDiff?.key === focusKey);
+  const gitDiffCwd = turnDiffEmpty && focusKey ? sourceFor(focusKey)?.cwd?.trim() || undefined : undefined;
+  const gitDiffKey = focusLive ? `${focusSnapshot?.thread.status}:${focusSnapshot?.thread.last_completed_seq ?? 0}` : focusKey ? sessionByKey.get(focusKey)?.updated_at : undefined;
+  useEffect(() => {
+    if (!gitDiffCwd) { setGitDiff(null); return; }
+    let alive = true;
+    void api.getGitDiff?.(gitDiffCwd)?.then(r => { if (alive) setGitDiff({ cwd: gitDiffCwd, diff: r.diff, truncated: r.truncated }); }, () => { if (alive) setGitDiff(null); });
+    return () => { alive = false; };
+  }, [gitDiffCwd, gitDiffKey]);
+  const shownGitDiff = gitDiffCwd && gitDiff?.cwd === gitDiffCwd ? gitDiff : undefined, focusDiff = focusTurnDiff || (shownGitDiff?.diff ?? '');
   const insertIntoComposer = useCallback((text: string, kind: 'side' | 'diff') => {
     if (!focusKey) return;
     commitForImmediateSend();
     setDraftFor(focusKey, p => appendComposerText(p, text, kind));
   }, [focusKey, commitForImmediateSend, setDraftFor]);
-  const commentOnLine = useCallback(({ file, line, comment }: DiffLineComment) => {
-    const note = `[Diff review] ${file || L(ko, 'changes', '변경')} (${line.trim().slice(0, 160)}): ${comment}`;
+  const commentOnLine = useCallback(({ file, line, comment, lineNumber, oldLineNumber, newLineNumber }: DiffLineComment) => {
+    const name = file || L(ko, 'changes', '변경');
+    const where = !(lineNumber > 0) ? name : newLineNumber ? `${name}:L${newLineNumber}` : oldLineNumber ? `${name} (old L${oldLineNumber})` : name;
+    const note = `[Diff review] ${where} (${line.trim().slice(0, 160)}): ${comment}`;
     insertIntoComposer(note, 'diff');
   }, [insertIntoComposer, ko]);
   const retryLater = () => new Notice(L(ko, 'Please try again in a moment.', '잠시 후 다시 시도하세요.'));
@@ -1421,24 +1802,30 @@ export default function SessionsView({
   const toastErr = useCallback((e: unknown) => onToast(failText(e, ko, privacyRef.current)), [onToast, ko, privacyRef]);
   const threadForKey = (key: string) => { const lid = liveIdOf(key); return lid ? freshThread(threadById.get(lid), stream.snapshotsById[lid]) : linkedThreads.get(key); };
   const capFor = (t: HarnessThreadSummary) => capForSettings(stream.capabilities.find(c => c.provider === t.provider), t.settings);
+  const queueBlocked = (t: HarnessThreadSummary) => waitingApproval(t) || !!stream.snapshotsById[t.thread_id]?.pending_approvals?.length;
   async function dispatchQueued(id: number) {
     const hit = findQueued(id), thread = hit && threadForKey(hit.key);
-    if (!hit || !thread || hit.item.sending || dispatchingQueues.has(thread.thread_id)) return;
+    if (!hit || !thread || queueBlocked(thread) || hit.item.sending || dispatchingQueues.has(thread.thread_id)) return;
     if (hit.item.plan && thread.settings.provider === 'codex') { // queued before the chat moved to Codex: sent as is, it would run for real
       patchQueued(id, { held: true, forced: false });
       onToast(L(ko, 'The queued /plan message is on hold: nocap cannot start plan mode in Codex.', '대기 중인 /plan 메시지를 보류했습니다. nocap에서는 Codex의 계획 모드를 시작할 수 없습니다.')); return;
     }
-    dispatchingQueues.add(thread.thread_id); patchQueued(id, { sending: true });
+    dispatchingQueues.add(thread.thread_id); patchQueued(id, { sending: true, awaitingTurn: false });
     try {
       let target = thread;
       if (hit.item.plan && thread.settings.provider !== 'codex') { target = await api.updateHarnessSettings(thread.thread_id, planSettings(thread.settings)); stream.remember(target); }
-      await sendToThread(command, 'queue:' + id, target, capFor(target), hit.item.turn, ko);
+      const started = await sendToThread(command, 'queue:' + id, target, capFor(target), hit.item.turn, ko);
+      if (!privacyRef.current) recordDelivery(target, hit.item.turn.prompt, 'accepted', stream.snapshotsById[target.thread_id]?.items ?? [], started ?? target.active_turn_id);
       removeQueued(id, queueBaseline(thread)); void stream.refresh();
     } catch (e) {
       // Another device may have started a turn first: keep waiting for that one. Anything else needs the user.
       const busy = /turn_active|turn_in_progress|turn_mismatch/.test(errorMessage(e));
       patchQueued(id, { sending: false, forced: false, ...(busy ? { after: queueBaseline(thread) } : { held: true }) });
-      if (!busy) toastErr(e);
+      if (!busy) {
+        const uncertain = command.previous('queue:' + id, ['turn', thread.thread_id, hit.item.turn.prompt, hit.item.turn.attachments]);
+        if (!privacyRef.current) recordDelivery(thread, hit.item.turn.prompt, uncertain ? 'uncertain' : 'failed', stream.snapshotsById[thread.thread_id]?.items ?? []);
+        if (!uncertain || hit.key !== focusKey || privacyRef.current) toastErr(e);
+      }
     } finally { dispatchingQueues.delete(thread.thread_id); }
   }
   async function sendQueuedNow(id: number) {
@@ -1449,7 +1836,9 @@ export default function SessionsView({
       if (hit.key === focusKey && voice.listening) commitForImmediateSend();
       queueToDraft(hit.key); onToast(L(ko, 'Live chat ended. Queued messages moved back to the composer.', '라이브 대화가 종료되어 대기 중이던 메시지를 입력창으로 옮겼습니다.')); return;
     }
+    if (queueBlocked(thread)) { onToast(L(ko, 'Respond to the pending approval first.', '먼저 승인 요청에 응답해 주세요.')); return; }
     const cap = capFor(thread);
+    if (hit.item.awaitingTurn && !thread.active_turn_id && thread.status === 'running') return;
     if (!isActiveThread(thread) || steerTurnId(thread, cap)) { patchQueued(id, { held: false, forced: !isActiveThread(thread) }, true); await dispatchQueued(id); return; } // forced: during a CLI switch it goes out right after
     patchQueued(id, { held: false, forced: true }, true); // goes out as soon as the thread is idle
     if (thread.status === 'stopping' || !thread.active_turn_id || !canInterrupt(cap)) return;
@@ -1459,7 +1848,8 @@ export default function SessionsView({
     queueOps.current = {
       add: (key, turn, plan) => {
         const thread = threadForKey(key);
-        enqueueTurn(key, { turn, plan, after: thread ? queueBaseline(thread) : { epoch: '', seq: 0 }, forced: !!thread && !isActiveThread(thread) });
+        const awaitingTurn = !plan && !thread?.active_turn_id && (thread?.status === 'running' || thread?.status === 'needs_approval');
+        enqueueTurn(key, { turn, plan, awaitingTurn, after: thread ? queueBaseline(thread) : { epoch: '', seq: 0 }, forced: !!thread && !isActiveThread(thread) });
       },
       sendNow: id => void sendQueuedNow(id),
     };
@@ -1469,9 +1859,13 @@ export default function SessionsView({
     if (!stream.connected) return;
     for (const [key, [head]] of Object.entries(queuedTurnsByKey)) {
       const thread = threadForKey(key);
-      if (thread && !head.sending && !isActiveThread(thread) && queueReleased(head, thread)) void dispatchQueued(head.id);
+      if (!thread || head.sending || queueBlocked(thread)) continue;
+      const ready = isActiveThread(thread)
+        ? queueCanSteer(head, thread) && !!steerTurnId(thread, capFor(thread))
+        : queueReleased(head, thread);
+      if (ready) void dispatchQueued(head.id);
     }
-  }, [queuedTurnsByKey, threadById, linkedThreads, stream.snapshotsById, stream.connected]);
+  }, [queuedTurnsByKey, threadById, linkedThreads, stream.snapshotsById, stream.connected, stream.capabilities]);
   const sideUnavailable = (key: string, s: PaneSource) => {
     const lid = s.liveId; if (s.provider !== 'codex' || !lid || sideContext(sideSessions[key] ?? emptySideChat, s.provider).threadId) return false;
     const snap = stream.snapshotsById[lid];
@@ -1484,7 +1878,7 @@ export default function SessionsView({
     try { return await fn(request); } finally { request.finish(); }
   }
   const createSeeded = (tag: string, key: string, s: PaneSource, opts: Partial<CreateHarnessThreadRequest>) => {
-    const body: CreateHarnessThreadRequest = { provider: s.provider, cwd: s.cwd, settings: s.settings.api_credit_account_id ? s.settings : undefined, ...opts };
+    const body: CreateHarnessThreadRequest = { provider: s.provider, cwd: s.cwd, settings: s.settings.api_credit_account_id ? s.settings : defaultSettingsFor(s.provider), ...opts };
     return command(tag + ':' + key, [tag, key, body], command_id => createSessionThread({ ...body, command_id }));
   };
   async function sendSide(key: string, prompt: string, fromComposer = false) {
@@ -1514,7 +1908,7 @@ export default function SessionsView({
         catch (e) { if (!(e instanceof HttpError && e.status === 404) && errorMessage(e) !== 'thread_not_found') throw e; patchSide(request.key, () => ({ threadId: undefined })); }
       }
       const session = sideContext(saved, provider, child?.provider);
-      if (session !== saved) patchSide(request.key, () => session);
+      if (session !== saved) { patchSide(request.key, () => ({ ...session, temporary: undefined })); closeTemporarySide(saved); }
       if (child && session.threadId) { if (isActiveThread(child)) throw new Notice(L(ko, 'Wait for the side reply.', '사이드 답변을 기다려 주세요.')); await sendInto(request.key, child, sideTurnSettings(child.settings, source.settings)); return; }
       patchSide(request.key, () => ({ provider, asking: prompt }));
       const scope = 'side:' + request.key, settings = sideSettings(source.settings);
@@ -1534,8 +1928,10 @@ export default function SessionsView({
         }
         catch (e) { if (!unsupported(e) && !(e instanceof HttpError && e.message === 'side_question_unsupported')) throw e; }
       }
-      if (provider === 'codex' && liveId) {
-        const t = (await command(scope, ['side-fork', liveId, prompt], cmd => api.runThreadCommand(liveId, 'side', undefined, cmd)).catch(e => { if (!unsupported(e)) throw e; }))?.thread;
+      if ((provider === 'codex' || (provider === 'antigravity' && !usesNativeApi(source.settings))) && liveId) {
+        const t = (await command(scope, ['side-fork', liveId, prompt], cmd => api.runThreadCommand(liveId, 'side', undefined, cmd)).catch(e => {
+          if (!unsupported(e) && !(provider === 'antigravity' && e instanceof HttpError && e.status === 400 && e.message !== 'permission_denied' && e.message !== 'command_id_conflict')) throw e;
+        }))?.thread;
         if (t) { rememberSide(request.key, t, true); await sendInto(request.key, t); return; }
       }
       const t = await startThread(command, scope, {
@@ -1620,19 +2016,67 @@ export default function SessionsView({
     if (name === 'worktree' && !source.cwd) throw new Notice(L(ko, 'No folder to cut a worktree from.', 'Worktree를 만들 작업 폴더가 없습니다.'));
     pendingBranches.current.add(key);
     try {
-      // Codex can only copy its own session, which is not the whole chat once other CLIs took part.
-      const id = source.liveId, shared = !!id && !!threadForKey('live:' + id)?.cli_sessions?.length;
-      const native = name === 'fork' && source.provider === 'codex' && id && !shared
-        ? await command('fork:' + key, ['fork', id], cmd => api.runThreadCommand(id, 'fork', undefined, cmd)).catch(e => { if (!unsupported(e)) throw e; })
+      // Codex and Antigravity ACP can only copy their own session, which is not the whole chat once other CLIs took part.
+      const id = source.liveId, liveThread = id ? threadForKey('live:' + id) : undefined, shared = !!id && (!!liveThread?.cli_sessions?.length || !!liveThread?.detached_from_native);
+      const native = name === 'fork' && (source.provider === 'codex' || (source.provider === 'antigravity' && !usesNativeApi(source.settings))) && id && !shared
+        ? await command('fork:' + key, ['fork', id], cmd => api.runThreadCommand(id, 'fork', undefined, cmd)).catch(e => {
+            if (!unsupported(e) && !(source.provider === 'antigravity' && e instanceof HttpError && e.status === 400 && e.message !== 'permission_denied' && e.message !== 'command_id_conflict')) throw e;
+          })
         : undefined;
-      const thread = native?.thread ?? await createSeeded('branch', key, source, branchOptions(name, source, archivedSettingsByKey[key]));
+      // A writer conflict must not reacquire the native thread. Start idle from its nocap history.
+      const writerFork = name === 'fork-writer';
+      const thread = native?.thread ?? await createSeeded('branch', key, source, branchOptions(name === 'fork-writer' ? 'fork' : name, source, archivedSettingsByKey[key]));
       stream.remember(thread); const now = panes.current;
-      if ((pane === 'a' ? now.primaryKey : now.secondaryKey) === key && (pane === 'a' || now.splitOpen)) place(pane, 'live:' + thread.thread_id, undefined, false);
+      if ((pane === 'a' ? now.primaryKey : now.secondaryKey) === key && (pane === 'a' || now.splitOpen)) {
+        const dest = 'live:' + thread.thread_id;
+        if (writerFork) {
+          // Only the unsent composer belongs in the fork. Leave queues and side chats alone.
+          setChatDrafts(p => ({ ...p, drafts: migrateDraft(p.drafts, key, dest),
+            privateDrafts: p.privateDrafts[key] ? { ...p.privateDrafts, [dest]: true } : p.privateDrafts }));
+          composerAttachments.migrate(key, dest);
+        }
+        place(pane, dest, undefined, false);
+      }
     } finally { pendingBranches.current.delete(key); }
   }
   // Stable ref-backed pane chrome so streaming in Pane A never re-renders memoized Pane B.
-  const opsRef = useRef({ toggleSide, runLocal, openNewChat, setPrimaryKey, setSecondaryKey, setSplitOpen, setFocusedPane, setSideKey, setDiffOpen, setSidebarOpen });
-  useLayoutEffect(() => { opsRef.current = { toggleSide, runLocal, openNewChat, setPrimaryKey, setSecondaryKey, setSplitOpen, setFocusedPane, setSideKey, setDiffOpen, setSidebarOpen }; });
+  const listRef = useRef<HTMLDivElement>(null);
+  const [reveal, setReveal] = useState<{ pane: PaneId } | null>(null);
+  function revealSession(pane: PaneId) {
+    const target = allTrackedRows.find(pane === 'a' ? isSelectedRow : isSplitRow);
+    setSidebarOpen(true);
+    setQuery('');
+    if (target && sidebarFilter !== 'all' && sidebarFilter !== target.provider) setSidebarFilter('all');
+    setReveal({ pane });
+  }
+  useLayoutEffect(() => {
+    if (!reveal || loading) return;
+    // Wait for the tree to unfold. Scroll only the list, never the transcript or window.
+    const frame = requestAnimationFrame(() => {
+      setReveal(null);
+      const list = listRef.current;
+      const row = list?.querySelector<HTMLElement>(`[data-session-pane="${reveal.pane}"]`);
+      if (!list || !row) {
+        onToast(L(ko, 'This session is not in the list.', '목록에서 이 세션을 찾을 수 없습니다.'));
+        return;
+      }
+      const inbox = list.querySelector<HTMLElement>('[data-session-inbox]');
+      const covered = inbox?.offsetHeight ?? 0;
+      const rect = row.getBoundingClientRect();
+      const top = list.getBoundingClientRect().top;
+      const project = row.closest('[data-session-project]')?.getBoundingClientRect();
+      // Include the folder heading whenever the heading and row can both fit below the sticky inbox.
+      const start = project && rect.bottom - project.top + 12 < list.clientHeight - covered ? project.top : rect.top;
+      list.scrollTop += (start + rect.bottom - list.clientHeight - covered) / 2 - top;
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      row.animate?.([{ boxShadow: 'inset 0 0 0 2px var(--signal)' }, { boxShadow: 'inset 0 0 0 2px transparent' }],
+        { duration: 1400, easing: reduced ? 'steps(1, end)' : 'ease-in' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [reveal, loading, ko, onToast]);
+
+  const opsRef = useRef({ revealSession, toggleSide, runLocal, openNewChat, setPrimaryKey, setSecondaryKey, setSplitOpen, setFocusedPane, setSideKey, setDiffOpen, setSidebarOpen });
+  useLayoutEffect(() => { opsRef.current = { revealSession, toggleSide, runLocal, openNewChat, setPrimaryKey, setSecondaryKey, setSplitOpen, setFocusedPane, setSideKey, setDiffOpen, setSidebarOpen }; });
   const chromeA = usePaneChrome('a', primaryKey, splitOpen, focus, find, sideKey, diffOpen, privateDrafts, sidebarOpen, wide, toggleWide, closeFind, openFind, panes, opsRef);
   const chromeB = usePaneChrome('b', paneBKey, splitOpen, focus, find, sideKey, diffOpen, privateDrafts, sidebarOpen, wide, toggleWide, closeFind, openFind, panes, opsRef);
   const navigateArchive = useCallback((fromKey: string, liveKey: string) => {
@@ -1645,30 +2089,29 @@ export default function SessionsView({
   const sideCanStop = sideThread?.active_turn_id && canInterrupt(capFor(sideThread)), sideError = (sideChatThreadId && stream.errorsById[sideChatThreadId]) || stream.connectionError || sideThread?.last_error;
   function renderPane(pane: PaneId) {
     const key = pane === 'a' ? primaryKey : paneBKey, chrome = pane === 'a' ? chromeA : chromeB, lid = liveIdOf(key);
+    const paneAgyId = pane === 'a' ? agyIdA : agyIdB;
+    const paneSwarm = paneAgyId && swarmBySessionId[paneAgyId]?.available ? swarmBySessionId[paneAgyId] : undefined;
     if (key && lid) {
       return <LivePane key={pane + key} paneKey={key} threadId={lid} workspace={workspace} chrome={chrome} snapshot={stream.snapshotsById[lid] ?? null} synchronized={!!stream.synchronizedById[lid]}
         streamError={stream.errorsById[lid] || stream.connectionError} listedThread={threadById.get(lid)} draft={draftsByKey[key] ?? ''} queued={queuedTurnsByKey[key]} priorMessages={priorMessagesByThreadId[lid]} boundary={boundaryByThreadId.get(lid)}
-        deepLinkNonce={deepLinkThread?.threadId === lid ? deepLinkThread.nonce : 0}/>;
+        deepLinkNonce={deepLinkThread?.threadId === lid ? deepLinkThread.nonce : 0} agySessionId={paneAgyId ?? undefined} swarm={paneSwarm}/>;
     }
     const summary = key ? sessionByKey.get(key) : undefined;
     if (key && summary) {
       const linked = linkedThreads.get(key);
       return <ArchivePane key={pane + key} paneKey={key} summary={summary} linkedThread={linked} accountSwitched={linked && stream.snapshotsById[linked.thread_id]?.account_switched}
-        workspace={workspace} chrome={chrome} draft={draftsByKey[key] ?? ''} queued={queuedTurnsByKey[key]} navigate={navigateArchive} onDiff={setArchiveDiff}/>;
+        workspace={workspace} chrome={chrome} draft={draftsByKey[key] ?? ''} queued={queuedTurnsByKey[key]} navigate={navigateArchive} onDiff={setArchiveDiff} agySessionId={paneAgyId ?? undefined} swarm={paneSwarm}/>;
     }
     return <EmptyPane key={pane + ':empty'} chrome={chrome} ko={ko} loading={loading} counts={counts} cookProvider={cookProvider} onNewChat={pane === 'a' ? newChatInA : newChatInB}/>;
   }
   function sessionCard(row: ChatRow) {
     const key = row.thread ? 'live:' + row.thread.thread_id : row.key;
-    const watched = stream.watchedTranscript;
-    const snapshot = row.thread ? stream.snapshotsById[row.thread.thread_id] :
-      watched && watched.provider === row.provider && watched.id === row.session?.id ? watched : undefined;
     const selected = isSelectedRow(row) || isSplitRow(row);
     const pane = isSelectedRow(row) ? 'a' : isSplitRow(row) ? 'b' : focus;
     const active = row.state === 'running' || row.state === 'streaming' || row.state === 'approval';
     return <div key={key} className={'mb-1 rounded-[7px] border p-1 ' + (selected ? 'border-[var(--border-strong)] bg-[var(--surface)]' : 'border-transparent')}>
       <div className="flex items-center gap-1">
-        <button type="button" aria-current={selected || undefined} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[5px] px-1 py-1.5 text-xs hover:bg-[var(--surface-hover)]"
+        <button type="button" aria-current={selected || undefined} data-session-pane={selected ? pane : undefined} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-[5px] px-1 py-1.5 text-xs hover:bg-[var(--surface-hover)]"
           onClick={() => openRow(row, pane)}>
           <ProviderMark provider={row.provider} size={14}/>
           <span className="truncate">{agentLabels.get(key) ?? (privacy ? providerStyle[row.provider].short : row.title || providerStyle[row.provider].short)}</span>
@@ -1676,10 +2119,6 @@ export default function SessionsView({
         </button>
         <ToolBtn label={L(ko, 'Open in split', '분할 창에서 열기')} onClick={() => openRow(row, 'b')}><Columns2 size={12}/></ToolBtn>
       </div>
-      {active && sidebarOpen && <ActiveTape ko={ko} row={row} snapshot={snapshot} privacy={privacy} onSelectItem={id => {
-        openRow(row, pane);
-        selectEvent(key, id);
-      }}/>}
     </div>;
   }
   const cookPill = 'inline-flex h-[22px] min-w-0 shrink overflow-hidden items-center gap-1 rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface)] px-1.5 text-[10.5px] font-medium text-[var(--ink-secondary)]';
@@ -1688,14 +2127,14 @@ export default function SessionsView({
   const cookHint = top ? `${L(ko, 'Cook order', '소진 순서')} #1 · ${topLabel} · ${quotaHint}` : '';
   const cookCode = top ? (top.provider === 'codex' ? 'CDX' : top.provider === 'claude' ? 'CLD' : 'AGY') : '';
   const cookBody = top && <><Flame size={11} aria-hidden="true" className="shrink-0 text-[var(--signal)]"/><strong className="font-mono-num font-bold text-[var(--ink)]">#1</strong><span className="shrink-0 font-mono text-[10px] font-semibold text-[var(--ink)]">{cookCode}</span><span className="truncate font-mono-num text-[10px]">· {topRemaining}</span></>;
-  return <div ref={rootRef} className="relative flex min-h-0 flex-1 w-full overflow-hidden" style={{ backgroundColor: 'var(--surface)', ...resize.hostStyle }}>
+  return <div ref={rootRef} data-session-workspace className="relative flex min-h-0 flex-1 w-full overflow-hidden" style={{ backgroundColor: 'var(--surface)', ...resize.hostStyle }}>
     {(apiLaunchError || apiLaunchBusy) && <div role={apiLaunchError ? 'alert' : 'status'} className={`absolute inset-x-3 top-2 z-30 mx-auto flex w-fit items-center gap-3 ${warnBox}`}>
       {apiLaunchError ? <>{L(ko, 'Could not start the API credit chat.', 'API 크레딧 대화를 시작하지 못했습니다.')}
         <button type="button" className="font-semibold underline" onClick={() => void launchApiSession(apiLaunchError.request, apiLaunchError.cwd)}>{L(ko, 'Retry', '다시 시도')}</button>
         <button type="button" aria-label={L(ko, 'Dismiss notification', '알림 닫기')} onClick={() => setApiLaunchError(null)}><X size={14}/></button>
       </> : L(ko, 'Opening API credit chat…', 'API 크레딧 대화 여는 중…')}
     </div>}
-    <aside aria-label={L(ko, 'Sessions', '통합 세션')} aria-hidden={!sidebarOpen} inert={!sidebarOpen} className={'shrink-0 overflow-hidden motion-reduce:transition-none ' + (resize.dragging ? '' : 'transition-[width] duration-150 ease-out')} style={{ width: sidebarOpen ? `var(${SIDEBAR_WIDTH_VAR})` : 0 }}>
+    <aside data-session-sidebar aria-label={L(ko, 'Sessions', '통합 세션')} aria-hidden={!sidebarOpen} inert={!sidebarOpen} className={'shrink-0 overflow-hidden motion-reduce:transition-none ' + (resize.dragging ? '' : 'transition-[width] duration-150 ease-out')} style={{ width: sidebarOpen ? `var(${SIDEBAR_WIDTH_VAR})` : 0 }}>
       <div className="flex h-full flex-col border-r border-[var(--border)] bg-[var(--bg)]" style={{ width: `var(${SIDEBAR_WIDTH_VAR})` }}>
         <div className="flex h-11 shrink-0 items-center gap-1 border-b border-dashed border-[var(--border)] px-2">
           <ToolBtn label={L(ko, 'Close sidebar', '사이드바 닫기')} title={L(ko, 'Close sidebar (⌘\\)', '사이드바 닫기 (⌘\\)')} onClick={() => setSidebarOpen(false)} className={barTool}><PanelLeftClose size={16}/></ToolBtn>
@@ -1707,25 +2146,34 @@ export default function SessionsView({
             <ToolBtn label={L(ko, 'Mobile Pair', '모바일 페어링')} onClick={onOpenPairing} className={barTool}><Smartphone size={13}/></ToolBtn>
           </div>
         </div>
-        <div className="flex items-center gap-1.5 px-2.5 py-2.5">
-          <div className="te-well flex h-[30px] min-w-0 flex-1 items-center gap-2 rounded-[6px] px-2.5 transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10">
-            <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden="true"/>
+        <div className="@container flex items-center gap-1.5 px-2.5 py-2.5">
+          <div className="te-well flex h-[30px] min-w-0 flex-1 items-center gap-1.5 rounded-[6px] px-1.5 transition-shadow focus-within:border-[var(--ink-muted)] focus-within:ring-2 focus-within:ring-[var(--ink)]/10">
+            {!presentationMode && <label className="relative flex h-full shrink-0 cursor-pointer items-center gap-0.5 border-r border-[var(--border)] pr-1 text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)] focus-within:text-[var(--signal)]">
+              <span aria-hidden="true">{searchScopes[scope][ko ? 0 : 1]}</span><ChevronDown size={11} aria-hidden="true"/>
+              <select aria-label={L(ko, 'Search in', '검색 범위')} value={scope}
+                onChange={e => { setScope(readSearchScope(e.target.value)); searchInputRef.current?.focus(); }}
+                className="absolute inset-0 h-full w-full cursor-pointer opacity-0">
+                {Object.entries(searchScopes).map(([value, labels]) => <option value={value} key={value}>{labels[ko ? 0 : 1]}</option>)}
+              </select>
+            </label>}
             <input ref={searchInputRef} type="text" disabled={presentationMode} value={presentationMode ? '' : query} onChange={e => setQuery(e.target.value)} {...searchEscape}
-              aria-label={L(ko, 'Search chats and prompts', '대화 및 프롬프트 검색')} placeholder={L(ko, 'Search prompts & titles (⌘⇧F)', '제목 · 프롬프트 검색 (⌘⇧F)')} className="w-full min-w-0 bg-transparent text-xs text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"/>
+              aria-label={L(ko, 'Search sessions', '세션 검색')} placeholder={L(ko, 'Search', '검색')} aria-keyshortcuts="Meta+Shift+F" className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] focus-visible:outline-none"/>
             {searching && (deepSearchFailed
               ? <button type="button" onClick={() => setSearchNonce(n => n + 1)} className="shrink-0 cursor-pointer font-mono-num text-[10.5px] font-semibold text-[var(--signal)] underline">{L(ko, 'Retry', '재시도')}</button>
-              : <span aria-live="polite" className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{L(ko, `${found} found`, `${found}건`)}</span>)}
+              : <span aria-live="polite" className="hidden @[235px]:block shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">{L(ko, String(found), `${found}건`)}</span>)}
             {query && <ToolBtn label={L(ko, 'Clear search', '검색 지우기')} onClick={() => { setQuery(''); searchInputRef.current?.focus(); }} className="-mr-1 shrink-0 cursor-pointer rounded-[4px] p-0.5 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"><X size={13}/></ToolBtn>}
           </div>
-          <button type="button" disabled={presentationMode} onClick={() => openNewChat()} title={L(ko, 'New agent (⌘N)', '새 에이전트 (⌘N)')} className="te-key-signal inline-flex h-[30px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] pl-2 pr-2.5 text-[11.5px] font-semibold"><Plus size={13} strokeWidth={2.5} aria-hidden="true"/>{L(ko, 'New agent', '새 에이전트')}</button>
+          <button type="button" disabled={presentationMode} onClick={() => openNewChat()} aria-label={L(ko, 'New agent', '새 에이전트')} title={L(ko, 'New agent (⌘N)', '새 에이전트 (⌘N)')} className="te-key-signal inline-flex h-[30px] shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11.5px] font-semibold"><Plus size={13} strokeWidth={2.5} aria-hidden="true"/><span className="hidden @[340px]:inline">{L(ko, 'New agent', '새 에이전트')}</span></button>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-          {!loading && !presentationMode && activeRows.length > 0 && <section className="mb-2 border-b border-dashed border-[var(--border)] pb-1">
-            <h3 className="te-label px-1.5">{L(ko, 'Execution tapes', '실행 테이프')} · {activeRows.length}</h3>
-            {activeRows.map(sessionCard)}
-          </section>}
+        {!presentationMode && nextAttention && <button type="button" onClick={() => openRow(nextAttention, focus)}
+          className="mx-3 flex min-h-7 shrink-0 cursor-pointer items-center justify-between rounded-md px-2 text-[11.5px] font-medium text-[var(--warn-ink)] hover:bg-[var(--surface-hover)]">
+          <span>{ko ? '확인 필요' : 'Needs you'} · {attentionRows.length}</span><span>{ko ? (attentionRows.length > 1 ? '다음으로' : '바로가기') : (attentionRows.length > 1 ? 'Next' : 'Go to')} ↗</span>
+        </button>}
+        {!presentationMode && <SessionListPicker ko={ko} view={listView} onChange={setListView}/>}
+        <div ref={listRef} key={listView} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
           {loading ? <p className="py-10 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'Loading sessions...', '세션 불러오는 중...')}</p> : presentationMode ? rows.map(sessionCard) : (
-            <OrcaHerdrSidebar rows={rows} unreadDoneIds={unreadDone} searching={searching} filter={sidebarFilter} onFilterChange={setSidebarFilter} ko={ko} privacy={privacy} isSelected={isSelectedRow} isSplit={isSplitRow}
+            <OrcaHerdrSidebar revealRequest={reveal} view={listView} rows={rows} unreadDoneIds={unreadDone} searching={searching} filter={sidebarFilter} onFilterChange={setSidebarFilter} ko={ko} privacy={privacy} isSelected={isSelectedRow} isSplit={isSplitRow}
+              onMarkRead={markRowRead} onMarkAllRead={markAllRead}
               onOpen={r => openRow(r, focus)} onOpenSplit={r => openRow(r, 'b')} onOpenNative={s => void openNativeWithToast({ provider: s.provider, resumeId: s.resume_id, cwd: s.cwd, ko, privacyRef, onToast }).catch(toastErr)}
               onNewChat={openNewChat} newChatProvider={cookProvider} onRemoveWorktree={root => {
                 if (stream.threads.some(t => isActiveThread(t) && !!t.cwd && (t.cwd === root || t.cwd.startsWith(root + '/')))) { onToast(L(ko, 'Cannot remove a worktree while an agent is running in it.', '실행 중인 에이전트가 있어 Worktree를 삭제할 수 없습니다.')); return; }
@@ -1741,6 +2189,7 @@ export default function SessionsView({
     <div ref={splitHost} className="h-full min-h-0 min-w-0 flex-1">
       <main className={'ws-split-grid h-full w-full min-h-0 min-w-0 overflow-hidden' + (splitOpen ? bothVisible ? ' is-split is-wide' : ' is-split' : '')}>
         <div data-pane="a" className={'grid h-full min-h-0 min-w-0 overflow-hidden' + (splitOpen && focus !== 'a' ? ' ws-pane-unfocused' : '')}>{renderPane('a')}</div>
+        {splitOpen && bothVisible && <RightPanelResize panel="split" ko={ko}/>}
         {splitOpen && <div data-pane="b" className={'ws-pane-b grid h-full min-h-0 min-w-0 overflow-hidden' + (focus !== 'b' ? ' ws-pane-unfocused' : '')}>{renderPane('b')}</div>}
       </main>
     </div>
@@ -1753,17 +2202,40 @@ export default function SessionsView({
         onInsert={ans => { if (privacyRef.current) return; insertIntoComposer(ans, 'side'); queueApi.maskDraft(sideKey); rootRef.current?.querySelector<HTMLTextAreaElement>(`[data-pane="${focus}"] textarea[data-composer]`)?.focus(); }}
         onError={toastErr} onClear={() => {
           setSideSessions(p => ({ ...p, [sideKey]: emptySideChat }));
-          if (sideSession?.temporary && sideChatThreadId && sideThreads.read().has(sideChatThreadId)) void api.closeHarnessThread(sideChatThreadId).catch(() => {});
+          closeTemporarySide(sideSession);
         }} onClose={() => setSideKey(null)} onPromote={() => void promoteSide(sideKey).catch(toastErr)}/>
     </Suspense>}
     {diffOpen && !sideVisible && !privacy && <div data-provider-skin={focusSnapshot?.thread.provider} className="contents">
-      <DiffPanel key={focusKey ?? 'none'} threadKey={focusKey ?? undefined} drafts={diffDrafts} diff={focusDiff} ko={ko} onClose={() => setDiffOpen(false)} onCommentLine={focusKey ? commentOnLine : undefined}/>
+      <DiffPanel key={focusKey ?? 'none'} threadKey={focusKey ?? undefined} drafts={diffDrafts} diff={focusDiff} {...{ truncated: !focusTurnDiff && !!shownGitDiff?.truncated }} ko={ko} onClose={() => setDiffOpen(false)} onCommentLine={focusKey ? commentOnLine : undefined}/>
     </div>}
-    {!presentationMode && newChatSeed && <NewChatModal seed={newChatSeed} ko={ko} privacy={privacy} capabilities={stream.capabilities} connectionError={stream.connectionError}
+    {!presentationMode && newChatSeed && <NewChatModal key={newChatSeed.draftKey ?? 'handoff'} seed={newChatSeed} ko={ko} privacy={privacy} capabilities={stream.capabilities} connectionError={stream.connectionError}
       observedModels={observedModels} creditControlsFor={creditControlsFor} cookProvider={cookProvider} recentCwds={recentCwds} command={command}
-      initialPrompt={newChatPrompt(newChatSeed.prompt, lastNewPrompt.current, privacy)} onPromptChange={text => { lastNewPrompt.current = text; }}
+      initialPrompt={newChatPrompt(newChatSeed.prompt, launchDrafts.current.get(newChatSeed.draftKey ?? '')?.prompt ?? '', privacy)}
+      onDraftChange={draft => {
+        const key = newChatSeed.draftKey;
+        if (privacy || !key) return;
+        if (draft.prompt) launchDrafts.current.set(key, draft);
+        else launchDrafts.current.delete(key);
+      }}
       onClose={saved => { if (saved && !newChatSeed.fromHandoff) lastNewSettings.current = saved; setNewChatSeed(null); }}
-      onCreated={(thread, saved) => { if (!newChatSeed.fromHandoff) lastNewSettings.current = saved; lastNewPrompt.current = ''; stream.remember(thread); const pane = panes.current.focus; typing = { pane, at: [0, 0], created: true }; place(pane, 'live:' + thread.thread_id, undefined, false); setNewChatSeed(null); }} onError={toastErr}/>}
+      onCreated={(thread, saved) => { if (!newChatSeed.fromHandoff) lastNewSettings.current = saved;
+        if (newChatSeed.draftKey) launchDrafts.current.delete(newChatSeed.draftKey);
+        stream.remember(thread); const pane = panes.current.focus; typing = { pane, at: [0, 0], created: true }; place(pane, 'live:' + thread.thread_id, undefined, false); setNewChatSeed(null); }} onError={toastErr}/>}
+    {swarmModalSessionId && <Suspense fallback={null}>
+      <SwarmBoardModal
+        sessionId={swarmModalSessionId}
+        ko={ko}
+        privacy={privacy}
+        initialSnapshot={swarmBySessionId[swarmModalSessionId] ?? null}
+        onSnapshot={snap => setSwarmBySessionId(prev => ({ ...prev, [swarmModalSessionId]: snap }))}
+        onClose={() => setSwarmModalSessionId(null)}
+        onOpenConversation={openAntigravityConversation}
+        onOpenInNativeApp={!presentationMode ? () => {
+          const s = sessionByKey.get(`antigravity:${swarmModalSessionId}`);
+          void openNativeWithToast({ provider: 'antigravity', resumeId: s?.resume_id ?? swarmModalSessionId, cwd: s?.cwd, ko, privacyRef, onToast }).catch(toastErr);
+        } : undefined}
+      />
+    </Suspense>}
   </div>;
 }
 
@@ -1773,48 +2245,8 @@ function archiveItems(detail: SessionDetail): ChatItem[] {
   }));
 }
 
-// Reuse the pane stream where available. Unselected active cards have summaries only.
-function ActiveTape({ row, snapshot, privacy, ko, onSelectItem }: {
-  ko: boolean;
-  row: ChatRow; snapshot?: StudioSnapshot | RemoteSessionTranscript; privacy: boolean; onSelectItem: (id: string) => void;
-}) {
-  const [cached, setCached] = useState<{ items: ChatItem[]; pending_approvals?: ApprovalRequest[] }>();
-  const threadId = row.thread?.thread_id, sessionId = row.session?.id, { provider } = row;
-  const readingStream = !!snapshot;
-  const card = useRef<HTMLDivElement>(null);
-  const [visible, setVisible] = useState(false);
-  useEffect(() => {
-    const el = card.current;
-    if (!el) return;
-    if (typeof IntersectionObserver === 'undefined') { setVisible(true); return; }
-    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting));
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    if (readingStream || !visible) return;
-    let alive = true;
-    let timer: number;
-    async function refresh() {
-      try {
-        if (!document.hidden) {
-          const result = threadId ? await api.getHarnessThread(threadId)
-            : sessionId ? { items: archiveItems(await api.getSessionDetail(provider, sessionId)) } : undefined;
-          if (alive) setCached(result);
-        }
-      } catch { /* The session may already have finished. */ }
-      if (alive) timer = window.setTimeout(refresh, 5000);
-    }
-    void refresh();
-    return () => { alive = false; window.clearTimeout(timer); };
-  }, [visible, readingStream, threadId, sessionId, provider]);
-  const data = snapshot ?? cached;
-  return <div ref={card} className="min-h-px">{data && <PunchedTapeStrip ko={ko} compact items={data.items} status={row.thread?.status ?? 'idle'}
-    approvals={'pending_approvals' in data ? data.pending_approvals : undefined} presentationMode={privacy} onSelectItem={onSelectItem}/>}</div>;
-}
-
-function NewChatModal({ seed, initialPrompt, onPromptChange, ko, privacy, capabilities, connectionError, observedModels, creditControlsFor, cookProvider, recentCwds, command, onClose, onCreated, onError }: {
-  seed: NewChatSeed; initialPrompt: string; onPromptChange: (text: string) => void; ko: boolean; privacy: boolean; capabilities: ProviderCapabilities[]; connectionError: string; observedModels: string[];
+function NewChatModal({ seed, initialPrompt, onDraftChange, ko, privacy, capabilities, connectionError, observedModels, creditControlsFor, cookProvider, recentCwds, command, onClose, onCreated, onError }: {
+  seed: NewChatSeed; initialPrompt: string; onDraftChange: (draft: LaunchDraft) => void; ko: boolean; privacy: boolean; capabilities: ProviderCapabilities[]; connectionError: string; observedModels: string[];
   creditControlsFor: (s: ProviderSettings) => CreditControls; cookProvider?: ProviderKind; recentCwds: string[];
   command: ReturnType<typeof useCommandId>; onClose: (s?: ProviderSettings) => void; onCreated: (t: HarnessThreadSummary, s: ProviderSettings) => void; onError: (e: unknown) => void;
 }) {
@@ -1823,18 +2255,48 @@ function NewChatModal({ seed, initialPrompt, onPromptChange, ko, privacy, capabi
   const promptField = useRef<HTMLTextAreaElement>(null);
   useEffect(() => () => command.forget('new'), [command]);
   useLayoutEffect(() => { const el = promptField.current; if (el?.value) el.setSelectionRange(el.value.length, el.value.length); }, []);
-  const [isolate, setIsolate] = useState(false), [starting, setStarting] = useState(false), [gitCwd, setGitCwd] = useState(''), typedCwd = cwd.trim();
+  const [isolate, setIsolate] = useState(Boolean(seed.isolate)), [starting, setStarting] = useState(false), [slowWorktree, setSlowWorktree] = useState(false), [gitCwd, setGitCwd] = useState(() => seed.cwd?.trim() ?? ''), typedCwd = cwd.trim();
+  useEffect(() => {
+    if (!starting || !isolate) { setSlowWorktree(false); return; }
+    const t = window.setTimeout(() => setSlowWorktree(true), 1200);
+    return () => clearTimeout(t);
+  }, [starting, isolate]);
+  const { pickingFolder, pickFolder } = useWorkspaceFolderPicker(!privacy);
+  const [gitRevision, setGitRevision] = useState(0);
+  const chooseCwd = (dir: string) => {
+    setCwd(dir); setGitCwd(dir.trim()); setCwdError(''); setGitRevision(v => v + 1);
+  };
+  const browseFolder = async () => {
+    if (starting || pickingFolder || privacy) return;
+    try {
+      const res = await pickFolder({
+        initialCwd: typedCwd || recentCwds[0],
+        prompt: L(ko, 'Choose a project folder', '에이전트를 시작할 프로젝트 폴더를 선택하세요'),
+      });
+      if (!res.cancelled && res.picked) chooseCwd(res.picked);
+    } catch (e) {
+      setCwdError(folderPickerBusy(e)
+        ? L(ko, 'A folder picker is already open. Finish or cancel it, then try again.', '열려 있는 폴더 선택창에서 선택하거나 취소한 뒤 다시 시도해 주세요.')
+        : L(ko, 'Could not open the folder picker. Try again or enter a path.', '폴더 선택창을 열지 못했습니다. 다시 시도하거나 경로를 입력해 주세요.'));
+    }
+  };
   useEffect(() => { const t = window.setTimeout(() => setGitCwd(typedCwd), 250); return () => clearTimeout(t); }, [typedCwd]);
-  const cap = capForSettings(capabilities.find(c => c.provider === settings.provider), settings), git = useGitStatus(gitCwd || null);
+  const cap = capForSettings(capabilities.find(c => c.provider === settings.provider), settings), git = useGitStatus(gitCwd || null, gitRevision);
+  // Keep the project and isolation choice with the unsent prompt, even if recent projects reorder.
+  useLayoutEffect(() => {
+    onDraftChange({ prompt, cwd, isolate, provider: settings.provider });
+  }, [prompt, cwd, isolate, settings.provider, onDraftChange]);
   const canIsolate = !!git?.is_git_repo && git.has_commits !== false && gitCwd === typedCwd, checkingGit = !!typedCwd && (gitCwd !== typedCwd || git === undefined), isoBlocked = isolate && !canIsolate;
+  const submitting = useRef(false);
   const submit = async () => {
-    if (starting || !cap?.available || isoBlocked) return;
+    if (submitting.current || starting || pickingFolder || !cap?.available || isoBlocked) return;
+    submitting.current = true;
     setStarting(true); setCwdError('');
     try {
       const body: CreateHarnessThreadRequest = { provider: settings.provider, cwd: typedCwd || undefined, create_worktree: isolate || undefined, initial_prompt: prompt.trim() || undefined, settings };
       onCreated(await command('new', body, command_id => createSessionThread({ ...body, command_id })), settings);
     } catch (e) { const raw = errorMessage(e); if (WS_ERRS.some(c => raw.includes(c))) setCwdError(errText(raw, ko)); else onError(e); }
-    finally { setStarting(false); }
+    finally { submitting.current = false; setStarting(false); }
   };
   useEscape(true, () => onClose(settings), () => starting);
   return <ModalShell framed labelledBy="new-chat-title" canClose={() => !starting} className="max-w-lg" onClose={() => onClose(settings)}>
@@ -1859,14 +2321,25 @@ function NewChatModal({ seed, initialPrompt, onPromptChange, ko, privacy, capabi
       {!cap && <p role="status" className="text-xs">{connectionError ? L(ko, 'Live connection unavailable. Check that nocap is running.', '라이브 연결을 사용할 수 없습니다.') : L(ko, 'Connecting…', '연결 중…')}</p>}
       <div className="space-y-1.5">
         <label htmlFor="new-chat-cwd" className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)]"><FolderOpen className="h-3.5 w-3.5"/>{usesNativeApi(settings) ? L(ko, 'Project folder (required)', '프로젝트 폴더 (필수)') : L(ko, 'Project folder (optional)', '프로젝트 폴더 (선택)')}</label>
-        <input id="new-chat-cwd" type={privacy ? 'password' : 'text'} autoComplete="off" disabled={starting} value={cwd} onChange={e => { setCwd(e.target.value); setCwdError(''); }} placeholder="~/Documents/my-project"
-          aria-required={usesNativeApi(settings)} aria-invalid={!!cwdError} aria-describedby={cwdError ? 'new-chat-cwd-error' : undefined} className={fieldCls + ' font-mono-num aria-invalid:border-[var(--danger-border)]'}/>
+        <div className="flex items-center gap-1.5">
+          <input id="new-chat-cwd" type={privacy ? 'password' : 'text'} autoComplete="off" disabled={starting || pickingFolder} value={cwd} onChange={e => { setCwd(e.target.value); setCwdError(''); }} placeholder="~/Documents/my-project"
+            aria-required={usesNativeApi(settings)} aria-invalid={!!cwdError} aria-describedby={cwdError ? 'new-chat-cwd-error' : undefined} className={fieldCls + ' min-w-0 flex-1 font-mono-num aria-invalid:border-[var(--danger-border)]'}/>
+          <button type="button" disabled={starting || pickingFolder || privacy} onClick={() => void browseFolder()}
+            title={privacy ? L(ko, 'Turn off privacy mode to browse folders.', '프라이버시 모드를 끄면 폴더 탐색기를 열 수 있습니다.') : L(ko, 'Browse…', '폴더 선택…')}
+            className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45">
+            <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true"/><span>{pickingFolder ? L(ko, 'Opening…', '열리는 중…') : L(ko, 'Browse…', '폴더 선택…')}</span>
+          </button>
+        </div>
         {cwdError && <p id="new-chat-cwd-error" role="alert" className="text-[11px] text-[var(--danger-ink)]">{cwdError}</p>}
-        {recentCwds.length > 0 && !privacy && <div className="flex flex-wrap gap-1 pt-0.5">{recentCwds.slice(0, 5).map(dir => <button key={dir} type="button" aria-pressed={cwd === dir} onClick={() => { setCwd(dir); setCwdError(''); }} title={dir} className="cursor-pointer rounded-[5px] border border-[var(--border)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] aria-pressed:border-transparent aria-pressed:bg-[var(--btn-primary-bg)] aria-pressed:text-[var(--btn-primary-ink)]">{baseName(dir) || dir}</button>)}</div>}
+        {recentCwds.length > 0 && !privacy && <div className="flex flex-wrap gap-1 pt-0.5">{recentCwds.slice(0, 5).map(dir => <button key={dir} type="button" disabled={starting || pickingFolder} aria-pressed={cwd === dir} onClick={() => chooseCwd(dir)} title={dir} className="cursor-pointer rounded-[5px] border border-[var(--border)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] aria-pressed:border-transparent aria-pressed:bg-[var(--btn-primary-bg)] aria-pressed:text-[var(--btn-primary-ink)]">{baseName(dir) || dir}</button>)}</div>}
         {gitCwd === typedCwd && git?.is_git_repo && git.has_commits === false && <p role="status" className="text-[11px] text-[var(--warn-ink)]">{harnessErrors.git_repo_has_no_commits[ko ? 1 : 0]}</p>}
-        {isoBlocked && !checkingGit && <p role="status" className="text-[11px] text-[var(--warn-ink)]">{L(ko, 'Choose a Git folder with a commit, or uncheck isolation.', '커밋이 있는 Git 폴더를 선택하거나 격리 옵션을 해제해 주세요.')}</p>}
+        {gitCwd === typedCwd && typedCwd && git === null && <p role="status" className="flex items-center gap-2 text-[11px] text-[var(--warn-ink)]">
+          {L(ko, 'Could not check Git status.', 'Git 상태를 확인하지 못했습니다.')}
+          <button type="button" className="underline" disabled={starting || pickingFolder} onClick={() => setGitRevision(v => v + 1)}>{L(ko, 'Retry', '다시 확인')}</button>
+        </p>}
+        {isoBlocked && !checkingGit && (!typedCwd || (git != null && !git.is_git_repo)) && <p role="status" className="text-[11px] text-[var(--warn-ink)]">{L(ko, 'Choose a Git folder with a commit, or uncheck isolation.', '커밋이 있는 Git 폴더를 선택하거나 격리 옵션을 해제해 주세요.')}</p>}
         {(canIsolate || isolate) && <label className="mt-1 flex cursor-pointer items-start gap-2.5 rounded-[8px] border border-[var(--border)] px-3 py-2.5 hover:bg-[var(--surface-hover)] has-[:checked]:border-[var(--border-strong)] has-[:checked]:bg-[var(--surface-subtle)]">
-          <input type="checkbox" checked={isolate} disabled={starting} onChange={e => setIsolate(e.target.checked)} className="mt-0.5 size-3.5 shrink-0 cursor-pointer accent-[var(--ink)]"/>
+          <input type="checkbox" checked={isolate} disabled={starting || pickingFolder} onChange={e => setIsolate(e.target.checked)} className="mt-0.5 size-3.5 shrink-0 cursor-pointer accent-[var(--ink)]"/>
           <span className="min-w-0"><span className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]"><GitBranch size={12} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/>{L(ko, 'Run isolated in a new Git worktree', '새 Git Worktree로 격리 실행')}</span>
             {canIsolate && git && <span className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-[var(--ink-muted)]"><GitBranch size={11} aria-hidden="true" className="shrink-0"/>{L(ko, 'Base', '기준')} <code className="rounded-[4px] bg-[var(--surface-subtle)] px-1 font-mono-num text-[var(--ink-secondary)]">{privacy ? L(ko, 'branch', '브랜치') : git.branch || L(ko, 'detached HEAD', '분리된 HEAD')}</code>{git.dirty_files > 0 && <span className="text-[var(--warn-ink)]">· {L(ko, `${git.dirty_files} uncommitted stay behind`, `미커밋 ${git.dirty_files}개 원본 유지`)}</span>}{git.worktrees.length > 1 && <span>· {L(ko, `${git.worktrees.length} worktrees`, `worktree ${git.worktrees.length}개`)}</span>}</span>}
           </span>
@@ -1874,12 +2347,16 @@ function NewChatModal({ seed, initialPrompt, onPromptChange, ko, privacy, capabi
       </div>
       <div className="space-y-1.5">
         <label htmlFor="new-chat-prompt" className="block text-[11px] font-medium text-[var(--ink-secondary)]">{L(ko, 'First prompt (optional)', '첫 프롬프트 (선택)')}</label>
-        <textarea id="new-chat-prompt" ref={promptField} rows={3} data-autofocus disabled={starting} value={prompt} onChange={e => { setPrompt(e.target.value); onPromptChange(e.target.value); }} onKeyDown={e => { if (!guard.blocked() && isComposerSendKey(e, sendKey) && (prompt.trim() || e.metaKey || e.ctrlKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} placeholder={L(ko, 'What would you like to cook?', '어떤 작업을 시작할까요?')} className={fieldCls + ' resize-none leading-relaxed'}/>
+        <textarea id="new-chat-prompt" ref={promptField} rows={3} data-autofocus disabled={starting} value={prompt} onChange={e => setPrompt(e.target.value)} onKeyDown={e => { if (!guard.blocked() && isComposerSendKey(e, sendKey) && (prompt.trim() || e.metaKey || e.ctrlKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} placeholder={L(ko, 'What would you like to cook?', '어떤 작업을 시작할까요?')} className={fieldCls + ' resize-none leading-relaxed'}/>
       </div>
+      {starting && slowWorktree && <p role="status" className="flex items-center gap-2 rounded-[6px] border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-2 text-[11px] text-[var(--ink-secondary)]">
+        <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true"/>
+        <span>{L(ko, 'Preparing isolated Git worktree… Large repositories with many tracked files can take up to a minute.', '새 Git Worktree를 체크아웃하는 중입니다… 추적 파일이 많은 대용량 저장소는 수십 초가 걸릴 수 있습니다.')}</span>
+      </p>}
       <div className="flex items-center justify-end gap-2 border-t border-dashed border-[var(--border)] pt-3">
         <span className="mr-auto font-mono text-[10px] text-[var(--ink-muted)]">{sendKey === 'enter' ? L(ko, '↵ start · ⇧↵ new line · Esc close', '↵ 시작 · ⇧↵ 줄바꿈 · Esc 닫기') : L(ko, `${startKey} start · ↵ new line · Esc close`, `${startKey} 시작 · ↵ 줄바꿈 · Esc 닫기`)}</span>
         <button type="button" disabled={starting} onClick={() => onClose(settings)} className="te-key cursor-pointer rounded-[6px] px-3 py-1.5 text-xs font-medium">{L(ko, 'Cancel', '취소')}</button>
-        <button type="submit" disabled={starting || !cap?.available || isoBlocked} className="te-key-signal cursor-pointer rounded-[6px] px-4 py-1.5 text-xs font-semibold disabled:cursor-default disabled:opacity-40">{starting ? L(ko, 'Starting...', '시작 중...') : isolate && checkingGit ? L(ko, 'Checking Git…', 'Git 확인 중…') : isolate ? L(ko, 'Start in worktree', 'Worktree에서 시작') : L(ko, 'Start agent', '에이전트 시작')}</button>
+        <button type="submit" disabled={starting || pickingFolder || !cap?.available || isoBlocked} className="te-key-signal cursor-pointer rounded-[6px] px-4 py-1.5 text-xs font-semibold disabled:cursor-default disabled:opacity-40">{starting ? L(ko, 'Starting...', '시작 중...') : isolate && checkingGit ? L(ko, 'Checking Git…', 'Git 확인 중…') : isolate ? L(ko, 'Start in worktree', 'Worktree에서 시작') : L(ko, 'Start agent', '에이전트 시작')}</button>
       </div>
     </form>
   </ModalShell>;
@@ -1888,7 +2365,7 @@ function NewChatModal({ seed, initialPrompt, onPromptChange, ko, privacy, capabi
 const EmptyPane = memo(function EmptyPane({ chrome, ko, loading, counts, cookProvider, onNewChat }: { chrome: PaneChrome; ko: boolean; loading: boolean; counts: Record<ProviderKind, number>; cookProvider?: ProviderKind; onNewChat: (p?: ProviderKind) => void }) {
   return <section onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className="relative flex min-h-0 min-w-0 flex-col bg-[var(--surface)]">
     <PaneHeader chrome={chrome} ko={ko} privacy={false} title={chrome.pane === 'b' ? L(ko, 'Split pane', '분할 창') : L(ko, 'New chat', '새 대화')}/>
-    <div className="min-h-0 flex-1 overflow-y-auto px-4">
+    <div className="min-h-0 flex-1 overflow-y-auto px-5 sm:px-8 md:px-10">
       {loading ? <p className="py-24 text-center font-mono text-xs text-[var(--ink-muted)]">{L(ko, 'Loading sessions...', '세션 불러오는 중...')}</p>
         : chrome.pane === 'b' ? <div className="mx-auto flex min-h-[60vh] max-w-xs flex-col items-center justify-center py-12 text-center">
           <Columns2 size={22} aria-hidden="true" className="text-[var(--ink-muted)]"/>
@@ -1900,10 +2377,11 @@ const EmptyPane = memo(function EmptyPane({ chrome, ko, loading, counts, cookPro
   </section>;
 });
 
-const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summary, linkedThread, accountSwitched, draft, queued, navigate, onDiff }: {
+const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summary, linkedThread, accountSwitched, draft, queued, navigate, onDiff, agySessionId, swarm }: {
   workspace: Workspace; chrome: PaneChrome; paneKey: string; summary: SessionSummary; linkedThread?: HarnessThreadSummary; accountSwitched?: boolean; draft: string; queued?: QueuedTurn[];
   navigate: (fromKey: string, lk: string, steered?: HarnessThreadSummary) => void;
   onDiff: (value: { key: string; diff: string } | null) => void;
+  agySessionId?: string; swarm?: SwarmSnapshot;
 }) {
   const { ko, privacy, privacyRef, onToast, accounts, command, capabilities, refreshStream, rememberThread, setDraftFor } = workspace;
   const setDraft = useCallback((u: React.SetStateAction<string>) => setDraftFor(paneKey, u), [setDraftFor, paneKey]);
@@ -1916,12 +2394,16 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   const begin = () => { if (busyRef.current) return false; busyRef.current = true; setLaunching(true); return true; };
   const end = () => { busyRef.current = false; if (mounted.current) setLaunching(false); };
   const clearStaged = () => workspace.setArchivedSettingsByKey(p => { if (!(paneKey in p)) return p; const rest = { ...p }; delete rest[paneKey]; return rest; });
-  const archivedSettings = workspace.archivedSettingsByKey[paneKey] ?? defaultSettingsFor(provider), settings = linkedThread?.settings ?? archivedSettings;
+  const uneditedSettings = useMemo(() => defaultSettingsFor(provider), [provider]);
+  const archivedSettings = workspace.archivedSettingsByKey[paneKey] ?? uneditedSettings, settings = linkedThread?.settings ?? archivedSettings;
   // `provider` is the CLI this session belongs to; `cli` is the one that answers next.
   const cli = settings.provider, baseCap = capabilities.find(c => c.provider === provider), agyChat = provider === 'antigravity' && cli === 'antigravity';
   const cap = capForSettings(capabilities.find(c => c.provider === cli), settings), linkedActive = !!linkedThread && isActiveThread(linkedThread), archiveCanSteer = !!steerTurnId(linkedThread, cap);
   const [sendLimited, setSendLimited, switched] = useSendLimit(paneKey, settings, linkedThread, accountSwitched);
-  const agyDesktopOnly = !usesNativeApi(settings) && agyChat && summary.cli_resumable === false, safeCopy = agyChat && !cap?.available, canContinueInCli = !archiveCanSteer && agyDesktopOnly && !!cap?.available;
+  const writer = useWriterNotice(workspace, chrome, cli === 'codex' && !usesNativeApi(settings)
+    ? (linkedThread ? linkedThread.native_resume_id : provider === 'codex' ? summary.resume_id : null) : null,
+    summary.cwd, draft, linkedActive, linkedThread?.last_error ?? detail?.last_run_error);
+  const agyDesktopOnly = !usesNativeApi(settings) && agyChat && summary.cli_resumable === false, safeCopy = agyChat && !cap?.available && !archiveCanSteer, canContinueInCli = !archiveCanSteer && agyDesktopOnly && !!cap?.available;
   const loadDetail = useCallback(async (fg: boolean) => {
     if (fg) setLoadingDetail(true);
     const seq = ++requested.current;
@@ -1936,10 +2418,11 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     (liveRevision === detailRevision && !workspace.watchEnded));
   const richItems = preferLive ? liveTranscript.items : (detail?.items ?? []);
   const diff = useMemo(() => privacy ? '' : turnDiff({ items: richItems }, provider), [privacy, richItems, provider]);
+  const itemsSettled = !!detail || !!liveTranscript || loadError; // until then an empty diff only means "not loaded yet"
   useLayoutEffect(() => {
-    if (!chrome.diffOpen || !diff) return;
+    if (!chrome.diffOpen || (!diff && !itemsSettled)) return;
     onDiff({ key: paneKey, diff }); return () => onDiff(null);
-  }, [chrome.diffOpen, diff, paneKey, onDiff]);
+  }, [chrome.diffOpen, diff, itemsSettled, paneKey, onDiff]);
   const latestPlan = preferLive ? (liveTranscript.latest_plan ?? []) : (detail?.latest_plan ?? []);
   const liveStatus = preferLive ? liveTranscript.status : (detail?.summary.status ?? summary.status);
   const liveTurnCompleted = preferLive ? !!liveTranscript.turn_completed : !!(detail?.summary.turn_completed ?? summary.turn_completed);
@@ -1956,7 +2439,6 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
   useEffect(() => {
     if (!detail && !liveTranscript) return;
     const first = !painted.current; painted.current = true;
-    if (first && workspace.selection?.paneKey === paneKey) return;
     if (first || scroll.follow.current) { const f = requestAnimationFrame(() => { if (first || scroll.follow.current) scroll.jumpBottom(false); }); return () => cancelAnimationFrame(f); }
     scroll.onScroll();
   }, [detail, liveTranscript, scroll.jumpBottom, scroll.onScroll, scroll.follow]);
@@ -1993,7 +2475,8 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     const findOpen = async () => (await api.getHarnessThreads()).find(x => isThreadOf(x, summary));
     let t = await findOpen();
     if (!t && summary.resume_id && baseCap?.available && !s.api_credit_account_id && !(provider === 'antigravity' && summary.cli_resumable === false)) {
-      const body: CreateHarnessThreadRequest = { provider, cwd: summary.cwd ?? undefined, settings: defaultSettingsFor(provider, summary.model, baseCap), resume_id: summary.resume_id };
+      const inferredModel = defaultSettingsFor(provider, summary.model, baseCap).model;
+      const body: CreateHarnessThreadRequest = { provider, cwd: summary.cwd ?? undefined, settings: { ...defaultSettingsFor(provider), ...(inferredModel ? { model: inferredModel } : {}) }, resume_id: summary.resume_id };
       try { t = await command(paneKey, body, command_id => createSessionThread({ ...body, command_id })); }
       catch (e) {
         if (errorMessage(e).includes('thread_already_open')) { t = await findOpen(); if (!t) throw e; }
@@ -2005,7 +2488,8 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       const tid = t.thread_id;
       workspace.setArchiveLinks(p => ({ ...p, [paneKey]: { threadId: tid } })); rememberThread(t); // a retry goes to this thread
       // Settings changed in the composer are what the user saw when sending, so they win over what this CLI last ran with here.
-      const edited = JSON.stringify(s) !== JSON.stringify(defaultSettingsFor(s.provider)), moves = t.provider !== s.provider;
+      const baseline = s.provider === provider ? uneditedSettings : defaultSettingsFor(s.provider);
+      const edited = JSON.stringify(s) !== JSON.stringify(baseline), moves = t.provider !== s.provider;
       if (moves) { t = await moveToCli(t, s.provider, ko, edited ? { ...s, api_credit_account_id: undefined } : undefined); rememberThread(t); }
       // API credit billing is turned on by itself, never as part of a switch.
       if (edited && (!moves || s.api_credit_account_id)) { t = await api.updateHarnessSettings(tid, s); rememberThread(t); }
@@ -2022,9 +2506,17 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     const direct = usesNativeApi(s) || s.provider !== 'antigravity' || (cap?.available === true && summary.cli_resumable !== false);
     if (!begin()) return false;
     try {
+      // The Antigravity app is writing this conversation; a second agy on it would compete. Opening the app or copying the prompt stays possible.
+      if (hasTurn && !linkedThread && detailIsLive && provider === 'antigravity' && (direct || canContinueInCli)) throw new Notice(L(ko, 'Wait for the running turn to finish, then send.', '실행 중인 턴이 끝난 뒤 보내 주세요.'));
       if (turn && hasTurn && !linkedThread && s.provider !== provider) return await sendToPickedCli(turn, s);
       if (turn && hasTurn && canContinueInCli) { await continueInCli(flattenTurn(turn), s); return true; }
-      if (turn && hasTurn && (direct || (archiveCanSteer && cap?.available))) {
+      // The live turn may end while the archive loads. Send first, using the history already on screen.
+      if (turn && hasTurn && linkedThread && archiveCanSteer) {
+        refuseWhileMoving(linkedThread.thread_id, ko);
+        await sendToThread(command, paneKey, linkedThread, cap, turn, ko, true);
+        setDraft(p => (p === draft ? '' : p)); enterLive(linkedThread, messages, undefined, true); return true;
+      }
+      if (turn && hasTurn && direct) {
         const source = detail ?? await api.getSessionDetail(provider, sessionId), msgs = withAttachments(source.messages, source.items); let thread = linkedThread;
         if (!thread) {
           if (!usesNativeApi(s) && !summary.resume_id) throw Error(L(ko, 'No native resume ID.', '원본 대화 ID가 없습니다.'));
@@ -2039,7 +2531,8 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
             thread = (await api.getHarnessThreads()).find(t => isThreadOf(t, summary));
             if (!thread || thread.provider !== s.provider || thread.settings.api_credit_account_id !== s.api_credit_account_id) throw err;
             // Already open with its own settings: apply the ones picked here before `enterLive` drops them.
-            if (!isActiveThread(thread) && JSON.stringify(s) !== JSON.stringify(defaultSettingsFor(s.provider))) { refuseWhileMoving(thread.thread_id, ko); thread = await api.updateHarnessSettings(thread.thread_id, s); rememberThread(thread); }
+            const baseline = s.provider === provider ? uneditedSettings : defaultSettingsFor(s.provider);
+            if (!isActiveThread(thread) && JSON.stringify(s) !== JSON.stringify(baseline)) { refuseWhileMoving(thread.thread_id, ko); thread = await api.updateHarnessSettings(thread.thread_id, s); rememberThread(thread); }
           }
         }
         const steerable = !!steerTurnId(thread, cap);
@@ -2053,7 +2546,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     } catch (e) {
       const raw = errorMessage(e);
       if (quotaError(raw) || (e instanceof HttpError && e.status === 429)) setSendLimited(true);
-      onToast(raw.startsWith('CODEX_ACTIVE_WRITER:') || raw.includes('already has an active writer') ? L(ko, 'Thread is active in Codex Desktop. Click "Open Thread in Codex".', 'Codex 앱에서 이미 열려 있습니다. [Codex 해당 스레드 열기]를 눌러 주세요.') : failText(e, ko, privacyRef.current));
+      if (!writer.report(e)) onToast(failText(e, ko, privacyRef.current));
       return false;
     } finally { end(); }
   };
@@ -2094,7 +2587,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     const q = quotaOf(acc, ko, quotaNow); if (!q.head) return undefined;
     return { status: (owner ? L(ko, 'Desktop profile ', '데스크톱 프로필 ') : '') + maskIdentity(acc.label, privacy), window_label: L(ko, `${q.head} left`, `${q.head} 남음`), resets_at: q.reset };
   }, [cli, provider, summary.profile_label, accounts, privacy, ko, quotaNow]);
-  const activeWriter = !!detail?.last_run_error && (detail.last_run_error.startsWith('CODEX_ACTIVE_WRITER:') || detail.last_run_error.includes('already has an active writer'));
+  const activeWriter = isCodexWriterConflict(detail?.last_run_error);
   const detailMessages = useMemo(() => (detail ? withAttachments(detail.messages, detail.items) : []), [detail]);
   const messages = useMemo(() => {
     if (preferLive) {
@@ -2108,9 +2601,6 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     return detailMessages;
   }, [preferLive, richItems, liveRevision, detailRevision, detailMessages]);
   const tapeItems = useMemo(() => richItems.length || !detail ? richItems : archiveItems(detail), [richItems, detail]), directed = detailIsLive && tapeItems.length > 0;
-  const selection = workspace.selection?.paneKey === paneKey ? workspace.selection : undefined;
-  useLayoutEffect(() => { if (selection) scroll.unfollow(); }, [selection, scroll.unfollow]);
-  const { selectEvent } = workspace, selectItem = useCallback((id: string) => selectEvent(paneKey, id), [selectEvent, paneKey]);
   const relay = () => workspace.onOpenRelay({ source_provider: provider, source_session_id: sessionId });
   const limited = sendLimited || (cli === provider && (quotaError(detail?.last_run_error) || latestQuotaError(tapeItems)));
   const exportMarkdown = (action: 'copy' | 'download') => {
@@ -2118,7 +2608,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     void exportSavedChat(action, session, messages, ko, () => privacy || privacyRef.current).then(onToast, e => onToast(failText(e, ko, privacyRef.current)));
   };
   return <section data-provider-skin={provider} onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className="relative flex min-h-0 min-w-0 flex-col overflow-y-auto">
-    <PaneHeader onRelay={relay} presentationMode={workspace.presentationMode} chrome={chrome} ko={ko} privacy={privacy} provider={provider} nativeApi={usesNativeApi(settings)} onError={e => onToast(failText(e, ko, privacyRef.current))}
+    <PaneHeader onRelay={relay} swarm={swarm} onOpenSwarm={agySessionId && swarm?.available ? () => workspace.onOpenSwarm(agySessionId) : undefined} presentationMode={workspace.presentationMode} chrome={chrome} ko={ko} privacy={privacy} provider={provider} nativeApi={usesNativeApi(settings)} onError={e => onToast(failText(e, ko, privacyRef.current))}
       title={workspace.agentLabels.get(paneKey) ?? (privacy ? providerStyle[provider].name : stripMarkdownPreview(summary.title))} cwd={summary.cwd} project={summary.project} gitKey={summary.updated_at} diff={diff || undefined}
       status={<><ClaudeProfilePill session={summary} privacy={privacy} ko={ko} variant="row"/>
         {linkedThread && <button type="button" aria-label={L(ko, 'View live', '라이브 보기')} disabled={!detail || launching} onClick={() => detail && enterLive(linkedThread, detailMessages)} className={headerPill + ' cursor-pointer hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45 ' + providerStyle[provider].pill}><StatusDot status={isActiveThread(linkedThread) ? 'working' : 'idle'} decorative/><span className="hidden @[461px]:inline">{L(ko, 'View live', '라이브 보기')}</span><ArrowUpRight size={11}/></button>}</>}>
@@ -2131,45 +2621,43 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
       <ToolBtn label={L(ko, 'Sync conversation', '새로고침')} onClick={() => { workspace.reloadSessions(); void loadDetail(false); }}><RefreshCw size={13}/></ToolBtn>
       {!settings.api_credit_account_id && <ToolBtn label={provider === 'antigravity' ? L(ko, 'Open Antigravity app', 'Antigravity 앱 열기') : L(ko, `Open in ${summary.provider_name}`, `${summary.provider_name}에서 열기`)} disabled={launching} onClick={() => void handleOpenApp()}><ArrowUpRight size={15}/></ToolBtn>}
     </PaneHeader>
-    <PunchedTapeStrip ko={ko} items={tapeItems} status={detailIsLive ? 'running' : detail?.last_run_error ? 'error' : 'idle'}
-      presentationMode={privacy} onSelectItem={selectItem}/>
-    <PaneViewport scroll={scroll} chrome={chrome} ko={ko} directed={directed} className="py-6 pb-10">
+    <PaneViewport scroll={scroll} chrome={chrome} ko={ko} directed={directed} className="py-7 pb-12">
       {loadingDetail && !detail && !liveTranscript ? <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'Loading conversation...', '대화 불러오는 중...')}</div>
         : loadError && !detail && !liveTranscript ? <div role="alert" className="py-24 text-center text-xs text-[var(--danger-ink)]"><p>{L(ko, 'Could not load this conversation.', '대화를 불러올 수 없습니다.')}</p><button type="button" className={paneTool} onClick={() => void loadDetail(true)}>{L(ko, 'Retry', '다시 시도')}</button></div>
         : !richItems.length && !messages.length ? <div className="py-24 text-center text-xs text-[var(--ink-muted)]">{L(ko, 'No messages found.', '표시할 메시지가 없습니다.')}</div>
         : <div className="space-y-5">
           {!privacy ? <>
-            <ChatItemRenderer selection={selection} items={tapeItems} provider={provider} ko={ko} streaming={detailIsLive} activeTurnId={activeTurnId}/>
-            {latestPlan.length > 0 && !hasCurrentPlan(richItems, activeTurnId) && <div className="pl-10"><PlanCard steps={latestPlan} ko={ko} streaming={detailIsLive}/></div>}
-          </> : <PrivateTranscript ko={ko} items={tapeItems} selected={selection}/>}
-          {effectiveActiveRun && <div className="flex flex-wrap items-center gap-2 pl-10">
+            <ChatItemRenderer items={tapeItems} provider={provider} ko={ko} streaming={detailIsLive} activeTurnId={activeTurnId}/>
+            {latestPlan.length > 0 && !hasCurrentPlan(richItems, activeTurnId) && <PlanCard steps={latestPlan} ko={ko} streaming={detailIsLive}/>}
+          </> : <PrivateTranscript ko={ko} items={tapeItems} selected={undefined}/>}
+          {effectiveActiveRun && <div className="flex flex-wrap items-center gap-2">
             <div className="inline-flex items-center gap-2 rounded-[5px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-2.5 py-1 text-xs font-medium text-[var(--ink-secondary)]"><StatusDot status="working" decorative/>{L(ko, `Cooking in native ${summary.provider_name}... (live sync)`, `네이티브 ${summary.provider_name}에서 실행 중...`)}</div>
             <button type="button" disabled={stopping || workspace.presentationMode} onClick={handleStopRun} className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--danger-border)] bg-[var(--danger-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--danger-ink)] hover:underline disabled:opacity-50"><Square className="h-2.5 w-2.5 fill-current"/>{L(ko, 'Stop', '중단')}</button>
           </div>}
-          {detail?.last_run_error && <div className={`flex flex-wrap items-center justify-between gap-2 ${dangerBox}`}>
-            <span className="min-w-0 flex-1 leading-relaxed">{activeWriter ? L(ko, 'Thread is active in Codex Desktop. Open it there or close it first.', 'Codex 앱에서 이미 열려 있어 충돌했습니다. Codex 앱에서 열거나 닫은 뒤 다시 시도해 주세요.') : privacy ? L(ko, 'Run failed', '실행 실패') : detail.last_run_error}</span>
-            {!settings.api_credit_account_id && !privacy && provider === 'codex' && activeWriter && <button type="button" onClick={() => void openNativeWithToast({ provider: 'codex', prompt: draft, resumeId: summary.resume_id, cwd: summary.cwd, ko, privacyRef, onToast }).catch(() => onToast(L(ko, 'Failed to open Codex', 'Codex 열기 실패')))} className="te-key inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 text-[11px] font-semibold"><ArrowUpRight className="h-3 w-3"/>{L(ko, 'Open Thread in Codex', 'Codex 해당 스레드 열기')}</button>}
+          {detail?.last_run_error && !activeWriter && <div className={dangerBox}>
+            {privacy ? L(ko, 'Run failed', '실행 실패') : detail.last_run_error}
           </div>}
         </div>}
       {limited && !detailIsLive && !linkedActive && (switched ? <SwitchedNotice ko={ko}/> : <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={cliLocked}/>)}
     </PaneViewport>
+    {writer.notice && <div className="px-4 pt-2">{writer.notice}</div>}
     {directed && <LiveDirection items={tapeItems} provider={provider} activeTurnId={activeTurnId} plan={hasCurrentPlan(richItems, activeTurnId) ? latestPlan : undefined} activity={liveTranscript?.live_activity ?? undefined} ko={ko} privacy={privacy} width={readingWidth(chrome.wide)}/>}
-    {linkedThread && (linkedThread.pending_approval_count ?? 0) > 0 && <div className="shrink-0 px-4 pt-2">
+    {linkedThread && waitingApproval(linkedThread) && <div className="shrink-0 px-5 pt-2 sm:px-8 md:px-10">
       <button type="button" onClick={() => enterLive(linkedThread, detailMessages)} className={`mx-auto flex w-full cursor-pointer items-center gap-2 py-2.5 text-left text-sm font-semibold hover:brightness-95 ${warnBox} ${readingWidth(chrome.wide)}`}><ShieldAlert size={15} aria-hidden="true" className="shrink-0"/>{L(ko, 'Approval waiting — click to review', '승인 대기 중 — 클릭하여 확인 및 승인')}</button>
     </div>}
     {linkedThread && <ThreadFailoverBanner thread={linkedThread} ko={ko} privacy={privacy}/>}
-    <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} archiveMessages={messages} queued={queued} activeTurnId={linkedThread?.active_turn_id ?? null} settings={settings} runningModel={linkedThread?.model ?? (cli === provider ? summary.model : undefined)} cap={cap} allowModelInput={!linkedThread}
+    <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} archiveMessages={messages} queued={queued} target={linkedThread} gate={approvalGate(linkedThread)} activeTurnId={linkedThread?.active_turn_id ?? null} settings={settings} runningModel={linkedThread?.model ?? (cli === provider ? summary.model : undefined)} cap={cap} allowModelInput={!linkedThread}
       cliPicker={<CliPicker provider={cli} capabilities={linkedThread ? capabilities : capabilities.filter(c => c.provider !== provider) /* its own CLI can always be picked back */} disabled={cliLocked} ko={ko} onSwitch={switchCli}/>}
       billingDisabled={linkedActive || effectiveActiveRun || launching || stopping} cwd={summary.cwd} projectLabel={summary.project} draft={draft} setDraft={setDraft} safeCopy={safeCopy} desktopOnly={agyDesktopOnly} continueDisabled={launching}
       onContinueInCli={canContinueInCli ? () => { if (begin()) void continueInCli(draft).catch(e => onToast(failText(e, ko, privacyRef.current))).finally(end); } : undefined}
       steering={archiveCanSteer} settingsDisabled={launching || (linkedActive && !cap?.supports_live_settings)}
       onSettingsChange={async next => { if (linkedThread) rememberThread(await api.updateHarnessSettings(linkedThread.thread_id, next)); else workspace.setArchivedSettingsByKey(p => ({ ...p, [paneKey]: next })); }}
-      canSend={!launching && (!!cap?.available || safeCopy)} active={linkedActive} onSend={async (turn, settings) => {
+      canSend={!launching && (archiveCanSteer || !!cap?.available || safeCopy)} active={linkedActive} onSend={async (turn, settings) => {
         const sent = await handleOpenApp(turn, settings);
         if (sent) setSendLimited(false);
         return sent;
       }}
-      onStop={effectiveActiveRun || (linkedActive && linkedThread.active_turn_id && canInterrupt(cap)) ? handleStopRun : undefined} stopDisabled={stopping || linkedThread?.status === 'stopping'}/>
+      onStop={effectiveActiveRun || (linkedActive && linkedThread.active_turn_id && (linkedThread.status === 'stopping' || canInterrupt(cap))) ? handleStopRun : undefined} stopDisabled={stopping}/>
   </section>;
 });
 
@@ -2199,16 +2687,20 @@ export function createDeepLinkJump(frames: Pick<Window, 'requestAnimationFrame' 
   };
 }
 
-const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, snapshot, synchronized, streamError, listedThread, draft, queued, priorMessages, boundary, deepLinkNonce = 0 }: {
+const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, snapshot, synchronized, streamError, listedThread, draft, queued, priorMessages, boundary, deepLinkNonce = 0, agySessionId, swarm }: {
   paneKey: string; threadId: string; workspace: Workspace; chrome: PaneChrome; snapshot: StudioSnapshot | null; synchronized: boolean; streamError: string;
   listedThread?: HarnessThreadSummary; draft: string; queued?: QueuedTurn[]; priorMessages?: SessionMessage[]; boundary?: HistoryBoundary; deepLinkNonce?: number;
+  agySessionId?: string; swarm?: SwarmSnapshot;
 }) {
   const { ko, privacy, privacyRef, onToast, accounts, command, connected, capabilities, refreshStream, rememberThread, setDraftFor } = workspace;
   const setDraft = useCallback((u: React.SetStateAction<string>) => setDraftFor(paneKey, u), [setDraftFor, paneKey]);
   const thread = freshThread(listedThread, snapshot);
   const cap = capForSettings(capabilities.find(c => c.provider === thread?.provider), thread?.settings), apiMode = !!thread?.settings.api_credit_account_id;
   const [sendLimited, setSendLimited, switched] = useSendLimit(paneKey, thread?.settings, thread, snapshot?.account_switched);
+  const writer = useWriterNotice(workspace, chrome, !apiMode && thread?.provider === 'codex' ? thread.native_resume_id : null,
+    thread?.cwd, draft, !!thread && isActiveThread(thread), thread?.last_error);
   const [busy, setBusy] = useState(false), scroll = usePaneScroll(true), pending = useRef(false);
+  const paneRoot = useRef<HTMLElement>(null);
   const recoveryWrapRef = useRef<HTMLDivElement>(null), [runDeepLink] = useState(createDeepLinkJump);
   const [clearedInterrupt, setClearedInterrupt] = useState<{ epoch: string; seq: number } | null>(null);
   const diff = useMemo(() => turnDiff(snapshot), [snapshot]), pendingApprovals = snapshot?.pending_approvals ?? [], oneApproval = pendingApprovals.length === 1 ? 'flex min-h-0 flex-col' : '';
@@ -2244,32 +2736,38 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   }, [thread, currentSeq, rememberThread, refreshStream]);
   const hasSnapshot = !!snapshot, { jumpBottom } = scroll;
   useEffect(() => runDeepLink(deepLinkNonce, hasSnapshot, () => {
+    const pane = paneRoot.current;
+    const target = pane?.querySelector<HTMLElement>('[data-needs-approval]') ?? pane?.querySelector<HTMLElement>('[data-request-trail] [role=status]')?.closest<HTMLElement>('[data-request-trail]');
+    if (target) {
+      target.scrollIntoView({ block: 'nearest' });
+      target.focus({ preventScroll: true });
+      return;
+    }
     const cardEl = recoveryWrapRef.current;
     if (cardEl) {
       cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       cardEl.querySelector<HTMLButtonElement>('button[data-recovery-resume]:not(:disabled)')?.focus({ preventScroll: true });
     } else {
-      jumpBottom(false);
+      const warning = Array.from(pane?.querySelectorAll<HTMLElement>('[role=alert]') ?? []).at(-1);
+      if (warning) warning.scrollIntoView({ block: 'nearest' });
+      else jumpBottom(false);
     }
   }), [runDeepLink, deepLinkNonce, hasSnapshot, jumpBottom]);
   const timeline = useMemo(() => { const live = snapshot?.items ?? []; return live.some(it => it.id.startsWith('hist:')) ? { prior: [], items: live } : reconcileHistory(priorMessages ?? [], live, boundary); }, [priorMessages, snapshot?.items, boundary]);
-  const canSteer = !!steerTurnId(thread, cap), canSend = ready && !busy && (!active || canSteer);
+  const canSteer = !!steerTurnId(thread, cap), canSend = !busy && (active ? inSync && (canSteer || waitingApproval(thread)) : ready);
   // One approval card gives way to the next: the pane is taller for a moment and the browser moves it up. It ends at its old size, so the observer stays silent.
   useLayoutEffect(() => { if (scroll.follow.current && !scroll.gliding.current) scroll.settle(); });
-  async function perform(action: () => Promise<void>, refresh = true) {
+  async function perform(action: () => Promise<void | false>, refresh = true) {
     if (pending.current) return false;
     pending.current = true; setBusy(true);
-    try { await action(); if (refresh) void refreshStream(); return true; }
-    catch (e) { onToast(failText(e, ko, privacyRef.current)); return false; }
+    try { if (await action() === false) return false; if (refresh) void refreshStream(); return true; }
+    catch (e) { if (!writer.report(e)) onToast(failText(e, ko, privacyRef.current)); return false; }
     finally { pending.current = false; setBusy(false); }
   }
-  const selection = workspace.selection?.paneKey === paneKey ? workspace.selection : undefined;
-  useLayoutEffect(() => { if (selection) scroll.unfollow(); }, [selection, scroll.unfollow]);
-  const { selectEvent } = workspace, selectItem = useCallback((id: string) => selectEvent(paneKey, id), [selectEvent, paneKey]);
   const relay = () => workspace.onOpenRelay({ source_thread_id: threadId, source_provider: thread?.provider });
   const limited = !active && (sendLimited || quotaError(streamError) || quotaError(thread?.last_error) || latestQuotaError(timeline.items) ||
     /^(blocked|exhausted|rate_limited|limit_reached|quota_exceeded|rejected)$/i.test(snapshot?.rate_limit?.status ?? ''));
-  const needsYou = !!thread && (pendingApprovals.length > 0 || thread.status === 'needs_approval');
+  const needsYou = !!thread && (pendingApprovals.length > 0 || waitingApproval(thread));
   const stopsTurn = active && !!thread?.active_turn_id && !workspace.presentationMode && (thread.status === 'stopping' || canInterrupt(cap));
   const switchLocked = workspace.presentationMode || busy || needsYou || !connected || !synchronized || (active && !stopsTurn);
   const otherClis = (Object.keys(providerStyle) as ProviderKind[]).filter(id => id !== thread?.provider && capabilities.find(c => c.provider === id)?.available);
@@ -2278,9 +2776,31 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
     rememberThread(await moveToCli(thread, next, ko, undefined, active ? () => stopTurn(command, thread, ko) : undefined));
     setSendLimited(false);
   }, false); // The stream brings the rest.
+  const detachPast = thread?.cli_sessions?.slice().reverse().find(c => c.provider !== thread.provider && isActiveCliLink(c));
+  const detachCurrent = !detachPast && !apiMode && !!thread?.native_resume_id && !thread.detached_from_native;
+  const detachLbl = detachPast
+    ? L(ko, `Split from ${providerStyle[detachPast.provider].short} session`, `원본 ${providerStyle[detachPast.provider].short} 세션과 분리`)
+    : L(ko, 'Detach from native session', '원본 세션과 연결 분리');
+  const detachSession = () => void perform(async () => {
+    if (!thread) return;
+    const res = await api.detachHarnessSession(threadId, detachPast?.provider);
+    rememberThread(res.thread);
+    if (!detachPast) forgetThreadArchive(threadId);
+    workspace.setArchiveLinks(prev => {
+      let changed = false;
+      const next: typeof prev = {};
+      for (const [k, link] of Object.entries(prev)) {
+        if (link.threadId === threadId && (!res.detached_provider || k.startsWith(`${res.detached_provider}:`))) { changed = true; continue; }
+        next[k] = link;
+      }
+      return changed ? next : prev;
+    });
+    workspace.reloadSessions();
+    onToast(L(ko, 'Separated from original session. Both chats now appear in the sidebar.', '원본 세션과 분리했습니다. 이제 사이드바에 두 대화가 따로 표시됩니다.'));
+  }, false);
   const shareLbl = thread?.remote_shared ? L(ko, 'Visible on paired phones — click to hide', '휴대전화에 공유 중 — 눌러서 숨기기') : L(ko, 'Hidden from paired phones — click to share', '휴대전화에서 숨김 — 눌러서 공유');
-  return <section data-provider-skin={thread?.provider} onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className="relative flex min-h-0 min-w-0 flex-col overflow-y-auto">
-    <PaneHeader onRelay={relay} presentationMode={workspace.presentationMode} chrome={chrome} ko={ko} privacy={privacy} provider={thread?.provider} nativeApi={usesNativeApi(thread?.settings)} onError={e => onToast(failText(e, ko, privacyRef.current))}
+  return <section ref={paneRoot} data-provider-skin={thread?.provider} onPointerDownCapture={chrome.onFocus} onFocusCapture={chrome.onFocus} className="relative flex min-h-0 min-w-0 flex-col overflow-y-auto">
+    <PaneHeader onRelay={relay} swarm={swarm} onOpenSwarm={agySessionId && swarm?.available ? () => workspace.onOpenSwarm(agySessionId) : undefined} presentationMode={workspace.presentationMode} chrome={chrome} ko={ko} privacy={privacy} provider={thread?.provider} nativeApi={usesNativeApi(thread?.settings)} onError={e => onToast(failText(e, ko, privacyRef.current))}
       title={workspace.agentLabels.get(paneKey) ?? (!thread || privacy ? L(ko, 'Live chat', '라이브 대화') : thread.title || L(ko, 'New chat', '새 대화'))} cwd={thread?.cwd} gitKey={thread && thread.status + (thread.last_completed_seq ?? 0)} diff={thread ? diff : undefined}
       status={thread && <span className={'inline-flex shrink-0 items-center gap-1.5 text-[11px] font-medium ' + (!connected ? 'text-[var(--ink-muted)]' : needsYou || isInterrupted ? 'text-[var(--warn-ink)]' : thread.status === 'error' ? 'text-[var(--danger-ink)]' : 'text-[var(--ink-muted)]')}>
         {connected && (needsYou || isInterrupted || thread.status === 'running' || thread.status === 'stopping') && <StatusDot status={needsYou || isInterrupted ? 'needs_you' : 'working'} decorative/>}
@@ -2292,21 +2812,20 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
           <Smartphone size={13} aria-hidden="true"/><span className="font-mono-num text-[10.5px]">{thread.remote_shared ? 'ON' : 'OFF'}</span>
         </button>
         <TranscriptTools chrome={chrome} ko={ko}/>
+        {(detachPast || detachCurrent) && <ToolBtn label={detachLbl} disabled={busy || !connected || (!detachPast && active)} onClick={detachSession}><Unlink size={14}/></ToolBtn>}
         {!apiMode && <ToolBtn label={L(ko, 'Open native app', '앱 열기')} onClick={() => void openNativeWithToast({ provider: thread.provider, resumeId: thread.native_resume_id, cwd: thread.cwd, ko, privacyRef, onToast }).catch(e => onToast(privacyRef.current ? L(ko, 'Could not open app.', '앱을 열지 못했습니다.') : String(e)))}><ArrowUpRight size={15}/></ToolBtn>}
       </>}
     </PaneHeader>
-    <PunchedTapeStrip ko={ko} items={timeline.items} approvals={pendingApprovals} status={thread?.status ?? 'idle'}
-      presentationMode={privacy} onSelectItem={selectItem}/>
-    <PaneViewport scroll={scroll} chrome={chrome} ko={ko} directed={directed && !pendingApprovals.length} className="space-y-5 py-6">
+    <PaneViewport scroll={scroll} chrome={chrome} ko={ko} directed={directed && !pendingApprovals.length} className="space-y-5 py-7 pb-12">
       {streamError && <p role="alert" className="text-xs text-[var(--danger-ink)]">{knownErr(streamError, ko, privacy) ?? (privacy ? L(ko, 'Connection error', '연결 오류') : streamError)}</p>}
       {!privacy && thread && timeline.prior.length > 0 && <PriorConversation messages={timeline.prior} provider={timeline.items.map(cliSwitch).find(Boolean)?.from ?? thread.provider} ko={ko}/>}
       {!snapshot ? <p role="status" hidden={!!streamError || (!privacy && !!timeline.prior.length)} className="py-10 text-center text-sm text-[var(--ink-muted)]">{connected ? L(ko, 'Loading conversation…', '대화 불러오는 중…') : L(ko, 'Connecting…', '연결 중…')}</p>
         : <>
-          {privacy ? <PrivateTranscript ko={ko} items={timeline.items} selected={selection}/>
+          {privacy ? <PrivateTranscript ko={ko} items={timeline.items} selected={undefined}/>
             : <>
               {!timeline.prior.length && !snapshot.items.length && !pendingApprovals.length && !isInterrupted && thread && <div className="py-16 text-center"><ProviderMark provider={thread.provider} size={32} className="mx-auto mb-4 text-[var(--ink)]"/><h3 className="text-[20px] font-semibold tracking-tight">{providerStyle[thread.provider].name}</h3><p className="mt-2 text-xs text-[var(--ink-muted)]">{thread.cwd || L(ko, 'New conversation', '새 대화')}</p></div>}
-              <ChatItemRenderer selection={selection} items={timeline.items} provider={snapshot.thread.provider} ko={ko} streaming={active} activeTurnId={thread?.active_turn_id}/>
-              {!!snapshot.latest_plan.length && !hasCurrentPlan(snapshot.items, active ? thread?.active_turn_id : undefined) && <div className="pl-10"><PlanCard steps={snapshot.latest_plan} ko={ko} streaming={active}/></div>}
+              <ChatItemRenderer items={timeline.items} provider={snapshot.thread.provider} ko={ko} streaming={active} activeTurnId={thread?.active_turn_id}/>
+              {!!snapshot.latest_plan.length && !hasCurrentPlan(snapshot.items, active ? thread?.active_turn_id : undefined) && <PlanCard steps={snapshot.latest_plan} ko={ko} streaming={active}/>}
             </>}
           {thread && isInterrupted && (
             <div ref={recoveryWrapRef}>
@@ -2321,39 +2840,46 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
               />
             </div>
           )}
-          {!privacy && thread?.last_error && !isInterruptedError(thread.last_error) && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) && <p role="alert" className="pl-10 text-sm text-[var(--danger-ink)]">{errText(thread.last_error, ko)}</p>}
+          {!privacy && thread?.last_error && !isCodexWriterConflict(thread.last_error) && !isInterruptedError(thread.last_error) && !snapshot.items.some(i => i.kind === 'error' && thread.last_error?.includes(i.text)) && <p role="alert" className="text-sm text-[var(--danger-ink)]">{errText(thread.last_error, ko)}</p>}
         </>}
       {limited && (switched ? <SwitchedNotice ko={ko}/>
         : <RelayNotice onClick={relay} ko={ko} others={otherClis} onSwitch={switchCli} disabled={switchLocked} stops={stopsTurn}/>)}
     </PaneViewport>
     {directed && <LiveDirection items={timeline.items} provider={snapshot.thread.provider} activeTurnId={thread.active_turn_id} plan={snapshot.latest_plan} waiting={pendingApprovals[0]?.created_at} stopping={thread.status === 'stopping'} unread={awaitsReading(thread, snapshot.items)} ko={ko} privacy={privacy} width={readingWidth(chrome.wide)}/>}
     {/* A single card shrinks with this box, so its buttons stay in view on a short window. */}
-    {pendingApprovals.length > 0 && <div className={'max-h-[38vh] min-h-16 overflow-y-auto overscroll-contain px-3 pt-1 ' + (oneApproval ? 'flex flex-col' : '')}><div className={`mx-auto w-full space-y-2 ${oneApproval} ${readingWidth(chrome.wide)}`}>
-      {pendingApprovals.map((a, i) => <TapeAnchor key={a.approval_id + ':' + a.revision} className={oneApproval} selected={a.approval_id === selection?.id ? selection : undefined}>
+    {pendingApprovals.length > 0 && <div data-needs-approval="" tabIndex={-1} className={'max-h-[38vh] min-h-16 overflow-y-auto overscroll-contain px-5 pt-1 sm:px-8 md:px-10 ' + (oneApproval ? 'flex flex-col' : '')}><div className={`mx-auto w-full space-y-2 ${oneApproval} ${readingWidth(chrome.wide)}`}>
+      {pendingApprovals.map((a, i) => <div key={a.approval_id + ':' + a.revision} className={'min-w-0 ' + oneApproval}>
         {privacy ? <p role="status" className={warnBox}>◆ {L(ko, `Approval ${i + 1} · Details hidden`, `승인 ${i + 1} · 세부 정보 숨김`)}{!workspace.presentationMode && L(ko, '. Turn off privacy mode to respond.', '. 프라이버시 모드를 끄면 확인하고 응답할 수 있습니다.')}</p>
           : <Suspense fallback={null}><ApprovalCard approval={a} ko={ko} disabled={!inSync} hotkeys={pendingApprovals.length === 1 && chrome.focused} resolve={async res => {
             const r = await api.resolveHarnessApproval(a.approval_id, res);
             if (!r.ok) throw Error(L(ko, 'Approval failed', '승인 처리 실패'));
             void refreshStream();
           }}/></Suspense>}
-      </TapeAnchor>)}
+      </div>)}
     </div></div>}
+    {writer.notice && <div className="px-4 pt-2">{writer.notice}</div>}
+    {!privacy && !workspace.presentationMode && thread && snapshot && <RequestTrail key={thread.thread_id + thread.epoch} thread={thread} items={snapshot.items} ko={ko} refresh={refreshStream}/>}
     {thread && <ThreadFailoverBanner thread={thread} ko={ko} privacy={privacy}/>}
-    {thread && <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} activeTurnId={thread.active_turn_id ?? null} settings={thread.settings} runningModel={thread.model} cap={cap} billingDisabled={active || busy || !connected || !synchronized}
-      cliPicker={<span className="inline-flex flex-wrap items-center gap-1.5"><CliPicker provider={thread.provider} capabilities={capabilities} disabled={switchLocked} ko={ko} onSwitch={switchCli}/>
-        {stopsTurn && !needsYou && <span className="text-[11px] text-[var(--ink-muted)]">{L(ko, 'Changing the CLI stops the current reply.', 'CLI를 바꾸면 지금 답변이 중단됩니다.')}</span>}</span>}
+    {thread && <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} target={thread} gate={approvalGate(thread, pendingApprovals)} activeTurnId={thread.active_turn_id ?? null} settings={thread.settings} runningModel={thread.model} cap={cap} billingDisabled={active || busy || !connected || !synchronized}
+      cliPicker={<CliPicker provider={thread.provider} capabilities={capabilities} disabled={switchLocked} stopsTurn={stopsTurn && !needsYou} ko={ko} onSwitch={switchCli}/>}
       draft={draft} setDraft={setDraft} cwd={thread.cwd} settingsDisabled={!ready || busy || (active && !cap?.supports_live_settings)} onSettingsChange={async next => { rememberThread(await api.updateHarnessSettings(threadId, next)); }}
-      tokenUsage={snapshot?.token_usage} canSend={ready && !busy} active={active} steering={canSteer}
-      onSend={async turn => !canSend ? false : perform(async () => {
+      tokenUsage={snapshot?.token_usage} canSend={canSend} active={active} steering={canSteer}
+      onSend={async turn => !canSend || needsYou ? false : perform(async () => {
         refuseWhileMoving(threadId, ko);
-        try { await sendToThread(command, paneKey, thread, cap, turn, ko); setSendLimited(false); scroll.jumpBottom(false); }
-        catch (e) {
+        try {
+          const started = await sendToThread(command, paneKey, thread, cap, turn, ko);
+          if (!privacyRef.current) recordDelivery(thread, turn.prompt, 'accepted', snapshot?.items ?? [], started ?? thread.active_turn_id);
+          writer.clear(); setSendLimited(false); scroll.jumpBottom(false);
+        } catch (e) {
+          const uncertain = command.previous(paneKey, ['turn', thread.thread_id, turn.prompt, turn.attachments]);
+          if (!privacyRef.current) recordDelivery(thread, turn.prompt, uncertain ? 'uncertain' : isCodexWriterConflict(errorMessage(e)) ? 'writer' : 'failed', snapshot?.items ?? []);
+          if (uncertain && !privacyRef.current && turn.prompt.trim() && !turn.prompt.trimStart().startsWith('/')) return false as const;
           if (quotaError(errorMessage(e)) || (e instanceof HttpError && e.status === 429)) setSendLimited(true);
           throw e;
         }
         setDraft(p => p === draft ? '' : p);
       })}
-      onStop={active && canInterrupt(cap) ? () => void perform(() => interruptThread(command, thread, ko)) : undefined} stopDisabled={!inSync || busy || !thread.active_turn_id || thread.status === 'stopping'}/>}
+      onStop={active && (thread.status === 'stopping' || canInterrupt(cap)) ? () => void perform(() => interruptThread(command, thread, ko)) : undefined} stopDisabled={!inSync || busy || !thread.active_turn_id}/>}
   </section>;
 });
 
@@ -2377,9 +2903,35 @@ function AccountSwitchPill({ provider, accounts, privacy, ko, onActivate, thresh
 
 const statusLabels: Record<ThreadRunStatus, [string, string]> = { idle: ['Ready', '준비됨'], running: ['Working', '작업 중'], stopping: ['Stopping', '중단 중'], needs_approval: ['Needs approval', '승인 필요'], error: ['Failed', '실패'] };
 const statusLabel = (s: ThreadRunStatus, ko: boolean) => statusLabels[s][ko ? 1 : 0];
+export const isActiveCliLink = (c: CliSession): boolean => Boolean(c.native_resume_id) && !c.detached;
+export function isCliSessionDiverged(
+  c: CliSession,
+  s: Pick<SessionSummary, 'status' | 'turn_completed' | 'updated_at' | 'message_count'>,
+  graceMs = 15_000,
+): boolean {
+  if (c.detached) return true;
+  if (s.status === 'active' && !s.turn_completed) return true;
+  if (typeof c.last_seen_message_count === 'number' && s.message_count > c.last_seen_message_count) return true;
+  if (c.last_seen_at) {
+    const base = Date.parse(c.last_seen_at);
+    const disk = Date.parse(s.updated_at);
+    if (Number.isFinite(base) && Number.isFinite(disk) && disk - base > graceMs) return true;
+  }
+  return false;
+}
 const usedCli = (t: HarnessThreadSummary, provider: ProviderKind) => t.provider === provider || !!t.cli_sessions?.some(c => c.provider === provider);
-const isThreadOf = (t: HarnessThreadSummary, s: SessionSummary, lid?: string) => usedCli(t, s.provider) && (t.thread_id === lid || [s.resume_id, s.id].some(id => !!id && (t.thread_id === id ||
-  (t.provider === s.provider && t.native_resume_id === id) || !!t.cli_sessions?.some(c => c.provider === s.provider && c.native_resume_id === id))));
+export const isThreadOf = (t: HarnessThreadSummary, s: SessionSummary, lid?: string) => {
+  const ids = [s.resume_id, s.id].filter((id): id is string => !!id);
+  if (t.provider === s.provider) {
+    if (ids.some(id => t.native_resume_id === id || (!t.detached_from_native && t.thread_id === id))) return true;
+    if (lid && t.thread_id === lid && !t.detached_from_native && !t.native_resume_id) return true;
+  }
+  return !!t.cli_sessions?.some(c => {
+    if (c.detached || c.provider !== s.provider) return false;
+    if (c.native_resume_id) return ids.includes(c.native_resume_id) && !isCliSessionDiverged(c, s);
+    return !!lid && t.thread_id === lid;
+  });
+};
 
 function startThread(command: ReturnType<typeof useCommandId>, scope: string, body: CreateHarnessThreadRequest) {
   return command(scope, body, command_id => createSessionThread({ ...body, command_id }), { create: body });
@@ -2391,6 +2943,7 @@ const awaitsReading = (t: HarnessThreadSummary, items: ChatItem[]) => {
   const sent = sentToCodex.get(t.thread_id); return !!sent && sent.turn === t.active_turn_id && !items.some(it => isPrompt(it) && !isLocal(it) && Date.parse(it.timestamp) > Date.parse(sent.after));
 };
 async function sendToThread(command: ReturnType<typeof useCommandId>, scope: string, thread: HarnessThreadSummary, cap: ProviderCapabilities | undefined, turn: ComposedTurn, ko: boolean, allowFallback = thread.provider === 'antigravity') {
+  if (waitingApproval(thread)) throw new Notice(L(ko, 'Review the pending approval first.', '대기 중인 승인 요청을 먼저 확인해 주세요.'));
   requireApiWorkspace(thread.settings, thread.cwd); const id = thread.thread_id;
   // A lost reply can mean the chat has already opened, started a turn or finished one.
   if (!turn.attachments?.length) {
@@ -2399,15 +2952,22 @@ async function sendToThread(command: ReturnType<typeof useCommandId>, scope: str
     if (resume) return (await startThread(command, scope, resume)).active_turn_id;
   }
   const intent = ['turn', id, turn.prompt, turn.attachments], prior = command.previous(scope, intent);
-  const steer = prior ? 'steer' in prior : isActiveThread(thread) && (turn.attachments?.length || !isInlineCommand(thread.provider, turn.prompt));
-  if (steer) {
+  const canDirect = usesNativeApi(thread.settings) || !!turn.attachments?.length || !isInlineCommand(thread.provider, turn.prompt);
+  const direct = async (exp: string, after: string) => {
+    const steerSend = (flattened: boolean) => {
+      const { prompt, attachments } = flattened ? { prompt: flattenTurn(turn), attachments: undefined } : turn;
+      return command(scope, intent, command_id => api.steerHarnessTurn(id, { expected_turn_id: exp, prompt, attachments, command_id }), { steer: exp });
+    };
+    const res = await steerSend(false).catch(err => (!allowFallback || !turn.attachments?.length || errorMessage(err) !== 'attachments_unsupported' ? Promise.reject(err) : steerSend(true)));
+    if (!res.ok) throw Error(L(ko, 'Steer failed', '방향 조정 실패'));
+    // Most commands never get to Codex: nocap answers them.
+    if (thread.provider === 'codex' && !usesNativeApi(thread.settings) && (!!turn.attachments?.length || !turn.prompt.trimStart().startsWith('/'))) sentToCodex.set(id, { turn: exp, after });
+  };
+  if (prior ? 'steer' in prior : isActiveThread(thread) && canDirect) {
     const exp = prior && 'steer' in prior ? prior.steer : steerTurnId(thread, cap);
     if (!exp) throw Error(L(ko, 'Wait for the current turn to finish.', '현재 턴이 끝나면 보낼 수 있습니다.'));
     try {
-      const prompt = flattenTurn(turn), res = await command(scope, intent, command_id => api.steerHarnessTurn(id, { expected_turn_id: exp, prompt, command_id }), { steer: exp });
-      if (!res.ok) throw Error(L(ko, 'Steer failed', '방향 조정 실패'));
-      // Most commands never get to Codex: nocap answers them.
-      if (thread.provider === 'codex' && !prompt.trimStart().startsWith('/')) sentToCodex.set(id, { turn: exp, after: thread.updated_at });
+      await direct(exp, thread.updated_at);
       return;
     } catch (e) {
       // A retry on an idle chat checks the old receipt first. Only a rejected steer can become a fresh send.
@@ -2418,14 +2978,30 @@ async function sendToThread(command: ReturnType<typeof useCommandId>, scope: str
     const { prompt, attachments } = flattened ? { prompt: flattenTurn(turn), attachments: undefined } : turn;
     return command(scope, intent, command_id => api.sendHarnessTurn(id, { prompt, attachments, command_id }), { flattened });
   };
-  const res = prior && 'flattened' in prior && prior.flattened ? await send(true)
-    : await send(false).catch(err => (!allowFallback || !turn.attachments?.length || errorMessage(err) !== 'attachments_unsupported' ? Promise.reject(err) : send(true)));
+  let res;
+  try {
+    res = prior && 'flattened' in prior && prior.flattened ? await send(true)
+      : await send(false).catch(err => (!allowFallback || !turn.attachments?.length || errorMessage(err) !== 'attachments_unsupported' ? Promise.reject(err) : send(true)));
+  } catch (e) {
+    // The server may have started a turn since the last stream update. Only an explicit
+    // rejection is safe to redirect. Queued sends and uncertain receipts keep their route.
+    if (prior || !canDirect || scope.startsWith('queue:') || isActiveThread(thread)
+      || !(e instanceof HttpError && (e.status === 400 || e.status === 409) && e.message === 'turn_active')) throw e;
+    const current = (await api.getHarnessThreads()).find(t => t.thread_id === id);
+    const exp = steerTurnId(current, cap);
+    if (!current || !exp || current.epoch !== thread.epoch || current.provider !== thread.provider
+      || current.settings.api_credit_account_id !== thread.settings.api_credit_account_id
+      || current.native_resume_id !== thread.native_resume_id || !!current.detached_from_native !== !!thread.detached_from_native) throw e;
+    refuseWhileMoving(id, ko);
+    await direct(exp, current.updated_at);
+    return;
+  }
   if (!res.ok) throw Error(L(ko, 'Send failed', '전송 실패')); return res.turn_id ?? undefined;
 }
 // A cold or failed launch probe resets the flags. The running process still handles interrupts.
 const canInterrupt = (cap?: ProviderCapabilities) => !cap?.available || cap.supports_interrupt;
 async function interruptThread(command: ReturnType<typeof useCommandId>, t: HarnessThreadSummary, ko: boolean) {
-  const res = await command('interrupt:' + t.thread_id, ['interrupt', t.thread_id, t.active_turn_id], command_id => api.interruptHarnessTurn(t.thread_id, { turn_id: t.active_turn_id, command_id }));
+  const res = await command('interrupt:' + t.thread_id, ['interrupt', t.thread_id, t.active_turn_id, t.status === 'stopping'], command_id => api.interruptHarnessTurn(t.thread_id, { turn_id: t.active_turn_id, command_id }));
   if (!res.ok) throw Error(L(ko, 'Interrupt failed', '중단 실패'));
 }
 /** Stops the running turn and waits for its end: the interrupt is acknowledged before the turn is over. */
@@ -2458,8 +3034,8 @@ async function moveToCli(t: HarnessThreadSummary, next: ProviderKind, ko: boolea
 
 const composerCommands: Record<ProviderKind, Record<string, LocalCommand | 'plan'>> = {
   codex: { compact: 'compact', review: 'review', fork: 'fork', mcp: 'mcp', skills: 'skills', status: 'status', diff: 'diff', new: 'new', clear: 'clear', copy: 'copy', export: 'export', worktree: 'worktree' },
-  claude: { diff: 'diff', clear: 'clear', reset: 'clear', new: 'clear', fork: 'fork', branch: 'fork', plan: 'plan', export: 'export' },
-  antigravity: { diff: 'diff', fork: 'fork', clear: 'clear', new: 'clear', copy: 'copy', plan: 'plan' },
+  claude: { diff: 'diff', clear: 'clear', reset: 'clear', new: 'clear', fork: 'fork', branch: 'fork', plan: 'plan', copy: 'copy', export: 'export', worktree: 'worktree' },
+  antigravity: { diff: 'diff', fork: 'fork', clear: 'clear', new: 'clear', copy: 'copy', export: 'export', status: 'status', worktree: 'worktree', plan: 'plan' },
 };
 const isInlineCommand = (p: ProviderKind, text: string) => { const n = text.trim().toLowerCase(); return (p === 'claude' && ['/status', '/help', '/skills'].includes(n)) || (p === 'codex' && ['/usage', '/help'].includes(n)); };
 
@@ -2514,9 +3090,10 @@ export const takesOverTyping = (from: typeof typing, pane: PaneId, modalOpen: bo
   from?.pane === pane && !modalOpen && (!active || active === body || (!!from.created && !active.matches('input, textarea, select')));
 
 const StudioComposer = memo(function StudioComposer({
-  workspace, chrome, paneKey, archiveMessages, queued, activeTurnId, settings, runningModel, cap, allowModelInput, billingDisabled, draft, setDraft, cwd, projectLabel,
+  workspace, chrome, paneKey, archiveMessages, queued, target, gate, activeTurnId, settings, runningModel, cap, allowModelInput, billingDisabled, draft, setDraft, cwd, projectLabel,
   safeCopy, desktopOnly, onContinueInCli, continueDisabled, settingsDisabled, onSettingsChange, canSend, active, steering, onSend, onStop, stopDisabled, tokenUsage, cliPicker,
 }: {
+  target?: HarnessThreadSummary; gate?: ApprovalGate;
   workspace: Workspace; chrome: PaneChrome; paneKey: string; archiveMessages?: SessionMessage[]; queued?: QueuedTurn[]; settings: ProviderSettings; runningModel?: string | null; cap?: ProviderCapabilities;
   allowModelInput?: boolean; billingDisabled: boolean; activeTurnId?: string | null; draft: string; setDraft: (v: React.SetStateAction<string>) => void;
   cwd?: string | null; projectLabel?: string | null; safeCopy?: boolean; desktopOnly?: boolean; onContinueInCli?: () => void; continueDisabled?: boolean;
@@ -2524,12 +3101,13 @@ const StudioComposer = memo(function StudioComposer({
   canSend: boolean; active: boolean; steering: boolean; onSend: (t: ComposedTurn, s?: ProviderSettings) => Promise<boolean>; onStop?: () => void; stopDisabled?: boolean;
   cliPicker?: React.ReactNode;
 }) {
-  const composer = useRef<HTMLDivElement>(null);
-  const [compact, setCompact] = useState(chrome.split);
+  const composer = useRef<HTMLFormElement>(null);
+  const [width, setWidth] = useState(chrome.split ? 400 : 1000);
+  const compact = width <= 800, foldTools = width < 560, foldModel = width < 400, foldVoice = width < 292;
   useLayoutEffect(() => {
     const el = composer.current;
     if (!el) return;
-    const measure = () => setCompact(el.clientWidth <= 460);
+    const measure = () => setWidth(el.clientWidth);
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
@@ -2540,15 +3118,17 @@ const StudioComposer = memo(function StudioComposer({
   const creditControls = workspace.creditControlsFor(settings), provider = settings.provider, nativeApi = usesNativeApi(settings), brand = providerStyle[provider];
   const guard = useComposerGuard(), [sendKey] = useComposerSendKey(), field = useRef<HTMLTextAreaElement>(null), sendingRef = useRef(false), queuedInline = useRef<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [review, setReview] = useState<{ gate: ApprovalGate; text: string } | null>(null);
+  useEscape(!!review, () => setReview(null), () => sendingRef.current);
   const hiddenDraft = workspace.presentationMode || privacy && (privateDraft || draft.includes('[Diff review]') || /\[Attached (?:image|video|audio|document|file):/.test(draft)), visibleDraft = hiddenDraft ? '' : draft, listening = focused && voice.listening;
   useLayoutEffect(() => { if (focused && hiddenDraft) voice.commitForImmediateSend(); }, [focused, hiddenDraft, voice.commitForImmediateSend]);
   const picker = useComposerPicker(field, visibleDraft, setDraft, provider, cwd, cap, privacy, ko, hiddenDraft || listening || nativeApi);
   // Only an archived chat's composer passes `continueDisabled`; sending from it opens the live chat in its place.
   const images = useComposerImages(paneKey, ko, privacy, onNotice, continueDisabled || (continueDisabled !== undefined && submitting)); // its messages are fixed copy, so privacy mode need not mask them
   const parsed = parseDraft(draft, provider, ko, nativeApi, images.hasImages, hiddenDraft, images.pending, submitting, settingsDisabled, canSend, active, steering);
-  const liveSteering = active && steering, steer = liveSteering && parsed.needsTurn && !parsed.inline;
-  const action = safeCopy && parsed.needsTurn ? L(ko, 'Copy and open app', '복사 후 앱 열기') : steer ? L(ko, 'Steer', '방향 조정') : parsed.queue ? L(ko, 'Queue', '대기열 추가') : L(ko, 'Send', '전송');
-  const placeholder = liveSteering ? L(ko, 'Steer the running turn…', '실행 중 방향 조정…') : active ? L(ko, 'Queue a follow-up…', '다음 메시지를 대기열에 추가…') : safeCopy ? L(ko, 'Draft a message to paste in Antigravity…', 'Antigravity에 붙여넣을 메시지…')
+  const liveSteering = active && steering && !gate, steer = liveSteering && parsed.needsTurn && !parsed.inline;
+  const action = gate && parsed.needsTurn ? L(ko, 'Choose how to queue', '예약 방법 선택') : safeCopy && parsed.needsTurn ? L(ko, 'Copy and open app', '복사 후 앱 열기') : steer ? L(ko, 'Send to current task', '진행 중인 작업에 보내기') : parsed.queue ? L(ko, 'Queue', '대기열 추가') : L(ko, 'Send', '전송');
+  const placeholder = gate ? L(ko, 'Write a follow-up while approval is pending…', '승인 대기 중 · 다음 작업에 보낼 지시…') : liveSteering ? L(ko, 'Add instructions to the current task…', '진행 중인 작업에 지시 추가…') : active ? L(ko, 'Queue a follow-up…', '다음 메시지를 대기열에 추가…') : safeCopy ? L(ko, 'Draft a message to paste in Antigravity…', 'Antigravity에 붙여넣을 메시지…')
     : provider === 'claude' ? L(ko, 'Reply to Claude...', 'Claude에게 답장하기...') : provider === 'antigravity' ? L(ko, 'Ask Antigravity...', 'Antigravity에게 물어보기...') : L(ko, 'Ask Codex anything', 'Codex에게 무엇이든 물어보세요');
   const folder = privacy ? L(ko, 'Workspace', '작업공간') : projectLabel?.trim() || baseName(cwd) || cwd;
   const btn = 'inline-flex size-9 shrink-0 items-center justify-center transition-colors disabled:opacity-35 ' + brand.send;
@@ -2560,9 +3140,16 @@ const StudioComposer = memo(function StudioComposer({
     if (from && takesOverTyping(from, pane, isModalOpen(), document.activeElement, document.body)) { el.focus({ preventScroll: true }); el.setSelectionRange(...from.at); }
     return () => { if (document.activeElement === el) typing = { pane, at: [el.selectionStart, el.selectionEnd] }; };
   }, [pane]);
-  useLayoutEffect(() => { const el = field.current; if (!el) return; el.style.height = 'auto'; el.style.height = Math.min(compact ? 76 : 144, el.scrollHeight) + 'px'; }, [visibleDraft, compact]);
-  async function submit() {
-    if (sendingRef.current) return;
+  useComposerHeight(field, visibleDraft, compact ? 112 : 144);
+  const changedNotice = L(ko, 'The approval changed. Your draft is saved.', '승인 상태가 바뀌어 초안을 남겼습니다.');
+  const stale = !!review && (!gate || gateKey(review.gate) !== gateKey(gate) || review.text !== draft || hiddenDraft);
+  useEffect(() => {
+    if (stale && !submitting) { setReview(null); onNotice(changedNotice); }
+  }, [stale, submitting, changedNotice, onNotice]);
+  async function submit(mode: 'send' | 'queue' | 'keep' | 'decline' = 'send') {
+    if (sendingRef.current || stale) return;
+    const deciding = mode === 'keep' || mode === 'decline';
+    if (deciding !== !!review) return;
     const subDraft = (listening ? voice.commitForImmediateSend() : null) ?? draft;
     const p = parseDraft(subDraft, provider, ko, nativeApi, images.hasImages, hiddenDraft, images.pending, submitting, settingsDisabled, canSend, active, steering);
     if (p.disabled) return;
@@ -2571,8 +3158,29 @@ const StudioComposer = memo(function StudioComposer({
     // Only what is staged now belongs to this message; files attached while it is being sent stay for the next one.
     const prompt = !nativeApi && provider === 'antigravity' && p.text.toLowerCase() === '/quota' ? '/usage' : p.text;
     const { command, turn, sentChipIds } = composerSubmission(p.local, p.plan ? p.plan.argument : prompt, images);
-    if (p.queue && turn) {
-      workspace.queue.add(paneKey, turn, !!p.plan); workspace.command.forget(paneKey);
+    if (gate && turn && p.needsTurn && !review) {
+      if (subDraft !== draft) setDraft(subDraft);
+      setReview({ gate, text: subDraft }); return;
+    }
+    if (turn && (review || p.queue || (mode === 'queue' && active && p.needsTurn))) {
+      if (review) {
+        sendingRef.current = true; setSubmitting(true);
+        try {
+          if (!await confirmFollowup(review.gate, mode === 'decline', api)) { onNotice(changedNotice); return; }
+          // A fast completion can arrive before the HTTP acknowledgement. Anchor
+          // the queue to the turn visible when the user made their decision.
+          enqueueTurn(paneKey, { turn, plan: !!p.plan, after: queueBaseline(review.gate.thread) });
+        } catch (e) {
+          onNotice(/approval_not_pending|approval_expired|invalid_approval_decision/.test(errorMessage(e)) ? changedNotice :
+            L(ko, 'Could not verify approval. Draft saved, nothing queued.', '승인 상태를 확인하지 못해 예약하지 않고 초안을 남겼습니다.'));
+          return;
+        } finally {
+          setReview(null); sendingRef.current = false; setSubmitting(false); void workspace.refreshStream();
+        }
+      } else if (mode === 'queue' && target) {
+        enqueueTurn(paneKey, { turn, plan: !!p.plan, after: queueBaseline(target) });
+      } else workspace.queue.add(paneKey, turn, !!p.plan);
+      workspace.command.forget(paneKey);
       images.clearSent(sentChipIds); setDraft(prev => (prev === draft || prev === subDraft ? '' : prev)); return;
     }
     sendingRef.current = true; setSubmitting(true);
@@ -2601,20 +3209,44 @@ const StudioComposer = memo(function StudioComposer({
   const tokTotal = tokenUsage && tokenUsage.total_tokens > 0 ? compactNum.format(tokenUsage.total_tokens) : '';
   const tokPct = tokenUsage?.model_context_window && tokenUsage.model_context_window > 0 ? Math.round(100 * tokenUsage.total_tokens / tokenUsage.model_context_window) + '%' : '';
   const tokDetail = tokenUsage && tokTotal ? [[L(ko, 'Input', '입력'), tokenUsage.input_tokens], [L(ko, 'Output', '출력'), tokenUsage.output_tokens], [L(ko, 'Cached', '캐시'), tokenUsage.cached_input_tokens], [L(ko, 'Reasoning', '추론'), tokenUsage.reasoning_tokens], ...(tokPct ? [[L(ko, 'Context', '컨텍스트'), tokPct + ' (' + tokenUsage.model_context_window?.toLocaleString() + ' tok)']] : [])].map(([n, v]) => n + ' ' + v.toLocaleString()).join(' · ') : '';
-  const extras = !workspace.presentationMode && (nativeApi ? images.button : <ComposerToolbar tools={picker.tools} attach={images.button}/>);
+  const shortcuts = !workspace.presentationMode && !nativeApi && <ComposerToolbar tools={picker.tools} attach={null}/>;
+  const attach = !workspace.presentationMode && images.button;
   const location = !workspace.presentationMode && cwd && <span title={privacy ? undefined : cwd} className={'inline-flex min-w-0 max-w-44 items-center gap-1 px-2 py-1 text-[11.5px] text-[var(--ink-muted)] ' + brand.pill + (provider === 'antigravity' ? ' border border-[var(--chat-pill-border)]' : '')}><FolderOpen size={12} aria-hidden="true" className="shrink-0"/><span className="truncate font-mono-num">{folder}</span></span>;
   const sendKeyTool = !workspace.presentationMode && <SendKeyToggle ko={ko}/>;
   const voiceTools = !workspace.presentationMode && (
     <ToolBtn label={micLbl} title={!voice.sttSupported ? L(ko, 'Dictation unavailable.', '음성 입력 미지원') : micLbl} pressed={listening} disabled={!voice.sttSupported || hiddenDraft || submitting} onClick={() => { if (listening) voice.finishListening(); else voice.startListening(draft); field.current?.focus(); }} className={paneTool + ' size-9 rounded-[7px] aria-pressed:bg-[var(--danger-bg)] aria-pressed:text-[var(--danger-ink)]'}>{listening ? <MicOff size={16} className="motion-safe:animate-pulse"/> : <Mic size={16}/>}</ToolBtn>
   );
-  return <div ref={composer} className={compact ? 'shrink-0 px-2 py-1.5' : 'shrink-0 px-4 pb-3 pt-2'}>
-    <form {...guard.formEvents} {...(!hiddenDraft && images.events)} onSubmit={e => guard.submit(e, () => void submit())} style={{ boxShadow: 'var(--chat-composer-shadow)' }}
+  const usageInfo = !workspace.presentationMode && (cap?.cli_version || tokTotal) && <div className="flex flex-wrap items-center justify-center gap-x-2 px-2 text-[10.5px] text-[var(--ink-muted)]">
+      {cap?.cli_version && <span className="font-mono-num">{provider === 'antigravity' ? 'agy' : provider} {cap.cli_version}</span>}
+      {tokTotal && <span title={tokDetail} aria-label={tokTotal + ' tok · ' + tokDetail} className="rounded-[4px] border border-[var(--border)] px-1.5 py-0.5 font-mono tabular-nums">{tokTotal} tok{tokPct && ' · ' + tokPct}</span>}
+    </div>;
+  const controls = (secondary: React.ReactNode) => <ControlsPopover ko={ko}>
+    {secondary}
+    {compact && !workspace.presentationMode && <div className="flex w-full flex-wrap items-center gap-1 border-t border-[var(--border)] pt-1.5">
+      {foldTools && shortcuts}{foldVoice && voiceTools}{sendKeyTool}{location}{usageInfo}
+    </div>}
+  </ControlsPopover>;
+  const providerBar = <ProviderControlsBar renderSecondary={foldModel ? undefined : controls} settings={settings} runningModel={runningModel} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} billingDisabled={workspace.presentationMode || billingDisabled || submitting} {...creditControls} ko={ko} privacy={privacy} disabled={workspace.presentationMode || settingsDisabled || submitting} onChange={next => void changeSettings(next)}/>;
+  const queueHint = L(ko, 'Option+Enter queues the next message', '⌥Enter로 다음 작업 예약');
+  const reviewTitle = L(ko, 'An approval is pending', '승인 요청이 대기 중입니다');
+  return <div className="studio-composer shrink-0">
+    {review && !stale && <ModalShell label={reviewTitle} canClose={() => !sendingRef.current} onClose={() => setReview(null)} className="max-w-md overflow-y-auto p-5">
+      <h3 className="flex items-center gap-2 font-semibold"><ShieldAlert size={17}/>{reviewTitle}</h3>
+      {!privacy && <p className="mt-2 truncate text-sm text-[var(--ink-secondary)]">{review.gate.thread.title}</p>}
+      <p className="mt-2 text-sm">{L(ko, 'Your follow-up will be sent after the current task completes successfully.', '현재 작업이 정상적으로 끝나면 추가 지시를 보냅니다.')}</p>
+      <div className="mt-4 flex flex-wrap items-center justify-end gap-2 text-sm">
+        <button type="button" data-autofocus disabled={submitting} className="mr-auto rounded-md px-2 py-2 hover:bg-[var(--surface-hover)]" onClick={() => setReview(null)}>{L(ko, 'Cancel', '취소')}</button>
+        {!privacy && declineChoice(review.gate) && <button type="button" disabled={submitting} className="te-key rounded-md px-3 py-2 text-[var(--danger-ink)]" onClick={() => void submit('decline')}>{L(ko, 'Decline and queue', '거절하고 예약')}</button>}
+        <button type="button" disabled={submitting} className="te-key-signal rounded-md px-3 py-2 font-medium" onClick={() => void submit('keep')}>{L(ko, 'Keep pending and queue', '승인 유지하고 예약')}</button>
+      </div>
+    </ModalShell>}
+    <form ref={composer} {...guard.formEvents} {...(!hiddenDraft && images.events)} onSubmit={e => guard.submit(e, () => void submit())} style={{ boxShadow: 'var(--chat-composer-shadow)' }}
       className={'relative mx-auto ' + readingWidth(wide) + ' border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] px-3 pb-2.5 pt-3 transition-colors focus-within:border-[var(--chat-composer-focus)] ' + brand.composer}>
       {onContinueInCli ? <div role="status" className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[7px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] px-3 py-1.5 text-[11.5px] text-[var(--ink-secondary)]">
         <span>{L(ko, 'Antigravity desktop chat · Sending continues in CLI with context', 'Antigravity 앱 대화 · 메시지를 보내면 맥락을 담아 CLI로 이어갑니다')}</span>
         <button type="button" disabled={continueDisabled || hiddenDraft || images.pending || submitting} onClick={() => { if (parsed.text || images.hasImages) void submit(); else onContinueInCli(); }} className="ml-auto inline-flex cursor-pointer items-center gap-1 font-medium text-[var(--chat-accent-ink)] hover:underline disabled:cursor-default disabled:opacity-45">{L(ko, 'Continue in CLI', 'CLI에서 이어가기')} <ArrowUpRight size={12}/></button>
-      </div> : <div className="mb-2 empty:hidden"><AvailabilityBanner cap={cap} ko={ko} privacy={privacy} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly}/></div>}
-      {!!queued?.length && <QueuedPromptStrip items={queued} active={active} ko={ko} privacy={privacy} readOnly={workspace.presentationMode} onSendNow={workspace.queue.sendNow} onCancel={cancelQueued}/>}
+      </div> : <div className="mb-2 empty:hidden"><AvailabilityBanner cap={liveSteering ? undefined : cap} ko={ko} privacy={privacy} onError={onError} safeCopy={safeCopy} desktopOnly={desktopOnly}/></div>}
+      {!!queued?.length && <QueuedPromptStrip items={queued} active={active} steering={liveSteering} ko={ko} privacy={privacy} readOnly={workspace.presentationMode} approvalPending={!!gate} onSendNow={workspace.queue.sendNow} onCancel={cancelQueued}/>}
       {!workspace.presentationMode && images.previews}
       {listening && <div className="mb-2 flex min-w-0 items-center gap-2 rounded-[6px] border border-[var(--chat-pill-border)] bg-[var(--chat-pill-bg)] py-1 pl-3 pr-1.5 text-xs text-[var(--ink-secondary)]">
         <VoiceWaveform voice={voice}/><span role="status">{voice.starting ? L(ko, 'Starting mic…', '마이크 준비 중…') : L(ko, 'Listening…', '듣고 있어요…')}</span>
@@ -2625,26 +3257,27 @@ const StudioComposer = memo(function StudioComposer({
         placeholder={workspace.presentationMode ? L(ko, 'DEMO MODE', '데모 모드') : hiddenDraft ? L(ko, 'Turn off privacy mode to edit this draft.', '프라이버시 모드를 꺼 주세요.') : placeholder}
         className="block max-h-36 min-h-9 w-full resize-none bg-transparent px-1.5 py-1 text-[15px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)]"
         onChange={e => { workspace.command.forget(paneKey); workspace.command.forget('fork:' + paneKey); if (listening) voice.commitForImmediateSend(); picker.onEdit(e.currentTarget); }} onSelect={e => picker.onSelect(e.currentTarget)} onBlur={picker.dismiss}
-        onKeyDown={e => { if (!guard.blocked() && !picker.onKeyDown(e) && isComposerSendKey(e, sendKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }}/>
+        onKeyDown={e => {
+          if (guard.blocked() || picker.onKeyDown(e)) return;
+          if (active && isQueueKey(e)) { e.preventDefault(); if (!e.repeat) void submit('queue'); return; }
+          if (isComposerSendKey(e, sendKey)) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); }
+        }}/>
       {!workspace.presentationMode && picker.popup}
-      <div className="mt-1.5 flex items-end gap-2">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-1">
-          {!compact && extras}
+      <div className="mt-1.5 flex items-center gap-2" data-composer-bar="">
+        <div className="flex min-w-0 flex-1 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-0.5 empty:hidden [&>button]:size-8">{!foldTools && shortcuts}{attach}</div>
           {cliPicker}
-          <ProviderControlsBar renderSecondary={compact ? secondary => <ControlsPopover ko={ko}>{secondary}{extras}{voiceTools}{location}{sendKeyTool}</ControlsPopover> : undefined} settings={settings} runningModel={runningModel} cap={cap} allowModelInput={allowModelInput} observedModels={observedModels} billingDisabled={workspace.presentationMode || billingDisabled || submitting} {...creditControls} ko={ko} privacy={privacy} disabled={workspace.presentationMode || settingsDisabled || submitting} onChange={next => void changeSettings(next)}/>
+          {foldModel ? controls(providerBar) : providerBar}
           {!compact && location}
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {!compact && sendKeyTool}
-          {!compact && voiceTools}
+          {!foldVoice && voiceTools}
           {onStop && <ToolBtn label={L(ko, 'Stop', '중단')} disabled={stopDisabled || workspace.presentationMode} onClick={onStop} className={sending ? outlined : solid}><Square size={12} fill="currentColor"/></ToolBtn>}
-          {sending && <button type="submit" title={action} aria-label={action} disabled={parsed.disabled} className={solid}>{safeCopy && parsed.needsTurn ? <Copy size={15}/> : steer ? <ArrowUpRight size={18}/> : parsed.queue ? <ListPlus size={17}/> : <ArrowUp size={18} strokeWidth={2.25}/>}</button>}
+          {sending && <button type="submit" title={liveSteering ? action + ' · ' + queueHint : action} aria-label={action} disabled={parsed.disabled} className={solid}>{safeCopy && parsed.needsTurn ? <Copy size={15}/> : steer ? <ArrowUpRight size={18}/> : parsed.queue ? <ListPlus size={17}/> : <ArrowUp size={18} strokeWidth={2.25}/>}</button>}
         </div>
       </div>
     </form>
-    {!compact && !workspace.presentationMode && <div className={'mx-auto mt-1.5 flex flex-wrap items-center justify-center gap-x-2 px-2 text-[10.5px] text-[var(--ink-muted)] ' + readingWidth(wide)}>
-      {cap?.cli_version && <span className="font-mono-num">{provider === 'antigravity' ? 'agy' : provider} {cap.cli_version}</span>}
-      {tokTotal && <span title={tokDetail} aria-label={tokTotal + ' tok · ' + tokDetail} className="rounded-[4px] border border-[var(--border)] px-1.5 py-0.5 font-mono tabular-nums">{tokTotal} tok{tokPct && ' · ' + tokPct}</span>}
-    </div>}
+    {!compact && usageInfo && <div className="mt-1.5">{usageInfo}</div>}
   </div>;
 });

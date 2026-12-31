@@ -9,10 +9,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chat_protocol::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path as FsPath, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
     time::{Duration, Instant},
@@ -165,6 +165,31 @@ fn thread_references_attachment(harness: &harness::HarnessManager, id: &str) -> 
     }))
 }
 
+pub fn observed_from_summaries(list: &[crate::sessions::SessionSummary]) -> Vec<harness::ObservedNativeSession> {
+    list.iter().map(|s| harness::ObservedNativeSession {
+        provider: map_provider(s.provider),
+        id: s.id.clone(),
+        resume_id: s.resume_id.clone(),
+        updated_at: s.updated_at,
+        message_count: u32::try_from(s.message_count).unwrap_or(u32::MAX),
+        active: s.status == "active" && !s.turn_completed,
+    }).collect()
+}
+
+fn observed_from_recent(list: &[RemoteRecentSession]) -> Vec<harness::ObservedNativeSession> {
+    list.iter().filter_map(|s| {
+        let updated_at = chrono::DateTime::parse_from_rfc3339(s.updated_at.as_deref()?).ok()?.to_utc();
+        Some(harness::ObservedNativeSession {
+            provider: s.provider,
+            id: s.id.clone(),
+            resume_id: Some(s.resume_id.clone()),
+            updated_at,
+            message_count: s.message_count,
+            active: s.status == "active" && !s.turn_completed,
+        })
+    }).collect()
+}
+
 impl AppRemoteBridge {
     /// Paired devices reach only attachments of currently shared threads, plus what they uploaded themselves.
     async fn may_use_attachment(&self, dev: &AuthenticatedDevice, id: &str) -> bool {
@@ -203,6 +228,10 @@ impl AppRemoteBridge {
     }
     async fn visible_recent_sessions(&self) -> Vec<RemoteRecentSession> {
         let sessions = self.recent_candidates().await;
+        let observed = observed_from_recent(&sessions);
+        if !observed.is_empty() {
+            self.harness.reconcile_external_sessions(&observed).await;
+        }
         let threads = self.harness.list_threads();
         let left: HashSet<_> = threads.iter().flat_map(left_sessions).collect();
         balanced_recent_sessions(&sessions, |p, id| !left.contains(&(p, id)) && self.harness.may_resume(p, id))
@@ -253,12 +282,13 @@ fn balanced_recent_sessions(sessions: &[RemoteRecentSession], may_resume: impl F
 
 /// Whether the chat is using this session now, by the rule a phone pairs rows with chats.
 fn uses_session(t: &HarnessThreadSummary, provider: Provider, id: &str) -> bool {
-    t.provider == provider && (t.native_resume_id.as_deref() == Some(id) || t.thread_id == id)
+    t.provider == provider && (t.native_resume_id.as_deref() == Some(id) || (!t.detached_from_native && t.thread_id == id))
 }
 
 /// The sessions a chat left behind in other CLIs. The chat stands for them, so they are not listed on their own.
 fn left_sessions(t: &HarnessThreadSummary) -> impl Iterator<Item = (Provider, &str)> {
     t.cli_sessions.iter()
+        .filter(|s| !s.detached)
         .filter_map(|s| Some((s.provider, s.native_resume_id.as_deref()?)))
         .filter(move |&(provider, id)| !uses_session(t, provider, id))
 }
@@ -294,24 +324,25 @@ fn search_live_threads(
     query: &str,
     threads: &[HarnessThreadSummary],
     provider: Option<Provider>,
+    scope: SessionSearchScope,
 ) -> HashMap<String, (u32, RemoteSessionSearchHit)> {
     let mut thread_hits = HashMap::new();
     for t in threads.iter().filter(|t| provider.is_none_or(|p| t.provider == p)) {
         let mut user_prompts = Vec::new();
         let mut assistant_chunks = Vec::new();
-        if let Some(snap) = harness.get_snapshot(&t.thread_id) {
+        if scope.messages() && let Some(snap) = harness.get_snapshot(&t.thread_id) {
             for item in snap.items {
                 if item.text.trim().is_empty() { continue; }
-                if item.role == ChatRole::User {
+                if item.role == ChatRole::User && scope != SessionSearchScope::Assistant {
                     user_prompts.push(item.text);
-                } else if item.role == ChatRole::Assistant && !matches!(item.kind, ChatItemKind::ToolCall | ChatItemKind::Command | ChatItemKind::Diff | ChatItemKind::FileChange) {
+                } else if item.role == ChatRole::Assistant && scope != SessionSearchScope::User && !matches!(item.kind, ChatItemKind::ToolCall | ChatItemKind::Command | ChatItemKind::Diff | ChatItemKind::FileChange) {
                     assistant_chunks.push(item.text);
                 }
             }
         }
         let proj = t.cwd.as_deref().and_then(|c| std::path::Path::new(c).file_name().and_then(|n| n.to_str())).map(crate::sessions::compose_hangul);
         if let Some(m) = crate::sessions::match_search_corpus(
-            query,
+            scope, query,
             &t.title,
             proj.as_deref(),
             t.cwd.as_deref(),
@@ -349,6 +380,7 @@ async fn search_with_disk(
         return RemoteSessionSearchReply { query, hits: Vec::new(), truncated: false };
     }
     let limit = q.limit.unwrap_or(30).clamp(1, 50);
+    let scope = q.scope;
     let provider_filter = q.provider;
     let allow_bg = !remote_only && include_background;
     // may_resume and snapshot visibility depend on the manager's scope.
@@ -360,17 +392,19 @@ async fn search_with_disk(
         .filter(|t| !remote_only || t.remote_shared)
         .collect());
     let (live_harness, live_query, live_threads) = (harness.clone(), query.clone(), Arc::clone(&threads));
-    let live_scan = tokio::task::spawn_blocking(move || search_live_threads(&live_harness, &live_query, &live_threads, provider_filter));
+    let live_scan = tokio::task::spawn_blocking(move || search_live_threads(&live_harness, &live_query, &live_threads, provider_filter, scope));
 
     let mut live_by_twin = HashMap::new();
     let mut previous: HashMap<Provider, HashSet<String>> = HashMap::new();
     for t in threads.iter() {
-        live_by_twin.insert((t.provider, t.thread_id.as_str()), t);
+        if !t.detached_from_native {
+            live_by_twin.insert((t.provider, t.thread_id.as_str()), t);
+        }
         if let Some(rid) = t.native_resume_id.as_deref() {
             live_by_twin.entry((t.provider, rid)).or_insert(t);
         }
         for left in &t.cli_sessions {
-            if let Some(rid) = left.native_resume_id.as_deref() {
+            if !left.detached && let Some(rid) = left.native_resume_id.as_deref() {
                 live_by_twin.entry((left.provider, rid)).or_insert(t);
                 if provider_filter == Some(t.provider) && left.provider != t.provider {
                     previous.entry(left.provider).or_default().insert(rid.to_owned());
@@ -387,7 +421,7 @@ async fn search_with_disk(
     let disk_harness = harness.clone();
     let disk_hits = tokio::task::spawn_blocking(move || {
         let scan = |provider, ids: Option<&HashSet<String>>| search_disk(&q_disk, crate::sessions::SessionSearchOptions {
-            provider, limit: disk_limit, include_background: allow_bg,
+            scope, provider, limit: disk_limit, include_background: allow_bg,
             visible: &|s| s.resume_id.as_deref().is_some_and(|id| {
                 ids.is_none_or(|set| set.contains(id) || set.contains(&s.id))
                     && harness::valid_resume_id(id) && (!remote_only || disk_harness.may_resume(map_provider(s.provider), id))
@@ -402,7 +436,8 @@ async fn search_with_disk(
     let mut session_hits: Vec<(u32, RemoteSessionSearchHit)> = Vec::new();
     let mut seen_sessions: HashSet<(Provider, String)> = HashSet::new();
     for hit in disk_hits {
-        let Some(projected) = project_recent_session_with_opts(hit.summary, allow_bg) else { continue };
+        let Some(mut projected) = project_recent_session_with_opts(hit.summary, allow_bg) else { continue };
+        if scope != SessionSearchScope::All { projected.preview = None; }
         if remote_only && !harness.may_resume(projected.provider, &projected.resume_id) {
             continue;
         }
@@ -498,7 +533,7 @@ pub(crate) fn project_transcript(detail: crate::sessions::SessionDetail, may_res
         let skipped = detail.items.len().saturating_sub(TRANSCRIPT_MESSAGES);
         detail.items.into_iter().skip(skipped).map(|mut it| {
             let max_chars = match it.kind {
-                ChatItemKind::Message => TRANSCRIPT_MESSAGE_CHARS,
+                ChatItemKind::Message | ChatItemKind::Artifact => TRANSCRIPT_MESSAGE_CHARS,
                 ChatItemKind::Reasoning => 16_000,
                 ChatItemKind::FileChange | ChatItemKind::Diff => 12_000,
                 _ => TRANSCRIPT_TOOL_CHARS,
@@ -859,6 +894,42 @@ impl RemoteBridge for AppRemoteBridge {
             }).await.unwrap_or_else(|_| Err("not_found".into()))
         })
     }
+    fn session_swarm<'a>(&'a self, p: Provider, id: &'a str) -> Bf<'a, Result<Value, (StatusCode, String)>> {
+        Box::pin(async move {
+            if p != Provider::Antigravity {
+                return Err((StatusCode::NOT_FOUND, "not_found".into()));
+            }
+            let requested_id = id.trim().to_owned();
+            let lookup_id = if let Some(snap) = self.harness.get_snapshot(&requested_id) {
+                if !snap.thread.remote_shared || snap.thread.provider != Provider::Antigravity {
+                    return Err((StatusCode::NOT_FOUND, "not_found".into()));
+                }
+                snap.thread.native_resume_id.unwrap_or(requested_id)
+            } else {
+                requested_id
+            };
+            if !harness::valid_resume_id(&lookup_id) || !is_safe_swarm_id(&lookup_id) {
+                return Err((StatusCode::NOT_FOUND, "not_found".into()));
+            }
+            if !self.harness.may_resume(Provider::Antigravity, &lookup_id) {
+                return Err((StatusCode::NOT_FOUND, "not_found".into()));
+            }
+            let Some(home) = dirs::home_dir() else {
+                return Err((StatusCode::NOT_FOUND, "not_found".into()));
+            };
+            let harness = self.harness.clone();
+            let snap = tokio::task::spawn_blocking(move || load_antigravity_swarm_under(&home, &lookup_id))
+                .await
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "swarm_load_failed".into()))?;
+            if let Some(resolved_id) = snap.swarm_id.as_deref()
+                && !harness.may_resume(Provider::Antigravity, resolved_id)
+            {
+                return Err((StatusCode::NOT_FOUND, "not_found".into()));
+            }
+            serde_json::to_value(snap)
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "swarm_serialize_failed".into()))
+        })
+    }
     fn queue_session_prompt(&self, dev: AuthenticatedDevice, p: Provider, id: String, prompt: String) -> Bf<'_, Result<String, String>> {
         Box::pin(async move {
             if p != Provider::Codex { return Err("unsupported".into()); }
@@ -914,12 +985,29 @@ impl RemoteBridge for AppRemoteBridge {
     }
     fn get_attachment(&self, dev: AuthenticatedDevice, id: String, headers: HeaderMap) -> Bf<'_, Response> {
         Box::pin(async move {
+            if id.starts_with("preview1.") {
+                let harness = self.harness.clone();
+                return preview_response(move || shared_preview(&harness, &id)).await;
+            }
             if !self.may_use_attachment(&dev, &id).await { return err_json(StatusCode::NOT_FOUND, "attachment_not_found"); }
             desktop_harness::sweep_and_serve(self.attachments.clone(), id, headers).await
         })
     }
     fn steer_turn(&self, dev: AuthenticatedDevice, tid: String, exp: String, prompt: String, cmd: String) -> Bf<'_, Result<(), String>> {
         Box::pin(async move { self.acting_for(&dev).steer_turn(&tid, &exp, &prompt, &cmd).await })
+    }
+    fn steer_turn_with_attachments(
+        &self, dev: AuthenticatedDevice, tid: String, exp: String, prompt: String, ids: Vec<String>, cmd: String,
+    ) -> Bf<'_, Result<(), String>> {
+        Box::pin(async move {
+            let mut refs = Vec::with_capacity(ids.len());
+            for id in ids {
+                if !desktop_harness::valid_attachment_id(&id) { return Err("attachment_not_allowed".into()); }
+                if !self.may_use_attachment(&dev, &id).await { return Err("attachment_not_found".into()); }
+                refs.push(AttachmentRef { path: self.attachments.join(id).to_string_lossy().into_owned(), mime: None });
+            }
+            self.acting_for(&dev).steer_turn_with_attachments(&tid, &exp, &prompt, &refs, &cmd).await
+        })
     }
     fn interrupt_turn(&self, dev: AuthenticatedDevice, tid: String, turn: Option<String>, cmd: String) -> Bf<'_, Result<(), String>> {
         Box::pin(async move { self.acting_for(&dev).interrupt_turn(&tid, turn.as_deref(), &cmd).await })
@@ -1702,11 +1790,15 @@ pub mod desktop_harness {
             "application/gzip" | "application/x-gzip" => ("application/gzip", "gz", "file"),
             "application/x-tar" => ("application/x-tar", "tar", "file"),
             "application/x-7z-compressed" => ("application/x-7z-compressed", "7z", "file"),
-            _ => return None,
+            // macOS browsers call `.ts` "video/mp2t" and `.py` "text/x-python-script". Real text goes by its extension.
+            _ => {
+                return ext.as_deref().and_then(source_ext_spec)
+                    .filter(|_| !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok());
+            }
         })
     }
 
-    fn matches_magic_bytes(canonical_mime: &str, bytes: &[u8]) -> bool {
+    pub(super) fn matches_magic_bytes(canonical_mime: &str, bytes: &[u8]) -> bool {
         match canonical_mime {
             // Images
             "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
@@ -1801,9 +1893,7 @@ pub mod desktop_harness {
 
     #[allow(clippy::result_large_err)]
     pub async fn commands(State(state): App, Query(q): Query<CommandsQuery>) -> Result<Json<Vec<SlashCommandInfo>>, Response> {
-        let live = state.harness.live_commands(q.provider);
-        tokio::task::spawn_blocking(move || harness::commands::discover_commands(q.provider, q.cwd.as_deref(), &live))
-            .await.map(Json).map_err(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "discovery_failed"))
+        Ok(Json(state.harness.discover_commands_live(q.provider, q.cwd.as_deref()).await))
     }
 
     #[derive(Deserialize)]
@@ -2270,6 +2360,8 @@ pub mod desktop_harness {
                 ("main.rs", "application/octet-stream", b"fn main() {}\n", "text/plain", "rs", "file"),
                 ("notes.md", "text/plain", b"# Title\n", "text/markdown", "md", "file"),
                 ("data.json", "application/json", b"{\"ok\":true}", "application/json", "json", "file"),
+                ("app.ts", "video/mp2t", b"export {};\n", "application/typescript", "ts", "file"),
+                ("tool.py", "text/x-python-script", b"print(1)\n", "text/x-python", "py", "file"),
             ];
             for (name, mime, bytes, exp_mime, exp_ext, exp_kind) in cases {
                 let res = store_upload_bytes(&dir, name, mime, bytes).unwrap();
@@ -2277,6 +2369,14 @@ pub mod desktop_harness {
                 assert_eq!(res.kind.as_deref(), Some(exp_kind), "{name}");
                 assert!(res.name.ends_with(&format!(".{exp_ext}")), "{name} -> {}", res.name);
                 assert!(res.id.as_deref().is_some_and(valid_attachment_id));
+            }
+            let refused: [(&str, &str, &[u8]); 4] = [
+                ("clip.ts", "video/mp2t", b"G\0\x11\xFF"), ("logo.svg", "image/svg+xml", b"<svg/>"),
+                ("logo.ts", "image/svg+xml", b"<svg/>"), ("logo.svg", "image/x-svg", b"<svg/>"),
+            ];
+            for (name, mime, bytes) in refused {
+                assert_eq!(store_upload_bytes(&dir, name, mime, bytes).unwrap_err(),
+                    (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_image_type"), "{name} {mime}");
             }
             assert_eq!(percent_decode_utf8("%EC%82%AC%EC%A7%84%201.png"), "사진 1.png");
             fs::remove_dir_all(dir).unwrap();
@@ -2391,7 +2491,7 @@ fn stored_create_error(err: String) -> Response {
 fn git_error(err: String) -> Response {
     err_json(match err.as_str() {
         "worktree_not_found" => StatusCode::NOT_FOUND,
-        "worktree_protected" => StatusCode::CONFLICT,
+        "worktree_protected" | "worktree_busy" => StatusCode::CONFLICT,
         "worktree_create_failed" | "worktree_remove_failed" => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
     }, err)
@@ -2406,6 +2506,503 @@ pub async fn get_harness_git_status(Query(q): Query<GitStatusQuery>) -> Json<Git
     if q.cwd.trim().is_empty() { return Json(fallback); }
     Json(git_task(move || Ok(harness::worktree::git_status(&q.cwd))).await.unwrap_or(fallback))
 }
+
+const DIFF_BYTES: usize = 256 * 1024;
+const DIFF_TIMEOUT: Duration = Duration::from_secs(5);
+const UNTRACKED_FILES: usize = 20;
+const UNTRACKED_SCAN: usize = 500;
+const UNTRACKED_FILE_BYTES: usize = 32 * 1024;
+/// What a repository without commits is compared with. Git knows this tree without storing it.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+fn expand_home(path: &str) -> PathBuf {
+    match (FsPath::new(path).strip_prefix("~"), dirs::home_dir()) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// The first `cap` bytes git prints. Takes no locks and runs no hooks, file watchers or prompts.
+fn read_only_git(dir: &FsPath, args: &[&str], cap: usize) -> Result<Vec<u8>, String> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(if FsPath::new("/usr/bin/git").exists() { "/usr/bin/git" } else { "git" });
+    // An app started from the Finder has a bare PATH, and git-lfs usually lives in one of these.
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let dirs = std::env::split_paths(&path).chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    if let Ok(path) = std::env::join_paths(dirs) { cmd.env("PATH", path); }
+    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_EXEC_PATH"] {
+        cmd.env_remove(var);
+    }
+    let mut child = cmd
+        .args([
+            "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "safe.bareRepository=explicit",
+            "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "core.quotepath=false",
+        ])
+        .arg("-C").arg(dir).args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|_| "git_unavailable")?;
+    let Some((status, out, _)) = harness::worktree::collect_output_capped(&mut child, Instant::now() + DIFF_TIMEOUT, cap) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("git_unavailable".into());
+    };
+    if status.success() { Ok(out) } else { Err("git_unavailable".into()) }
+}
+
+fn push_new_file(diff: &mut String, rel: &str, mode: &str, text: &str) {
+    use std::fmt::Write as _;
+    // The `diff --git` line keeps this file apart from an entry without hunks before it.
+    let _ = writeln!(diff, "diff --git a/{rel} b/{rel}\nnew file mode {mode}");
+    if text.is_empty() { return; }
+    let _ = writeln!(diff, "--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@", text.lines().count());
+    for row in text.split_inclusive('\n') {
+        diff.push('+');
+        diff.push_str(row);
+    }
+    if !text.ends_with('\n') { diff.push_str("\n\\ No newline at end of file\n"); }
+}
+
+/// Adds small untracked text files as new files. Returns whether some were left out.
+fn push_untracked(top: &FsPath, diff: &mut String) -> bool {
+    use std::{io::Read as _, os::unix::fs::MetadataExt as _};
+    let Ok(listed) = read_only_git(top, &["ls-files", "--others", "--exclude-standard", "-z"], DIFF_BYTES) else { return true };
+    let (mut shown, mut left_out) = (0, listed.len() == DIFF_BYTES);
+    // A name cut off by the cap has no NUL after it.
+    for (seen, name) in listed.split_inclusive(|b| *b == 0).filter_map(|n| n.strip_suffix(b"\0")).enumerate() {
+        if shown == UNTRACKED_FILES || seen == UNTRACKED_SCAN || diff.len() > DIFF_BYTES { return true; }
+        let Some(rel) = std::str::from_utf8(name).ok().filter(|n| !n.chars().any(char::is_control)) else { continue };
+        let path = top.join(rel);
+        // A symlink could lead out of the project, and a pipe would block.
+        let Some(meta) = path.symlink_metadata().ok().filter(|m| m.is_file()) else { continue };
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(&path).and_then(|f| f.take(UNTRACKED_FILE_BYTES as u64 + 1).read_to_end(&mut bytes));
+        if read.is_err() || bytes.contains(&0) { continue; }
+        if bytes.len() > UNTRACKED_FILE_BYTES { left_out = true; continue; }
+        let Ok(text) = String::from_utf8(bytes) else { continue };
+        push_new_file(diff, rel, if meta.mode() & 0o100 == 0 { "100644" } else { "100755" }, &text);
+        shown += 1;
+    }
+    left_out
+}
+
+/// Everything uncommitted in the checkout around `cwd`, and whether part of it was left out.
+fn working_tree_diff(cwd: &str) -> Result<(String, bool), String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    // The same check of the folder as for its status, which refuses planted and bare repositories.
+    let info = harness::worktree::git_status(cwd);
+    if !info.is_git_repo { return Err("not_a_git_repo".into()); }
+    let dir = expand_home(cwd).canonicalize().map_err(|_| "cwd_not_found")?;
+    let top = read_only_git(&dir, &["rev-parse", "--show-toplevel"], DIFF_BYTES)?;
+    let top = FsPath::new(std::ffi::OsStr::from_bytes(top.strip_suffix(b"\n").unwrap_or(&top)))
+        .canonicalize().map_err(|_| "cwd_not_found")?;
+    // `core.worktree` can point anywhere. Only the checkout that holds `cwd` may be read.
+    if !dir.starts_with(&top) { return Err("not_a_git_repo".into()); }
+    let base = if info.has_commits == Some(false) { EMPTY_TREE } else { "HEAD" };
+    // Explicit, because a repository's own config can name programs to run and change the format.
+    let out = read_only_git(&top, &[
+        "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, "--",
+    ], DIFF_BYTES + 1)?;
+    let mut diff = String::from_utf8_lossy(&out).into_owned();
+    let mut truncated = out.len() > DIFF_BYTES || push_untracked(&top, &mut diff);
+    if diff.len() > DIFF_BYTES {
+        diff.truncate(diff.floor_char_boundary(DIFF_BYTES));
+        truncated = true;
+    }
+    Ok((diff, truncated))
+}
+
+/// Like `git-status`, served only by the desktop router, whose middleware checks the host and origin.
+pub async fn get_harness_git_diff(State(_): App, headers: HeaderMap, Query(q): Query<GitStatusQuery>) -> Response {
+    match git_task(move || working_tree_diff(&q.cwd)).await {
+        Ok((diff, truncated)) => json_if_changed(&json!({ "diff": diff, "truncated": truncated }), &headers),
+        Err(err) => git_error(err),
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct DiscoveredWorkspace {
+    pub cwd: String,
+    pub display_path: String,
+    pub name: String,
+    pub is_git_repo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct WorkspaceCwdCheck {
+    pub valid_for_bot: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<&'static str>,
+    pub is_git_repo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_commits: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PickFolderReq {
+    #[serde(default)]
+    pub initial_cwd: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct PickFolderResp {
+    pub picked: Option<String>,
+    pub cancelled: bool,
+}
+
+fn strip_managed_worktree_root(raw: &str) -> &str {
+    for marker in ["/.nocap-worktrees/", "/.claude/worktrees/"] {
+        if let Some((repo, _)) = raw.split_once(marker)
+            && !repo.is_empty()
+        {
+            return repo;
+        }
+    }
+    raw
+}
+
+fn shorten_home_path(path: &FsPath) -> String {
+    if let Some(home) = dirs::home_dir() {
+        if path == home {
+            return "~".to_owned();
+        }
+        if let Ok(rel) = path.strip_prefix(&home) {
+            return format!("~/{}", rel.to_string_lossy());
+        }
+        if let Ok(canon_home) = std::fs::canonicalize(&home)
+            && let Ok(rel) = path.strip_prefix(&canon_home)
+        {
+            return if rel.as_os_str().is_empty() {
+                "~".to_owned()
+            } else {
+                format!("~/{}", rel.to_string_lossy())
+            };
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+fn read_bounded_head(path: &FsPath) -> Option<String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 320];
+    let n = file.read(&mut buf).ok()?;
+    std::str::from_utf8(&buf[..n]).ok().map(|s| s.trim().to_owned())
+}
+
+fn fast_git_head_info(dir: &FsPath) -> (bool, Option<String>) {
+    for ancestor in dir.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            if !dot_git.join("HEAD").is_file() {
+                continue;
+            }
+            Some(dot_git)
+        } else if dot_git.is_file() {
+            read_bounded_head(&dot_git)
+                .and_then(|line| line.strip_prefix("gitdir:").map(str::trim).map(PathBuf::from))
+                .map(|p| if p.is_absolute() { p } else { ancestor.join(p) })
+                .filter(|p| p.join("HEAD").is_file())
+        } else {
+            None
+        };
+        if let Some(gd) = git_dir {
+            let head = read_bounded_head(&gd.join("HEAD")).unwrap_or_default();
+            let branch = head
+                .strip_prefix("ref: refs/heads/")
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(str::to_owned);
+            return (true, branch);
+        }
+    }
+    (false, None)
+}
+
+fn classify_bot_cwd_error(err: &str) -> &'static str {
+    if err.contains("must not be empty") {
+        "empty"
+    } else if err.contains("must be an absolute path") || err.contains("cannot resolve '~") {
+        "not_absolute"
+    } else if err.contains("must be an existing directory") {
+        "not_found"
+    } else if err.contains("must be a directory") {
+        "not_directory"
+    } else if err.contains("top-level personal folder") {
+        "tcc_top_level"
+    } else {
+        "forbidden"
+    }
+}
+
+fn collect_discovered_workspaces(
+    raw_candidates: Vec<(String, Option<String>, &'static str)>,
+    extra_store_dir: Option<&FsPath>,
+) -> Vec<DiscoveredWorkspace> {
+    const MAX_WORKSPACES: usize = 24;
+    let mut index_by_cwd: HashMap<PathBuf, usize> = HashMap::new();
+    let mut out: Vec<DiscoveredWorkspace> = Vec::new();
+
+    for (raw_cwd, project_hint, source) in raw_candidates {
+        let trimmed = raw_cwd.trim();
+        if trimmed.is_empty() || trimmed.contains("/scratch-workspaces/") {
+            continue;
+        }
+        let base_raw = strip_managed_worktree_root(trimmed);
+        let Ok(canon) = crate::bots::runner::validate_and_canonicalize_bot_cwd(base_raw, extra_store_dir) else {
+            continue;
+        };
+        if let Some(&idx) = index_by_cwd.get(&canon) {
+            if !out[idx].sources.iter().any(|s| s == source) {
+                out[idx].sources.push(source.to_owned());
+            }
+            continue;
+        }
+        if out.len() >= MAX_WORKSPACES {
+            continue;
+        }
+        let base_name = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("workspace");
+        let name = project_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains('\\') && !h.eq_ignore_ascii_case("claude scratch"))
+            .unwrap_or(base_name)
+            .to_owned();
+        let (is_git_repo, branch) = fast_git_head_info(&canon);
+        let display_path = shorten_home_path(&canon);
+        let cwd = canon.to_string_lossy().into_owned();
+        index_by_cwd.insert(canon, out.len());
+        out.push(DiscoveredWorkspace {
+            cwd,
+            display_path,
+            name,
+            is_git_repo,
+            branch,
+            sources: vec![source.to_owned()],
+        });
+    }
+    out
+}
+
+pub async fn get_harness_workspaces(State(state): App) -> Json<Vec<DiscoveredWorkspace>> {
+    let bots = state.bots.list_bots().await.bots;
+    let threads = state.harness.list_threads();
+    let list = tokio::task::spawn_blocking(move || {
+        let mut candidates: Vec<(String, Option<String>, &'static str)> = Vec::with_capacity(140);
+        for b in bots {
+            candidates.push((b.spec.cwd, None, "bot"));
+        }
+        for t in threads {
+            if let Some(cwd) = t.cwd {
+                let src = match t.provider {
+                    Provider::Codex => "codex",
+                    Provider::Claude => "claude",
+                    Provider::Antigravity => "antigravity",
+                };
+                candidates.push((cwd, None, src));
+            }
+        }
+        for s in crate::sessions::list_unified_sessions_with_options(120, false) {
+            if let Some(cwd) = s.cwd {
+                let src = match s.provider {
+                    models::ProviderKind::Codex => "codex",
+                    models::ProviderKind::Claude => "claude",
+                    models::ProviderKind::Antigravity => "antigravity",
+                };
+                candidates.push((cwd, s.project, src));
+            }
+        }
+        collect_discovered_workspaces(candidates, None)
+    })
+    .await
+    .unwrap_or_default();
+    Json(list)
+}
+
+fn evaluate_bot_cwd_check(raw_cwd: &str, extra_store_dir: Option<&FsPath>) -> WorkspaceCwdCheck {
+    match crate::bots::runner::validate_and_canonicalize_bot_cwd(raw_cwd, extra_store_dir) {
+        Err(err) => WorkspaceCwdCheck {
+            valid_for_bot: false,
+            canonical_cwd: None,
+            display_path: None,
+            error_code: Some(classify_bot_cwd_error(&err)),
+            is_git_repo: false,
+            has_commits: None,
+            branch: None,
+        },
+        Ok(canon) => {
+            let canonical_str = canon.to_string_lossy().into_owned();
+            let display_path = shorten_home_path(&canon);
+            let git = harness::worktree::git_status(&canonical_str);
+            WorkspaceCwdCheck {
+                valid_for_bot: true,
+                canonical_cwd: Some(canonical_str),
+                display_path: Some(display_path),
+                error_code: None,
+                is_git_repo: git.is_git_repo,
+                has_commits: git.has_commits,
+                branch: git.branch,
+            }
+        }
+    }
+}
+
+pub async fn get_harness_cwd_check(Query(q): Query<GitStatusQuery>) -> Json<WorkspaceCwdCheck> {
+    let raw = q.cwd;
+    let fallback = WorkspaceCwdCheck {
+        valid_for_bot: false,
+        canonical_cwd: None,
+        display_path: None,
+        error_code: Some("empty"),
+        is_git_repo: false,
+        has_commits: None,
+        branch: None,
+    };
+    if raw.trim().is_empty() {
+        return Json(fallback);
+    }
+    Json(
+        tokio::task::spawn_blocking(move || evaluate_bot_cwd_check(&raw, None))
+            .await
+            .unwrap_or(fallback),
+    )
+}
+
+fn resolve_picker_initial_dir(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty() && !s.chars().any(char::is_control))?;
+    let expanded = if trimmed == "~" {
+        dirs::home_dir()?
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        dirs::home_dir()?.join(rest)
+    } else if trimmed.starts_with('/') {
+        PathBuf::from(trimmed)
+    } else {
+        return dirs::home_dir();
+    };
+    for ancestor in expanded.ancestors() {
+        if !ancestor.as_os_str().is_empty() && ancestor.is_dir() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    dirs::home_dir()
+}
+
+fn sanitize_picker_prompt(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Choose a project folder".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn normalize_picked_folder_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.len() > 1 {
+        trimmed.trim_end_matches('/')
+    } else {
+        trimmed
+    };
+    let canon = std::fs::canonicalize(normalized).unwrap_or_else(|_| PathBuf::from(normalized));
+    canon.is_dir().then(|| canon.to_string_lossy().into_owned())
+}
+
+pub async fn post_harness_pick_folder(body: Option<Json<PickFolderReq>>) -> Response {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+    struct PickerGuard;
+    impl Drop for PickerGuard {
+        fn drop(&mut self) {
+            PICKER_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+    if PICKER_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return err_json(StatusCode::CONFLICT, "picker_busy");
+    }
+    let _guard = PickerGuard;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let prompt = sanitize_picker_prompt(req.prompt.as_deref());
+    let start_dir = resolve_picker_initial_dir(req.initial_cwd.as_deref())
+        .or_else(dirs::home_dir)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    #[cfg(target_os = "macos")]
+    {
+        const SCRIPT: &str = concat!(
+            "on run argv\n",
+            "  set promptText to item 1 of argv\n",
+            "  set startPath to item 2 of argv\n",
+            "  activate\n",
+            "  if startPath is not \"\" then\n",
+            "    set chosenFolder to choose folder with prompt promptText default location (POSIX file startPath)\n",
+            "  else\n",
+            "    set chosenFolder to choose folder with prompt promptText\n",
+            "  end if\n",
+            "  return POSIX path of chosenFolder\n",
+            "end run",
+        );
+        let mut cmd = tokio::process::Command::new("/usr/bin/osascript");
+        cmd.args(["-e", SCRIPT, "--", &prompt, &start_dir])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(180), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                Json(PickFolderResp {
+                    picked: normalize_picked_folder_path(&raw),
+                    cancelled: false,
+                })
+                .into_response()
+            }
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if stderr.contains("(-128)") || stderr.to_ascii_lowercase().contains("canceled") || stderr.to_ascii_lowercase().contains("cancelled") {
+                    Json(PickFolderResp { picked: None, cancelled: true }).into_response()
+                } else {
+                    err_json(StatusCode::UNPROCESSABLE_ENTITY, "picker_unavailable")
+                }
+            }
+            Ok(Err(_)) => err_json(StatusCode::NOT_IMPLEMENTED, "picker_unavailable"),
+            Err(_) => Json(PickFolderResp { picked: None, cancelled: true }).into_response(),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (prompt, start_dir);
+        err_json(StatusCode::NOT_IMPLEMENTED, "picker_unavailable")
+    }
+}
 #[derive(Deserialize)]
 pub struct CreateWorktreeReq { pub cwd: String, #[serde(default)] pub name: Option<String> }
 pub async fn post_harness_worktree(Json(req): Json<CreateWorktreeReq>) -> impl IntoResponse {
@@ -2414,10 +3011,25 @@ pub async fn post_harness_worktree(Json(req): Json<CreateWorktreeReq>) -> impl I
         Err(err) => git_error(err),
     }
 }
+/// Refuses a managed worktree while a chat inside it is in the middle of a turn.
+fn ensure_worktree_idle(threads: &[HarnessThreadSummary], path: &str) -> Result<(), String> {
+    let Ok(path) = expand_home(path).canonicalize() else { return Ok(()) };
+    let Some(root) = path.ancestors().find(|p| {
+        p.parent().and_then(FsPath::file_name).is_some_and(|n| n == harness::worktree::WORKTREES_DIR)
+    }) else { return Ok(()) };
+    let busy = threads.iter()
+        .filter(|t| matches!(t.status, ThreadRunStatus::Running | ThreadRunStatus::Stopping | ThreadRunStatus::NeedsApproval))
+        .filter_map(|t| t.cwd.as_deref().map(expand_home))
+        .any(|cwd| cwd.canonicalize().unwrap_or(cwd).starts_with(root));
+    if busy { Err("worktree_busy".into()) } else { Ok(()) }
+}
 #[derive(Deserialize)]
 pub struct RemoveWorktreeReq { pub path: String }
 pub async fn delete_harness_worktree(State(state): App, Json(req): Json<RemoveWorktreeReq>) -> impl IntoResponse {
-    match git_task(move || state.harness.remove_unprotected_worktree(&req.path)).await {
+    match git_task(move || {
+        ensure_worktree_idle(&state.harness.list_threads(), &req.path)?;
+        state.harness.remove_unprotected_worktree(&req.path)
+    }).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(err) => git_error(err),
     }
@@ -2432,6 +3044,8 @@ pub async fn get_harness_worktrees(State(state): App, Query(q): Query<GitStatusQ
 #[derive(Deserialize)]
 pub struct MergeWorktreeReq { pub path: String, #[serde(default)] pub base_branch: Option<String> }
 pub async fn post_harness_worktree_merge(State(state): App, Json(req): Json<MergeWorktreeReq>) -> impl IntoResponse {
+    let (harness, path) = (state.harness.clone(), req.path.clone());
+    if let Err(err) = git_task(move || ensure_worktree_idle(&harness.list_threads(), &path)).await { return git_error(err); }
     match state.harness.merge_worktree_into_base(std::path::Path::new(&req.path), req.base_branch.as_deref()).await {
         Ok(outcome) => Json(outcome).into_response(),
         Err(err) => git_error(err),
@@ -2472,11 +3086,16 @@ pub async fn post_harness_side_question(State(state): App, Path(id): Path<String
     let cmd = cmd_id_or_new(r.command_id);
     harness_json(state.harness.side_question_command(&id, &r.question, &r.history, &cmd).await, StatusCode::BAD_REQUEST)
 }
-#[derive(Deserialize)]
-pub struct SteerTurnReq { pub expected_turn_id: String, pub prompt: String, #[serde(default)] pub command_id: Option<String> }
+#[derive(Deserialize, serde::Serialize)]
+pub struct SteerTurnReq {
+    pub expected_turn_id: String,
+    pub prompt: String,
+    #[serde(default)] pub command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub attachments: Vec<AttachmentRef>,
+}
 pub async fn post_harness_steer(State(state): App, Path(id): Path<String>, Json(r): Json<SteerTurnReq>) -> impl IntoResponse {
     let cmd = cmd_id_or_new(r.command_id);
-    harness_ack(state.harness.steer_turn(&id, &r.expected_turn_id, &r.prompt, &cmd).await, StatusCode::BAD_REQUEST)
+    harness_ack(state.harness.steer_turn_with_attachments(&id, &r.expected_turn_id, &r.prompt, &r.attachments, &cmd).await, StatusCode::BAD_REQUEST)
 }
 #[derive(Deserialize, Default)] #[serde(default)]
 pub struct InterruptTurnReq { pub turn_id: Option<String>, pub command_id: Option<String> }
@@ -2499,6 +3118,13 @@ pub struct SwitchCliReq { pub provider: Provider, pub settings: Option<ProviderS
 pub async fn post_harness_switch(State(state): App, Path(id): Path<String>, Json(r): Json<SwitchCliReq>) -> impl IntoResponse {
     let command_id = r.command_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     harness_json(state.harness.switch_cli(&id, r.provider, r.settings, &command_id).await, StatusCode::BAD_REQUEST)
+}
+#[derive(Deserialize, Default)] #[serde(default)]
+pub struct DetachSessionReq { pub provider: Option<Provider>, pub command_id: Option<String> }
+pub async fn post_harness_detach(State(state): App, Path(id): Path<String>, body: Option<Json<DetachSessionReq>>) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let command_id = req.command_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    harness_json(state.harness.detach_native_session(&id, req.provider, &command_id).await, StatusCode::BAD_REQUEST)
 }
 pub async fn post_harness_approval(State(state): App, Path(id): Path<String>, Json(res): Json<ApprovalResolution>) -> impl IntoResponse {
     harness_ack(state.harness.resolve_approval(&id, res), StatusCode::BAD_REQUEST)
@@ -2700,6 +3326,1104 @@ pub async fn patch_remote_device(State(state): App, Path(id): Path<String>, Json
 }
 pub async fn api_not_found() -> impl IntoResponse { err_json(StatusCode::NOT_FOUND, "endpoint not found") }
 
+const SWARM_REVERSE_SCAN_LIMIT: usize = 80;
+const SWARM_BOARD_MAX_POSTS: usize = 300;
+const SWARM_BOARD_POST_MAX_CHARS: usize = 32_000;
+const SWARM_MAX_SCREENSHOTS: usize = 200;
+const MAX_SWARM_SCREENSHOT_BYTES: u64 = 20 * 1024 * 1024;
+const SWARM_TRANSCRIPT_RECENT_SECS: u64 = 25;
+const SWARM_TRANSCRIPT_TOOL_SECS: u64 = 90;
+
+fn null_to_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn nonempty_opt(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct SwarmSnapshot {
+    pub available: bool,
+    pub swarm_id: Option<String>,
+    pub title: Option<String>,
+    pub backend: Option<String>,
+    pub created_at: Option<String>,
+    pub head: u64,
+    pub plan: Option<SwarmPlanView>,
+    pub members: Vec<SwarmMemberView>,
+    pub board: Vec<SwarmBoardPostView>,
+    pub screenshots: Vec<SwarmScreenshotView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SwarmPlanView {
+    #[serde(default)]
+    pub goal: Option<SwarmGoalView>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub tasks: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub threads: Vec<SwarmThreadGroupView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SwarmGoalView {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SwarmThreadGroupView {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub goal: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub tasks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct SwarmMemberView {
+    pub name: String,
+    pub conversation_id: Option<String>,
+    pub role: String,
+    pub model: Option<String>,
+    pub workspace_mode: Option<String>,
+    pub state: String,
+    pub killed: bool,
+    pub last_read_seq: u64,
+    pub wait_since: Option<u64>,
+    pub last_post_seq: Option<u64>,
+    pub last_post_time: Option<String>,
+    pub task: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct SwarmBoardPostView {
+    pub seq: u64,
+    pub agent: String,
+    pub text: String,
+    pub time: Option<String>,
+    pub kind: Option<String>,
+    pub mentions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct SwarmScreenshotView {
+    pub seq: u64,
+    pub agent: String,
+    pub time: Option<String>,
+    pub caption: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SwarmScreenshotQuery {
+    pub member: String,
+    pub path: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawSwarmMeta {
+    #[serde(default)]
+    backend: Option<String>,
+    #[serde(default)]
+    swarm_id: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawSwarmMembersFile {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    members: BTreeMap<String, RawSwarmMember>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawSwarmMember {
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    desired_state: Option<String>,
+    #[serde(default)]
+    applied_model: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    workspace_mode: Option<String>,
+    #[serde(default)]
+    wait_since: Option<u64>,
+    #[serde(default)]
+    last_read_seq: u64,
+    #[serde(default)]
+    killed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSwarmBoardLine {
+    seq: u64,
+    agent: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    text: String,
+    #[serde(default)]
+    time: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedSwarmDir {
+    pub brain_root: PathBuf,
+    pub coordinator_id: String,
+    pub swarm_dir: PathBuf,
+}
+
+pub(crate) fn is_safe_swarm_id(id: &str) -> bool {
+    (1..=96).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn antigravity_brain_roots(home: &FsPath) -> [PathBuf; 2] {
+    [
+        home.join(".gemini/antigravity/brain"),
+        home.join(".gemini/antigravity-cli/brain"),
+    ]
+}
+
+fn regular_file_meta(path: &FsPath) -> Option<std::fs::Metadata> {
+    std::fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_file())
+}
+
+fn read_bounded_json<T: serde::de::DeserializeOwned>(path: &FsPath, max_bytes: u64) -> Option<T> {
+    use std::io::Read as _;
+    let meta = regular_file_meta(path)?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    serde_json::from_slice(&buf).ok()
+}
+
+fn swarm_dir_freshness(swarm_dir: &FsPath) -> Option<std::time::SystemTime> {
+    let board = regular_file_meta(&swarm_dir.join("board.jsonl"));
+    let members = regular_file_meta(&swarm_dir.join("members.json"));
+    let meta = regular_file_meta(&swarm_dir.join("swarm.json"));
+    if board.is_none() && members.is_none() && meta.is_none() {
+        return None;
+    }
+    let primary = [board.as_ref(), members.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.modified().ok())
+        .max();
+    Some(
+        primary
+            .or_else(|| meta.as_ref().and_then(|m| m.modified().ok()))
+            .unwrap_or(std::time::UNIX_EPOCH),
+    )
+}
+
+pub(crate) fn resolve_antigravity_swarm_dir(home: &FsPath, id: &str) -> Option<ResolvedSwarmDir> {
+    if !is_safe_swarm_id(id) {
+        return None;
+    }
+    let roots = antigravity_brain_roots(home);
+    let mut direct: Option<(std::time::SystemTime, ResolvedSwarmDir)> = None;
+    for brain_root in &roots {
+        if !std::fs::symlink_metadata(brain_root).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let coord_dir = brain_root.join(id);
+        if !std::fs::symlink_metadata(&coord_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let swarm_dir = coord_dir.join(".system_generated/swarm");
+        let Some(mtime) = swarm_dir_freshness(&swarm_dir) else {
+            continue;
+        };
+        let candidate = ResolvedSwarmDir {
+            brain_root: brain_root.clone(),
+            coordinator_id: id.to_owned(),
+            swarm_dir,
+        };
+        if direct.as_ref().is_none_or(|(best_mt, _)| mtime > *best_mt) {
+            direct = Some((mtime, candidate));
+        }
+    }
+    if let Some((_, found)) = direct {
+        return Some(found);
+    }
+
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf, String, PathBuf)> = Vec::new();
+    for brain_root in roots {
+        if !std::fs::symlink_metadata(&brain_root).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&brain_root) else {
+            continue;
+        };
+        let mut per_root: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(coord_id) = file_name.to_str().filter(|s| is_safe_swarm_id(s)) else {
+                continue;
+            };
+            let swarm_dir = entry.path().join(".system_generated/swarm");
+            let Some(members_meta) = regular_file_meta(&swarm_dir.join("members.json")) else {
+                continue;
+            };
+            let board_mt = regular_file_meta(&swarm_dir.join("board.jsonl")).and_then(|m| m.modified().ok());
+            let dir_mt = entry.metadata().ok().and_then(|m| m.modified().ok());
+            let mtime = [members_meta.modified().ok(), board_mt, dir_mt]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(std::time::UNIX_EPOCH);
+            per_root.push((mtime, coord_id.to_owned(), swarm_dir));
+        }
+        per_root.sort_by_key(|a| std::cmp::Reverse(a.0));
+        per_root.truncate(SWARM_REVERSE_SCAN_LIMIT);
+        for (mtime, coord_id, swarm_dir) in per_root {
+            candidates.push((mtime, brain_root.clone(), coord_id, swarm_dir));
+        }
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, brain_root, coordinator_id, swarm_dir) in candidates {
+        if let Some(members_file) = read_bounded_json::<RawSwarmMembersFile>(&swarm_dir.join("members.json"), 2 * 1024 * 1024)
+            && members_file
+                .members
+                .values()
+                .any(|m| m.conversation_id.as_deref().map(str::trim) == Some(id))
+        {
+            return Some(ResolvedSwarmDir { brain_root, coordinator_id, swarm_dir });
+        }
+        if let Some(meta) = read_bounded_json::<RawSwarmMeta>(&swarm_dir.join("swarm.json"), 256 * 1024)
+            && meta.swarm_id.as_deref().map(str::trim) == Some(id)
+        {
+            return Some(ResolvedSwarmDir { brain_root, coordinator_id, swarm_dir });
+        }
+    }
+    None
+}
+
+fn is_swarm_mention_byte(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+}
+
+pub(crate) fn extract_board_mentions(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let boundary_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && is_swarm_mention_byte(bytes[end]) {
+                end += 1;
+            }
+            let len = end - start;
+            if boundary_ok && (1..=32).contains(&len) {
+                let tok = &text[start..end];
+                if seen.insert(tok) {
+                    out.push(tok.to_owned());
+                }
+            }
+            i = end.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct AllMentionTracker {
+    primary: Option<(u64, String)>,
+    secondary: Option<(u64, String)>,
+}
+
+impl AllMentionTracker {
+    fn observe(&mut self, seq: u64, agent: &str) {
+        match &mut self.primary {
+            None => self.primary = Some((seq, agent.to_owned())),
+            Some((p_seq, p_agent)) if p_agent == agent => {
+                if seq > *p_seq {
+                    *p_seq = seq;
+                }
+            }
+            Some((p_seq, p_agent)) if seq >= *p_seq => {
+                self.secondary = Some((*p_seq, p_agent.clone()));
+                *p_seq = seq;
+                p_agent.clear();
+                p_agent.push_str(agent);
+            }
+            Some(_) => {
+                if self.secondary.as_ref().is_none_or(|(s_seq, _)| seq > *s_seq) {
+                    self.secondary = Some((seq, agent.to_owned()));
+                }
+            }
+        }
+    }
+
+    fn latest_not_by(&self, agent: &str) -> Option<u64> {
+        if let Some((seq, a)) = &self.primary
+            && a != agent
+        {
+            return Some(*seq);
+        }
+        self.secondary.as_ref().filter(|(_, a)| a != agent).map(|(seq, _)| *seq)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PreviewImage { src: String }
+
+type Preview = (&'static str, Vec<u8>);
+
+/// The desktop sends a JSON body so local filenames never appear in request URLs.
+pub async fn preview_image(State(state): App, Json(req): Json<PreviewImage>) -> Response {
+    preview_response(move || {
+        let folders = state.harness.list_threads().into_iter().filter_map(|t| t.cwd);
+        read_preview(&req.src, folders)
+    }).await
+}
+
+async fn preview_response(load: impl FnOnce() -> Option<Preview> + Send + 'static) -> Response {
+    match tokio::task::spawn_blocking(load).await.ok().flatten() {
+        Some((mime, bytes)) => ([
+            (header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"), (header::HeaderName::from_static("cross-origin-resource-policy"), "same-origin"),
+        ], bytes).into_response(),
+        None => err_json(StatusCode::NOT_FOUND, "image_unavailable"),
+    }
+}
+
+/// Remote previews use the paired attachment transport. Resolve a digest only from
+/// an assistant message the device can still read, never from a device-supplied path.
+fn shared_preview(harness: &harness::HarnessManager, id: &str) -> Option<Preview> {
+    let mut fields = id.strip_prefix("preview1.")?.splitn(3, '.');
+    let digest = fields.next()?;
+    let source = fields.next()?;
+    let chat = fields.next()?;
+    if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) || !harness::valid_resume_id(chat) { return None; }
+    let (items, cwd) = if source == "live" {
+        let snap = harness.get_snapshot(chat)?;
+        if !snap.thread.remote_shared { return None; }
+        (snap.items, snap.thread.cwd)
+    } else {
+        let provider = match source {
+            "codex" => Provider::Codex, "claude" => Provider::Claude, "antigravity" => Provider::Antigravity,
+            _ => return None,
+        };
+        let detail = detail_under_id(provider_kind(provider), chat)?;
+        let transcript = project_transcript(detail, |p, id| harness.may_resume(p, id)).ok()?;
+        (transcript.items, transcript.cwd)
+    };
+    let src = assistant_image(&items, digest)?;
+    read_preview(src, cwd)
+}
+
+fn assistant_image<'a>(items: &'a [ChatItem], digest: &str) -> Option<&'a str> {
+    use sha2::{Digest, Sha256};
+    for item in items.iter().rev().filter(|i| i.role == ChatRole::Assistant && i.kind == ChatItemKind::Message) {
+        for image in item.text.split("![").skip(1) {
+            let Some((_, raw)) = image.split_once("](") else { continue };
+            let raw = raw.trim_start();
+            let src = if let Some(quoted) = raw.strip_prefix('<') {
+                quoted.split_once('>').map(|p| p.0)
+            } else {
+                raw.split_once(')').map(|p| p.0.split_whitespace().next().unwrap_or_default())
+            };
+            if let Some(src) = src && src.len() <= 4096 && format!("{:x}", Sha256::digest(src.as_bytes())) == digest {
+                return Some(src);
+            }
+        }
+    }
+    None
+}
+
+fn read_preview(src: &str, folders: impl IntoIterator<Item = String>) -> Option<Preview> {
+    let src = src.strip_prefix("file://").unwrap_or(src);
+    if src.len() > 4096 || !src.starts_with('/') || src.starts_with("//") { return None; }
+    let decoded = percent_encoding::percent_decode_str(src).decode_utf8().ok()?;
+    if decoded.contains('\\') || decoded.chars().any(char::is_control)
+        || decoded.split('/').any(|part| matches!(part, "." | "..")) { return None; }
+    let path = FsPath::new(decoded.as_ref());
+    let home = dirs::home_dir()?;
+    let built_in = [std::env::temp_dir(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp"),
+        home.join(".codex/visualizations"), home.join(".codex/generated_images"), home.join(".gemini/antigravity/brain")];
+    let projects = folders.into_iter().map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.components().count() >= 3 && !home.starts_with(p));
+    let mut roots = built_in.into_iter().chain(projects);
+    let root = roots.find(|root| path.starts_with(root))?;
+    let relative = path.strip_prefix(&root).ok()?;
+    if relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        || relative.starts_with("nocap-attachments") { return None; }
+    let mime = if path.extension()?.eq_ignore_ascii_case("gif") { "image/gif" } else { swarm_screenshot_mime(path)? };
+    read_raster(&root, relative, mime)
+}
+
+#[cfg(unix)]
+fn read_raster(root: &FsPath, relative: &FsPath, mime: &'static str) -> Option<Preview> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    // Resolve the trusted root once (/tmp is a symlink on macOS), then walk relative
+    // to open directories. Reject symlinks and non-regular files even during a rename.
+    let flags = OFlags::CLOEXEC | OFlags::RDONLY;
+    let mut fd = open(root, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    let mut parts = relative.components().peekable();
+    while let Some(std::path::Component::Normal(part)) = parts.next() {
+        let mode = if parts.peek().is_some() { OFlags::DIRECTORY } else { OFlags::NONBLOCK };
+        fd = openat(&fd, part, flags | OFlags::NOFOLLOW | mode, Mode::empty()).ok()?;
+    }
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != rustix::process::geteuid().as_raw() || meta.nlink() != 1
+        || meta.len() > MAX_SWARM_SCREENSHOT_BYTES { return None; }
+    let mut bytes = Vec::new();
+    file.take(MAX_SWARM_SCREENSHOT_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MAX_SWARM_SCREENSHOT_BYTES && desktop_harness::matches_magic_bytes(mime, &bytes))
+        .then_some((mime, bytes))
+}
+
+#[cfg(not(unix))]
+fn read_raster(_: &FsPath, _: &FsPath, _: &'static str) -> Option<Preview> { None }
+
+fn swarm_screenshot_mime(path: &FsPath) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("png") {
+        Some("image/png")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("image/jpeg")
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn encode_swarm_query_value(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn resolve_member_brain_dir(home: &FsPath, primary_brain_root: &FsPath, member_cid: &str) -> Option<(PathBuf, PathBuf)> {
+    if !is_safe_swarm_id(member_cid) {
+        return None;
+    }
+    let alt_roots = antigravity_brain_roots(home);
+    let mut ordered: Vec<&FsPath> = vec![primary_brain_root];
+    for r in &alt_roots {
+        if r.as_path() != primary_brain_root {
+            ordered.push(r.as_path());
+        }
+    }
+    for root in ordered {
+        let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+            continue;
+        };
+        if !root_meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(root_canon) = root.canonicalize() else {
+            continue;
+        };
+        let member_dir = root.join(member_cid);
+        let Ok(meta) = std::fs::symlink_metadata(&member_dir) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        let member_canon = member_dir.canonicalize().ok()?;
+        if !member_canon.starts_with(&root_canon) || member_canon == root_canon {
+            return None;
+        }
+        return Some((member_dir, member_canon));
+    }
+    None
+}
+
+fn validate_clean_rel_image_path(rel_raw: &str) -> Option<(&'static str, Vec<&str>)> {
+    if rel_raw.is_empty()
+        || rel_raw.len() > 512
+        || rel_raw.starts_with(['/', '\\', '~'])
+        || rel_raw.contains('\\')
+        || rel_raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let segments: Vec<&str> = rel_raw.split('/').collect();
+    if segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return None;
+    }
+    if !FsPath::new(rel_raw)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let mime = swarm_screenshot_mime(FsPath::new(rel_raw))?;
+    Some((mime, segments))
+}
+
+fn verify_member_screenshot_file(
+    member_dir: &FsPath,
+    member_canon: &FsPath,
+    segments: &[&str],
+) -> Result<PathBuf, StatusCode> {
+    let mut cur = member_dir.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur).map_err(|_| StatusCode::NOT_FOUND)?;
+        if meta.file_type().is_symlink() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if idx + 1 < segments.len() {
+            if !meta.file_type().is_dir() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+        } else if !meta.file_type().is_file() {
+            return Err(StatusCode::NOT_FOUND);
+        } else if meta.len() > MAX_SWARM_SCREENSHOT_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+    let file_canon = cur.canonicalize().map_err(|_| StatusCode::NOT_FOUND)?;
+    if !file_canon.starts_with(member_canon) || file_canon == *member_canon {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(file_canon)
+}
+
+struct BoardPostContext<'a> {
+    home: &'a FsPath,
+    primary_brain_root: &'a FsPath,
+    swarm_id: &'a str,
+    member_cid: &'a str,
+    seq: u64,
+    agent: &'a str,
+    time: Option<&'a String>,
+}
+
+fn parse_board_screenshot_line(ctx: &BoardPostContext<'_>, line: &str) -> Option<SwarmScreenshotView> {
+    let rest = line.trim().strip_prefix("Screenshot:")?;
+    let (raw_path, raw_caption) = match rest.split_once('|') {
+        Some((p, c)) => (p.trim(), c.trim()),
+        None => (rest.trim(), ""),
+    };
+    if raw_path.is_empty() || raw_path.contains('\\') || raw_path.chars().any(char::is_control) {
+        return None;
+    }
+    let candidate = FsPath::new(raw_path);
+    if !candidate.is_absolute() {
+        return None;
+    }
+    swarm_screenshot_mime(candidate)?;
+    let meta = std::fs::symlink_metadata(candidate).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_SWARM_SCREENSHOT_BYTES {
+        return None;
+    }
+    let (member_dir, member_canon) = resolve_member_brain_dir(ctx.home, ctx.primary_brain_root, ctx.member_cid)?;
+    let rel_candidate = candidate
+        .strip_prefix(&member_dir)
+        .or_else(|_| candidate.strip_prefix(&member_canon))
+        .ok()?;
+    let mut segments: Vec<&str> = Vec::new();
+    for comp in rel_candidate.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() || s == "." || s == ".." {
+                    return None;
+                }
+                segments.push(s);
+            }
+            _ => return None,
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let file_canon = verify_member_screenshot_file(&member_dir, &member_canon, &segments).ok()?;
+    let canon_rel = file_canon.strip_prefix(&member_canon).ok()?;
+    let mut canon_segments: Vec<&str> = Vec::with_capacity(segments.len());
+    for comp in canon_rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return None;
+        };
+        canon_segments.push(seg.to_str()?);
+    }
+    if canon_segments.is_empty() {
+        return None;
+    }
+    let rel_str = canon_segments.join("/");
+    let encoded_rel = encode_swarm_query_value(&rel_str);
+    let url = format!(
+        "/api/sessions/antigravity/{}/swarm/screenshot?member={}&path={encoded_rel}",
+        ctx.swarm_id, ctx.member_cid
+    );
+    Some(SwarmScreenshotView {
+        seq: ctx.seq,
+        agent: ctx.agent.to_owned(),
+        time: ctx.time.cloned(),
+        caption: raw_caption.to_owned(),
+        url,
+    })
+}
+
+fn is_member_transcript_working(
+    home: &FsPath,
+    primary_brain_root: &FsPath,
+    member_cid: &str,
+    now: std::time::SystemTime,
+) -> bool {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const TAIL_CAP: u64 = 64 * 1024;
+    let Some((member_dir, _)) = resolve_member_brain_dir(home, primary_brain_root, member_cid) else {
+        return false;
+    };
+    let transcript_path = member_dir.join(".system_generated/logs/transcript.jsonl");
+    let Some(meta) = regular_file_meta(&transcript_path) else {
+        return false;
+    };
+    let mtime = meta.modified().ok();
+    let age = mtime.map(|mt| now.duration_since(mt).unwrap_or(Duration::ZERO));
+    if age.is_some_and(|d| d <= Duration::from_secs(SWARM_TRANSCRIPT_RECENT_SECS)) {
+        return true;
+    }
+    let len = meta.len();
+    if len == 0 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(&transcript_path) else {
+        return false;
+    };
+    let start = len.saturating_sub(TAIL_CAP);
+    let skip_partial_first_line = if start > 0 {
+        if file.seek(SeekFrom::Start(start - 1)).is_err() {
+            return false;
+        }
+        let mut prev = [0u8; 1];
+        if file.read_exact(&mut prev).is_err() {
+            return false;
+        }
+        prev[0] != b'\n'
+    } else {
+        false
+    };
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    if file.take(len - start).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    if skip_partial_first_line {
+        let _ = lines.next();
+    }
+    let parsed_lines: Vec<Value> = lines
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    let Some(last) = parsed_lines.last() else {
+        return false;
+    };
+    if last.get("status").and_then(Value::as_str).is_some_and(|st| {
+        st.eq_ignore_ascii_case("ACTIVE")
+            || st.eq_ignore_ascii_case("RUNNING")
+            || st.eq_ignore_ascii_case("IN_PROGRESS")
+    }) {
+        return true;
+    }
+    let now_utc = chrono::DateTime::<chrono::Utc>::from(now);
+    for obj in parsed_lines.iter().rev() {
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "ERROR_MESSAGE" {
+            return false;
+        }
+        if kind == "PLANNER_RESPONSE" {
+            let has_tool_calls = obj
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if !has_tool_calls {
+                return false;
+            }
+            let row_fresh = obj
+                .get("timestamp")
+                .or_else(|| obj.get("created_at"))
+                .and_then(Value::as_str)
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .is_some_and(|dt| {
+                    (now_utc - dt.with_timezone(&chrono::Utc)).num_seconds()
+                        <= SWARM_TRANSCRIPT_TOOL_SECS as i64
+                });
+            let mtime_fresh = age.is_some_and(|d| d <= Duration::from_secs(SWARM_TRANSCRIPT_TOOL_SECS));
+            return row_fresh || mtime_fresh;
+        }
+    }
+    false
+}
+
+pub(crate) fn load_antigravity_swarm_under(home: &FsPath, id: &str) -> SwarmSnapshot {
+    load_antigravity_swarm_under_at(home, id, std::time::SystemTime::now())
+}
+
+pub(crate) fn load_antigravity_swarm_under_at(
+    home: &FsPath,
+    id: &str,
+    now: std::time::SystemTime,
+) -> SwarmSnapshot {
+    use std::io::BufRead as _;
+    let Some(resolved) = resolve_antigravity_swarm_dir(home, id) else {
+        return SwarmSnapshot::default();
+    };
+    let swarm_meta = read_bounded_json::<RawSwarmMeta>(&resolved.swarm_dir.join("swarm.json"), 256 * 1024)
+        .unwrap_or_default();
+    let resolved_swarm_id = swarm_meta
+        .swarm_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_safe_swarm_id(s))
+        .unwrap_or(&resolved.coordinator_id)
+        .to_owned();
+    let backend = nonempty_opt(swarm_meta.backend);
+    let created_at = nonempty_opt(swarm_meta.created_at);
+    let plan = read_bounded_json::<SwarmPlanView>(&resolved.swarm_dir.join("plan.json"), 1024 * 1024);
+    let members_file =
+        read_bounded_json::<RawSwarmMembersFile>(&resolved.swarm_dir.join("members.json"), 2 * 1024 * 1024)
+            .unwrap_or_default();
+    let title = nonempty_opt(members_file.title).or_else(|| nonempty_opt(swarm_meta.title));
+
+    let member_cid_by_name: HashMap<String, String> = members_file
+        .members
+        .iter()
+        .filter_map(|(name, m)| {
+            let cid = m.conversation_id.as_deref().map(str::trim).filter(|s| is_safe_swarm_id(s))?;
+            Some((name.clone(), cid.to_owned()))
+        })
+        .collect();
+
+    let mut head: u64 = 0;
+    let mut board_window: VecDeque<SwarmBoardPostView> = VecDeque::new();
+    let mut screenshots: VecDeque<SwarmScreenshotView> = VecDeque::new();
+    let mut last_post_by_agent: HashMap<String, (u64, Option<String>)> = HashMap::new();
+    let mut latest_direct_mention: HashMap<String, u64> = HashMap::new();
+    let mut all_mentions = AllMentionTracker::default();
+
+    let board_path = resolved.swarm_dir.join("board.jsonl");
+    if regular_file_meta(&board_path).is_some()
+        && let Ok(file) = std::fs::File::open(&board_path)
+    {
+        let mut reader = std::io::BufReader::new(file);
+        let mut raw_buf = Vec::new();
+        while reader.read_until(b'\n', &mut raw_buf).is_ok_and(|n| n > 0) {
+            let line = String::from_utf8_lossy(&raw_buf);
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && let Ok(raw_post) = serde_json::from_str::<RawSwarmBoardLine>(trimmed)
+            {
+                let agent = raw_post.agent.trim().to_owned();
+                if !agent.is_empty() {
+                    let time = nonempty_opt(raw_post.time);
+                    let kind = nonempty_opt(raw_post.kind);
+                    head = head.max(raw_post.seq);
+                    if last_post_by_agent
+                        .get(&agent)
+                        .is_none_or(|(prev_seq, _)| raw_post.seq >= *prev_seq)
+                    {
+                        last_post_by_agent.insert(agent.clone(), (raw_post.seq, time.clone()));
+                    }
+                    let mentions = extract_board_mentions(&raw_post.text);
+                    for tok in &mentions {
+                        if tok == "all" {
+                            all_mentions.observe(raw_post.seq, &agent);
+                        } else if tok != &agent {
+                            latest_direct_mention
+                                .entry(tok.clone())
+                                .and_modify(|s| *s = (*s).max(raw_post.seq))
+                                .or_insert(raw_post.seq);
+                        }
+                    }
+                    let screenshot_member_cid = member_cid_by_name
+                        .get(&agent)
+                        .map(String::as_str)
+                        .or_else(|| (agent == "coordinator").then_some(resolved.coordinator_id.as_str()));
+                    if let Some(member_cid) = screenshot_member_cid
+                        && raw_post.text.contains("Screenshot:")
+                    {
+                        let ctx = BoardPostContext {
+                            home,
+                            primary_brain_root: &resolved.brain_root,
+                            swarm_id: &resolved_swarm_id,
+                            member_cid,
+                            seq: raw_post.seq,
+                            agent: &agent,
+                            time: time.as_ref(),
+                        };
+                        for text_line in raw_post.text.lines() {
+                            if let Some(shot) = parse_board_screenshot_line(&ctx, text_line) {
+                                if screenshots.len() >= SWARM_MAX_SCREENSHOTS {
+                                    screenshots.pop_front();
+                                }
+                                screenshots.push_back(shot);
+                            }
+                        }
+                    }
+                    if board_window.len() >= SWARM_BOARD_MAX_POSTS {
+                        board_window.pop_front();
+                    }
+                    board_window.push_back(SwarmBoardPostView {
+                        seq: raw_post.seq,
+                        agent,
+                        text: clip(raw_post.text, SWARM_BOARD_POST_MAX_CHARS),
+                        time,
+                        kind,
+                        mentions,
+                    });
+                }
+            }
+            raw_buf.clear();
+        }
+    }
+
+    let mut members: Vec<SwarmMemberView> = members_file
+        .members
+        .into_iter()
+        .map(|(name, raw_m)| {
+            let conversation_id = nonempty_opt(raw_m.conversation_id);
+            let role = nonempty_opt(raw_m.role).unwrap_or_else(|| {
+                if name == "coordinator" {
+                    "coordinator".into()
+                } else {
+                    "worker".into()
+                }
+            });
+            let model = raw_m
+                .applied_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
+                .or_else(|| raw_m.model.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_owned);
+            let workspace_mode = nonempty_opt(raw_m.workspace_mode);
+            let (last_post_seq, last_post_time) = last_post_by_agent
+                .get(&name)
+                .cloned()
+                .map_or((None, None), |(s, t)| (Some(s), t));
+            let task = plan
+                .as_ref()
+                .and_then(|p| p.tasks.get(&name))
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let state = if raw_m.killed {
+                "killed".to_owned()
+            } else {
+                let transcript_working = conversation_id
+                    .as_deref()
+                    .filter(|cid| is_safe_swarm_id(cid))
+                    .is_some_and(|cid| is_member_transcript_working(home, &resolved.brain_root, cid, now));
+                let unread_mention = raw_m.last_read_seq < head
+                    && (latest_direct_mention
+                        .get(&name)
+                        .is_some_and(|&seq| seq > raw_m.last_read_seq)
+                        || all_mentions
+                            .latest_not_by(&name)
+                            .is_some_and(|seq| seq > raw_m.last_read_seq));
+                if transcript_working || unread_mention {
+                    "working".to_owned()
+                } else if raw_m
+                    .desired_state
+                    .as_deref()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("STOPPED"))
+                {
+                    "stopped".to_owned()
+                } else {
+                    "waiting".to_owned()
+                }
+            };
+            SwarmMemberView {
+                name,
+                conversation_id,
+                role,
+                model,
+                workspace_mode,
+                state,
+                killed: raw_m.killed,
+                last_read_seq: raw_m.last_read_seq,
+                wait_since: raw_m.wait_since,
+                last_post_seq,
+                last_post_time,
+                task,
+            }
+        })
+        .collect();
+
+    members.sort_by(|a, b| {
+        let a_coord = a.role.eq_ignore_ascii_case("coordinator");
+        let b_coord = b.role.eq_ignore_ascii_case("coordinator");
+        b_coord.cmp(&a_coord).then_with(|| a.name.cmp(&b.name))
+    });
+
+    SwarmSnapshot {
+        available: true,
+        swarm_id: Some(resolved_swarm_id),
+        title,
+        backend,
+        created_at,
+        head,
+        plan,
+        members,
+        board: Vec::from(board_window),
+        screenshots: Vec::from(screenshots),
+    }
+}
+
+pub(crate) fn serve_antigravity_swarm_screenshot_under(
+    home: &FsPath,
+    provider: &str,
+    id: &str,
+    q: &SwarmScreenshotQuery,
+) -> Response {
+    use std::io::Read as _;
+    if !provider.eq_ignore_ascii_case("antigravity") {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_provider");
+    }
+    if !is_safe_swarm_id(id) || !is_safe_swarm_id(&q.member) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_id");
+    }
+    let Some((mime, segments)) = validate_clean_rel_image_path(&q.path) else {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_path");
+    };
+    let Some(resolved) = resolve_antigravity_swarm_dir(home, id) else {
+        return err_json(StatusCode::NOT_FOUND, "swarm_not_found");
+    };
+    let members_file =
+        read_bounded_json::<RawSwarmMembersFile>(&resolved.swarm_dir.join("members.json"), 2 * 1024 * 1024)
+            .unwrap_or_default();
+    let is_member = q.member == resolved.coordinator_id
+        || members_file
+            .members
+            .values()
+            .any(|m| m.conversation_id.as_deref().map(str::trim) == Some(q.member.as_str()));
+    if !is_member {
+        return err_json(StatusCode::FORBIDDEN, "member_not_in_swarm");
+    }
+    let Some((member_dir, member_canon)) = resolve_member_brain_dir(home, &resolved.brain_root, &q.member) else {
+        let is_link = std::fs::symlink_metadata(resolved.brain_root.join(&q.member))
+            .is_ok_and(|m| m.file_type().is_symlink());
+        return err_json(
+            if is_link { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND },
+            "member_dir_unavailable",
+        );
+    };
+    let file_canon = match verify_member_screenshot_file(&member_dir, &member_canon, &segments) {
+        Ok(p) => p,
+        Err(status) => return err_json(status, "screenshot_unavailable"),
+    };
+    let Ok(file) = std::fs::File::open(&file_canon) else {
+        return err_json(StatusCode::NOT_FOUND, "screenshot_not_found");
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return err_json(StatusCode::NOT_FOUND, "screenshot_not_found");
+    };
+    if !fmeta.is_file() {
+        return err_json(StatusCode::FORBIDDEN, "screenshot_not_regular_file");
+    }
+    if fmeta.len() > MAX_SWARM_SCREENSHOT_BYTES {
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "screenshot_too_large");
+    }
+    let mut bytes = Vec::with_capacity(fmeta.len() as usize);
+    if file
+        .take(MAX_SWARM_SCREENSHOT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "screenshot_read_failed");
+    }
+    if bytes.len() as u64 > MAX_SWARM_SCREENSHOT_BYTES {
+        return err_json(StatusCode::PAYLOAD_TOO_LARGE, "screenshot_too_large");
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, max-age=60"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+pub async fn get_session_swarm(Path((provider, id)): Path<(String, String)>) -> impl IntoResponse {
+    if !provider.eq_ignore_ascii_case("antigravity") || !is_safe_swarm_id(&id) {
+        return Json(SwarmSnapshot::default());
+    }
+    let Some(home) = dirs::home_dir() else {
+        return Json(SwarmSnapshot::default());
+    };
+    let snap = tokio::task::spawn_blocking(move || load_antigravity_swarm_under(&home, &id))
+        .await
+        .unwrap_or_default();
+    Json(snap)
+}
+
+pub async fn get_session_swarm_screenshot(
+    Path((provider, id)): Path<(String, String)>,
+    Query(q): Query<SwarmScreenshotQuery>,
+) -> Response {
+    if !provider.eq_ignore_ascii_case("antigravity") {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_provider");
+    }
+    if !is_safe_swarm_id(&id) || !is_safe_swarm_id(&q.member) {
+        return err_json(StatusCode::BAD_REQUEST, "invalid_id");
+    }
+    let Some(home) = dirs::home_dir() else {
+        return err_json(StatusCode::NOT_FOUND, "swarm_not_found");
+    };
+    tokio::task::spawn_blocking(move || serve_antigravity_swarm_screenshot_under(&home, &provider, &id, &q))
+        .await
+        .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "screenshot_read_failed"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2733,6 +4457,45 @@ mod tests {
         balanced_recent_sessions(&candidates, may_resume).into_iter().cloned().collect()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn markdown_preview_is_bounded_to_real_rasters_and_shared_assistant_messages() {
+        use sha2::{Digest, Sha256};
+        let dir = temp_dir();
+        let image = dir.join("화면 보기.png");
+        let png = b"\x89PNG\r\n\x1a\n";
+        std::fs::write(&image, png).unwrap();
+        let src = image.to_str().unwrap().replace(' ', "%20");
+        let load = |path: &str| read_preview(path, None);
+        assert_eq!(load(&src), Some(("image/png", png.to_vec())));
+        assert!(load(&format!("file://{src}")).is_some());
+        for name in ["bad.png", "bad.svg", ".private.png"] {
+            let file = dir.join(name);
+            std::fs::write(&file, if name == "bad.png" { &b"not an image"[..] } else { png }).unwrap();
+            assert!(load(file.to_str().unwrap()).is_none());
+        }
+        let link = dir.join("link.png");
+        std::os::unix::fs::symlink(&image, &link).unwrap();
+        assert!(load(link.to_str().unwrap()).is_none());
+        assert!(load(&src.replace("/화면", "/%2e%2e/화면")).is_none());
+        assert!(load("file://host/tmp/test.png").is_none());
+        let mut snap = search_thread("preview", true, &format!("![사진]({src})"));
+        let digest = format!("{:x}", Sha256::digest(src.as_bytes()));
+        assert!(assistant_image(&snap.items, &digest).is_none());
+        snap.items[0].role = ChatRole::Assistant;
+        assert_eq!(assistant_image(&snap.items, &digest), Some(src.as_str()));
+        assert!(assistant_image(&snap.items, "other").is_none());
+        let path = dir.join("snapshots.json");
+        let key = format!("preview1.{digest}.live.live-preview");
+        for shared in [true, false] {
+            snap.thread.remote_shared = shared;
+            std::fs::write(&path, serde_json::to_vec(&json!({"version":1, "threads":[snap]})).unwrap()).unwrap();
+            let m = harness::HarnessManager::with_binaries("none", "none", "none").with_persistence(&path);
+            assert_eq!(shared_preview(&m.remote_only(), &key).is_some(), shared);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn search_thread(id: &str, shared: bool, prompt: &str) -> ThreadSnapshot {
         let provider = Provider::Claude;
         let thread = HarnessThreadSummary {
@@ -2741,7 +4504,8 @@ mod tests {
             settings: ProviderSettings::default_for(provider), pending_approval_count: 0, epoch: "fixture".into(),
             last_seq: 0, last_completed_seq: None, updated_at: "2026-01-01T00:00:00Z".into(),
             model: None, last_error: None, remote_shared: shared, api_credit_route: None, parent_thread_id: None,
-            interrupted_reason: None, cli_sessions: vec![],
+            interrupted_reason: None, native_synced_at: None, native_synced_message_count: None,
+            detached_from_native: false, cli_sessions: vec![],
         };
         let transcript = detail(session(id, Some(id), models::ProviderKind::Claude), vec![message("user", prompt)]);
         ThreadSnapshot {
@@ -2752,7 +4516,10 @@ mod tests {
 
     const LEFT_CODEX: &str = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001";
     fn cli_session(provider: Provider, id: &str) -> CliSession {
-        CliSession { provider, native_resume_id: Some(id.into()), settings: ProviderSettings::default_for(provider), model: None, seen_item_id: None }
+        CliSession {
+            provider, native_resume_id: Some(id.into()), settings: ProviderSettings::default_for(provider),
+            model: None, seen_item_id: None, last_seen_at: None, last_seen_message_count: None, detached: false,
+        }
     }
     fn manager_with(dir: &FsPath, threads: &[ThreadSnapshot]) -> harness::HarnessManager {
         let path = dir.join("threads.json");
@@ -2764,7 +4531,7 @@ mod tests {
     async fn search_lists_a_chat_that_changed_cli_once_under_the_one_it_uses_now() {
         type Hit = (String, Provider, String, Option<(Provider, String)>);
         async fn search(manager: &harness::HarnessManager, home: &FsPath, remote_only: bool, q: &str, provider: Option<Provider>) -> Vec<Hit> {
-            let (query, home) = (RemoteSessionSearchQuery { q: q.into(), provider, limit: Some(10) }, home.to_owned());
+            let (query, home) = (RemoteSessionSearchQuery { scope: SessionSearchScope::All, q: q.into(), provider, limit: Some(10) }, home.to_owned());
             let reply = search_with_disk(manager, query, remote_only, false, move |q, opts| {
                 crate::sessions::search_fixture_sessions(&home, q, opts)
             }).await;
@@ -2854,6 +4621,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detached_past_session_reappears_in_recents_and_search() {
+        use models::ProviderKind::{Claude, Codex};
+        let dir = temp_dir();
+        let codex_dir = dir.join(".codex/sessions");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let rows = [
+            json!({"type":"session_meta", "payload":{"id":LEFT_CODEX}}),
+            json!({"type":"event_msg", "payload":{"type":"user_message", "message":"detached beacon phrase"}}),
+        ];
+        std::fs::write(codex_dir.join("rollout-detached.jsonl"), rows.map(|r| r.to_string()).join("\n")).unwrap();
+
+        let mut moved = search_thread("claude-1", true, "other prompt");
+        let mut left = cli_session(Provider::Codex, LEFT_CODEX);
+        left.native_resume_id = None;
+        left.detached = true;
+        moved.thread.cli_sessions = vec![left];
+        let manager = manager_with(&dir, &[moved]);
+        let bridge = AppRemoteBridge {
+            state: Weak::new(), harness: manager.remote_only(), auth: remote::RemoteAuthStore::new(), recent: Arc::default(),
+            attachments: dir.clone(), staged_uploads: Arc::default(),
+        };
+        let on_disk = [session("claude-1", Some("claude-1"), Claude), session("rollout-detached", Some(LEFT_CODEX), Codex)];
+        *bridge.recent.0.lock().await = Some((
+            Instant::now() + Duration::from_secs(60), Arc::new(on_disk.into_iter().filter_map(project_recent_session).collect()),
+        ));
+        let ids = bridge.recent_sessions().await.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(ids, ["claude-1", "rollout-detached"]);
+
+        let home = dir.clone();
+        let hits = search_with_disk(
+            &manager, RemoteSessionSearchQuery { scope: SessionSearchScope::All, q: "detached beacon".into(), provider: None, limit: Some(10) }, false, false,
+            move |q, opts| crate::sessions::search_fixture_sessions(&home, q, opts),
+        ).await.hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].kind, "session");
+        assert_eq!(hits[0].provider, Provider::Codex);
+        assert_eq!(hits[0].session_id.as_deref(), Some("rollout-detached"));
+        manager.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn an_unchanged_thread_list_is_answered_without_a_body() {
         use axum::{body::{Body, Bytes, to_bytes}, extract::Request, middleware, routing};
         async fn dispatch<S: axum::ServiceExt<Request>>(mut r: S, req: Request) -> S::Response
@@ -2902,7 +4711,7 @@ mod tests {
         for disk_wins in [false, true] {
             if disk_wins { a.items.clear(); }
             let manager = manager_with(&root, &[a.clone(), b.clone(), best.clone()]);
-            let query = RemoteSessionSearchQuery { q: "review".into(), provider: None, limit: Some(2) };
+            let query = RemoteSessionSearchQuery { scope: SessionSearchScope::All, q: "review".into(), provider: None, limit: Some(2) };
             let reply = search_with_disk(&manager, query, true, false, move |_, _| {
                 let hit = |id: &str, provider, day, score| {
                     let mut summary = session(id, Some(id), provider);
@@ -2927,7 +4736,7 @@ mod tests {
         let root = temp_dir();
         let manager = manager_with(&root, &[search_thread("hidden", true, "private"), search_thread("shown", true, "public")]);
         let desktop = manager.clone();
-        let query = RemoteSessionSearchQuery { q: "Fixture thread".into(), provider: None, limit: Some(1) };
+        let query = RemoteSessionSearchQuery { scope: SessionSearchScope::All, q: "Fixture thread".into(), provider: None, limit: Some(1) };
         let reply = search_with_disk(&manager, query, true, false, move |_, _| {
             desktop.set_remote_shared("live-hidden", false).unwrap();
             Vec::new()
@@ -2965,7 +4774,7 @@ mod tests {
         assert_eq!(manager.list_threads().len(), 62);
         assert_eq!(manager.remote_only().list_threads().len(), 2);
         for q in [" 봇 ", "바", "세로바", "세로 바"] {
-            let query = RemoteSessionSearchQuery { q: q.into(), provider: None, limit: Some(10) };
+            let query = RemoteSessionSearchQuery { scope: SessionSearchScope::All, q: q.into(), provider: None, limit: Some(10) };
             let home = root.clone();
             let reply = search_with_disk(&manager, query, true, true, move |q, opts| {
                 crate::sessions::search_fixture_sessions(&home, q, opts)
@@ -3003,7 +4812,7 @@ mod tests {
         )).unwrap();
         for provider in [None, Some(Provider::Claude)] {
             let home = root.clone();
-            let query = RemoteSessionSearchQuery { q: "DebugMode".into(), provider, limit: Some(1) };
+            let query = RemoteSessionSearchQuery { scope: SessionSearchScope::All, q: "DebugMode".into(), provider, limit: Some(1) };
             let reply = search_with_disk(&manager, query, false, false, move |q, opts| {
                 crate::sessions::search_fixture_sessions(&home, q, opts)
             }).await;
@@ -3313,10 +5122,72 @@ mod tests {
             (git_error("git_repo_has_no_commits".into()), StatusCode::BAD_REQUEST),
             (git_error("cwd_not_found".into()), StatusCode::BAD_REQUEST),
             (git_error("worktree_protected".into()), StatusCode::CONFLICT),
+            (git_error("worktree_busy".into()), StatusCode::CONFLICT),
             (git_error("worktree_create_failed".into()), StatusCode::INTERNAL_SERVER_ERROR),
             (stored_create_error("worktree_create_failed".into()), StatusCode::BAD_REQUEST),
             (stored_create_error("worktree_not_found".into()), StatusCode::NOT_FOUND),
         ] { assert_eq!(res.status(), expected); }
+    }
+
+    #[test]
+    fn a_worktree_with_a_turn_in_progress_is_busy() {
+        let root = temp_dir();
+        let worktree = |slug: &str| root.join(".nocap-worktrees").join(slug);
+        for slug in ["fix-1/app", "fix-10"] { std::fs::create_dir_all(worktree(slug)).unwrap(); }
+        let check = |status: ThreadRunStatus, slug: &str| {
+            let mut thread = search_thread("claude-1", false, "hi").thread;
+            thread.status = status;
+            thread.cwd = Some(worktree("fix-1/app").display().to_string());
+            ensure_worktree_idle(&[thread], worktree(slug).to_str().unwrap())
+        };
+        for status in [ThreadRunStatus::Running, ThreadRunStatus::Stopping, ThreadRunStatus::NeedsApproval] {
+            assert_eq!(check(status, "fix-1"), Err("worktree_busy".into()));
+        }
+        assert_eq!(check(ThreadRunStatus::Running, "fix-10"), Ok(()));
+        for status in [ThreadRunStatus::Idle, ThreadRunStatus::Error] { assert_eq!(check(status, "fix-1"), Ok(())); }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn working_tree_diff_shows_edits_and_small_untracked_text_files() {
+        let root = temp_dir();
+        assert_eq!(working_tree_diff(root.to_str().unwrap()), Err("not_a_git_repo".into()));
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&root).args(args).status().unwrap().success());
+        let write = |name: &str, bytes: &[u8]| std::fs::write(root.join(name), bytes).unwrap();
+        git(&["init", "--quiet"]);
+        std::fs::create_dir(root.join("app")).unwrap();
+        write("tracked.txt", b"one\n");
+        let cwd = root.join("app").display().to_string();
+        let (diff, truncated) = working_tree_diff(&cwd).unwrap();
+        assert!(!truncated && diff.contains("+++ b/tracked.txt\n@@ -0,0 +1,1 @@\n+one\n"), "{diff}");
+
+        git(&["add", "."]);
+        assert!(working_tree_diff(&cwd).unwrap().0.contains("+one\n"), "staged before the first commit");
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init"]);
+        assert_eq!(working_tree_diff(&cwd), Ok((String::new(), false)));
+
+        write("tracked.txt", b"two\n");
+        write("새 파일.txt", "안녕".as_bytes());
+        write("app/new.rs", b"fn a() {}\n");
+        write("binary.dat", b"a\0b");
+        write(".git/info/exclude", b"ignored.txt\n");
+        write("ignored.txt", b"ignored");
+        std::os::unix::fs::symlink("/etc/hosts", root.join("link.txt")).unwrap();
+        let (diff, truncated) = working_tree_diff(&cwd).unwrap();
+        assert!(!truncated);
+        for part in [
+            "--- a/tracked.txt\n+++ b/tracked.txt\n", "-one\n+two\n", "--- /dev/null\n+++ b/app/new.rs\n@@ -0,0 +1,1 @@\n+fn a() {}\n",
+            "--- /dev/null\n+++ b/새 파일.txt\n@@ -0,0 +1,1 @@\n+안녕\n\\ No newline at end of file\n",
+        ] { assert!(diff.contains(part), "missing {part:?} in {diff}"); }
+        for name in ["binary.dat", "ignored.txt", "link.txt"] { assert!(!diff.contains(name), "{name} in {diff}"); }
+
+        write("large.txt", "x".repeat(UNTRACKED_FILE_BYTES + 1).as_bytes());
+        let (diff, truncated) = working_tree_diff(&cwd).unwrap();
+        assert!(truncated && !diff.contains("large.txt"));
+        write("tracked.txt", "가나다\n".repeat(DIFF_BYTES / 8).as_bytes());
+        let (diff, truncated) = working_tree_diff(&cwd).unwrap();
+        assert!(truncated && diff.len() <= DIFF_BYTES && diff.len() > DIFF_BYTES - 4 && !diff.contains('\u{FFFD}'));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3623,6 +5494,9 @@ mod tests {
             r#".route("/remote/enable", post(chat_api::post_remote_enable))"#,
             r#".route("/remote/disable", post(chat_api::post_remote_disable))"#,
             r#".route("/remote/ensure", post(chat_api::post_remote_ensure))"#,
+            r#".route("/harness/git-diff", get(chat_api::get_harness_git_diff))"#,
+            r#".route("/sessions/{provider}/{id}/swarm", get(chat_api::get_session_swarm))"#,
+            r#".route("/sessions/{provider}/{id}/swarm/screenshot", get(chat_api::get_session_swarm_screenshot))"#,
             "chat_api::spawn_remote_supervisor(&state)",
         ] { assert!(main.contains(w), "main.rs is missing {w}"); }
     }
@@ -3836,5 +5710,493 @@ mod tests {
 
         mgr.shutdown();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn workspace_discovery_deduplicates_worktrees_filters_forbidden_and_reads_git_branch() {
+        let root = std::env::temp_dir().join(format!("nocap-ws-discover-{}", Uuid::new_v4()));
+        let store_dir = root.join("store");
+        let repo_a = root.join("alpha-repo");
+        let repo_a_wt = repo_a.join(".nocap-worktrees").join("fix-1");
+        let plain_b = root.join("beta-folder");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+        std::fs::write(repo_a.join(".git").join("HEAD"), "ref: refs/heads/feat/orca-picker\n").unwrap();
+        std::fs::create_dir_all(&repo_a_wt).unwrap();
+        std::fs::create_dir_all(&plain_b).unwrap();
+
+        let candidates = vec![
+            (repo_a_wt.display().to_string(), None, "bot"),
+            (repo_a.display().to_string(), Some("Alpha".into()), "codex"),
+            (plain_b.display().to_string(), None, "claude"),
+            (store_dir.display().to_string(), None, "codex"),
+            (root.join("missing-dir").display().to_string(), None, "codex"),
+            ("/tmp/scratch-workspaces/temp-1".into(), None, "claude"),
+        ];
+        let discovered = collect_discovered_workspaces(candidates, Some(&store_dir));
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].name, "alpha-repo");
+        assert!(discovered[0].is_git_repo);
+        assert_eq!(discovered[0].branch.as_deref(), Some("feat/orca-picker"));
+        assert_eq!(discovered[0].sources, vec!["bot".to_owned(), "codex".to_owned()]);
+        assert_eq!(discovered[1].name, "beta-folder");
+        assert!(!discovered[1].is_git_repo);
+        assert_eq!(discovered[1].branch, None);
+
+        // Verify cwd-check error classification and valid folder resolution
+        let bad_rel = evaluate_bot_cwd_check("relative/path", Some(&store_dir));
+        assert!(!bad_rel.valid_for_bot);
+        assert_eq!(bad_rel.error_code, Some("not_absolute"));
+
+        let bad_missing = evaluate_bot_cwd_check(&root.join("nope").display().to_string(), Some(&store_dir));
+        assert!(!bad_missing.valid_for_bot);
+        assert_eq!(bad_missing.error_code, Some("not_found"));
+
+        let bad_store = evaluate_bot_cwd_check(&store_dir.display().to_string(), Some(&store_dir));
+        assert!(!bad_store.valid_for_bot);
+        assert_eq!(bad_store.error_code, Some("forbidden"));
+
+        let ok_plain = evaluate_bot_cwd_check(&plain_b.display().to_string(), Some(&store_dir));
+        assert!(ok_plain.valid_for_bot);
+        assert_eq!(ok_plain.error_code, None);
+        assert!(!ok_plain.is_git_repo);
+
+        // Picker initial dir walks up to nearest existing parent directory
+        let nested_missing = plain_b.join("new-child").join("grandchild");
+        assert_eq!(
+            resolve_picker_initial_dir(Some(&nested_missing.display().to_string())).as_deref(),
+            Some(plain_b.as_path()),
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn antigravity_swarm_resolves_coordinator_worker_reverse_lookup_and_newer_store() {
+        let home = temp_dir();
+        let app_brain = home.join(".gemini/antigravity/brain");
+        let cli_brain = home.join(".gemini/antigravity-cli/brain");
+        let coord_id = "coord-1111-2222";
+        let worker_id = "worker-aaaa-bbbb";
+
+        for bad in ["", "../escape", "a/b", "has space", &"x".repeat(97)] {
+            assert!(resolve_antigravity_swarm_dir(&home, bad).is_none(), "accepted unsafe id {bad:?}");
+            assert!(!load_antigravity_swarm_under(&home, bad).available);
+        }
+
+        // Non-antigravity providers always return an unavailable default snapshot.
+        let non_agy_resp = get_session_swarm(Path(("codex".into(), coord_id.into()))).await.into_response();
+        assert_eq!(non_agy_resp.status(), StatusCode::OK);
+        let non_agy_bytes = axum::body::to_bytes(non_agy_resp.into_body(), 64 * 1024).await.unwrap();
+        let non_agy_val: Value = serde_json::from_slice(&non_agy_bytes).unwrap();
+        assert_eq!(non_agy_val["available"], json!(false));
+
+        let app_swarm = app_brain.join(coord_id).join(".system_generated/swarm");
+        std::fs::create_dir_all(&app_swarm).unwrap();
+        std::fs::write(
+            app_swarm.join("swarm.json"),
+            json!({
+                "version": 1,
+                "backend": "local",
+                "swarm_id": coord_id,
+                "created_at": "2026-12-30T04:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            app_swarm.join("plan.json"),
+            json!({
+                "goal": { "title": "Ship Swarm UI inspector", "line": "Backend API and Web Studio tabs." },
+                "tasks": { "coder-a": "Build SwarmSnapshot API" },
+                "threads": [{
+                    "id": "t-swarm",
+                    "title": "Swarm Inspector",
+                    "goal": "Render live board, roster, and screenshots.",
+                    "tasks": ["coder-a"]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            app_swarm.join("members.json"),
+            json!({
+                "title": "Old App Store Title",
+                "members": {
+                    "coordinator": {
+                        "conversation_id": coord_id,
+                        "role": "coordinator",
+                        "desired_state": "RUNNING",
+                        "model": "gemini-4-neon-xhigh",
+                        "workspace_mode": "inherit",
+                        "last_read_seq": 1,
+                        "wait_since": 1,
+                        "killed": false
+                    },
+                    "coder-a": {
+                        "conversation_id": worker_id,
+                        "role": "worker",
+                        "desired_state": "RUNNING",
+                        "applied_model": "gemini-4-neon-xhigh",
+                        "workspace_mode": "share",
+                        "last_read_seq": 1,
+                        "wait_since": 1,
+                        "killed": false
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            app_swarm.join("board.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "seq": 1,
+                    "agent": "coordinator",
+                    "text": "@coder-a build backend",
+                    "time": "2026-12-30 13:00:00",
+                    "kind": "brief"
+                })
+            ),
+        )
+        .unwrap();
+
+        let direct = load_antigravity_swarm_under(&home, coord_id);
+        assert!(direct.available);
+        assert_eq!(direct.swarm_id.as_deref(), Some(coord_id));
+        assert_eq!(direct.title.as_deref(), Some("Old App Store Title"));
+        assert_eq!(direct.backend.as_deref(), Some("local"));
+        assert_eq!(direct.created_at.as_deref(), Some("2026-12-30T04:00:00Z"));
+        assert_eq!(direct.head, 1);
+        assert_eq!(direct.plan.as_ref().and_then(|p| p.goal.as_ref()).map(|g| g.title.as_str()), Some("Ship Swarm UI inspector"));
+
+        // Reverse lookup via worker conversation_id resolves the coordinator's swarm.
+        let via_worker = load_antigravity_swarm_under(&home, worker_id);
+        assert_eq!(via_worker, direct);
+
+        // When present in both stores, the store with newer mtime on board.jsonl / members.json wins.
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::open(app_swarm.join("members.json")).unwrap().set_modified(old_time).unwrap();
+        std::fs::File::open(app_swarm.join("board.jsonl")).unwrap().set_modified(old_time).unwrap();
+
+        let cli_swarm = cli_brain.join(coord_id).join(".system_generated/swarm");
+        std::fs::create_dir_all(&cli_swarm).unwrap();
+        std::fs::write(
+            cli_swarm.join("members.json"),
+            json!({
+                "title": "Newer CLI Store Title",
+                "members": {
+                    "coder-a": {
+                        "conversation_id": worker_id,
+                        "role": "worker",
+                        "desired_state": "RUNNING",
+                        "last_read_seq": 2,
+                        "killed": false
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            cli_swarm.join("board.jsonl"),
+            format!(
+                "{}\n",
+                json!({ "seq": 2, "agent": "coder-a", "text": "done", "time": "2026-12-30 13:05:00" })
+            ),
+        )
+        .unwrap();
+
+        let picked = load_antigravity_swarm_under(&home, coord_id);
+        assert_eq!(picked.title.as_deref(), Some("Newer CLI Store Title"));
+        assert_eq!(picked.head, 2);
+        assert_eq!(resolve_antigravity_swarm_dir(&home, worker_id).unwrap().brain_root, cli_brain);
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn antigravity_swarm_sorts_members_computes_states_mentions_and_caps_board() {
+        let home = temp_dir();
+        let brain = home.join(".gemini/antigravity/brain");
+        let coord_id = "coord-main";
+        let swarm_dir = brain.join(coord_id).join(".system_generated/swarm");
+        std::fs::create_dir_all(&swarm_dir).unwrap();
+
+        assert_eq!(
+            extract_board_mentions("@zeta_1 check @alpha-2, (@zeta_1) and [@all]! Ignore owner@example.com, @UPPER, and @a23456789012345678901234567890123"),
+            vec!["zeta_1", "alpha-2", "all"],
+        );
+
+        let write_transcript = |cid: &str, lines: &[Value], age_secs: u64, now: std::time::SystemTime| {
+            let logs = brain.join(cid).join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let path = logs.join("transcript.jsonl");
+            let body = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+            std::fs::write(&path, format!("{body}\n")).unwrap();
+            let mtime = now - Duration::from_secs(age_secs);
+            std::fs::File::open(&path).unwrap().set_modified(mtime).unwrap();
+        };
+
+        let now = std::time::SystemTime::now();
+        // 1. Active by fresh transcript mtime (<= 25s)
+        write_transcript("cid-fresh", &[json!({"type": "PLANNER_RESPONSE", "content": "finished"})], 10, now);
+        // 2. Active by explicit RUNNING status even when mtime > 25s
+        write_transcript("cid-status", &[json!({"type": "GENERIC", "status": "RUNNING"})], 60, now);
+        // 3. Active by PLANNER_RESPONSE with tool_calls within 90s and no subsequent final response
+        write_transcript(
+            "cid-tools-live",
+            &[json!({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]})],
+            45,
+            now,
+        );
+        // 4. Waiting when PLANNER_RESPONSE with tool_calls was followed by a final response
+        write_transcript(
+            "cid-tools-done",
+            &[
+                json!({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}),
+                json!({"type": "PLANNER_RESPONSE", "content": "All done"}),
+            ],
+            45,
+            now,
+        );
+        // 5. Waiting when PLANNER_RESPONSE with tool_calls is older than 90s
+        write_transcript(
+            "cid-tools-stale",
+            &[json!({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]})],
+            120,
+            now,
+        );
+
+        std::fs::write(
+            swarm_dir.join("plan.json"),
+            json!({
+                "goal": { "title": "Goal", "line": "Line" },
+                "tasks": { "alpha": "Alpha task", "zeta": "Zeta task" },
+                "threads": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            swarm_dir.join("members.json"),
+            json!({
+                "title": "State Matrix",
+                "members": {
+                    "zeta": { "conversation_id": "cid-zeta", "role": "worker", "desired_state": "RUNNING", "last_read_seq": 304, "killed": false },
+                    "alpha": { "conversation_id": "cid-fresh", "role": "worker", "desired_state": "RUNNING", "last_read_seq": 305, "killed": false },
+                    "beta-status": { "conversation_id": "cid-status", "role": "worker", "desired_state": "RUNNING", "last_read_seq": 305, "killed": false },
+                    "gamma-tools": { "conversation_id": "cid-tools-live", "role": "worker", "desired_state": "RUNNING", "last_read_seq": 305, "killed": false },
+                    "delta-done": { "conversation_id": "cid-tools-done", "role": "worker", "desired_state": "RUNNING", "last_read_seq": 305, "wait_since": 305, "killed": false },
+                    "epsilon-stale": { "conversation_id": "cid-tools-stale", "role": "worker", "desired_state": "RUNNING", "last_read_seq": 305, "killed": false },
+                    "stopped-worker": { "conversation_id": "cid-stopped", "role": "worker", "desired_state": "STOPPED", "last_read_seq": 305, "killed": false },
+                    "killed-worker": { "conversation_id": "cid-fresh", "role": "worker", "desired_state": "RUNNING", "last_read_seq": 0, "killed": true },
+                    "coordinator": { "conversation_id": coord_id, "role": "coordinator", "desired_state": "RUNNING", "last_read_seq": 305, "killed": false }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut rows = Vec::new();
+        rows.push(json!({"seq": 1, "agent": "delta-done", "text": "early post", "time": "12:00:01"}).to_string());
+        for seq in 2..=304 {
+            rows.push(json!({"seq": seq, "agent": "coordinator", "text": format!("step {seq}"), "time": "12:01:00"}).to_string());
+        }
+        let huge = format!("@zeta {}", "x".repeat(SWARM_BOARD_POST_MAX_CHARS + 50));
+        rows.push(json!({"seq": 305, "agent": "coordinator", "text": huge, "time": "12:05:00", "kind": "brief"}).to_string());
+        std::fs::write(swarm_dir.join("board.jsonl"), rows.join("\n")).unwrap();
+
+        let snap = load_antigravity_swarm_under_at(&home, coord_id, now);
+        assert_eq!(snap.head, 305);
+        assert_eq!(snap.board.len(), SWARM_BOARD_MAX_POSTS);
+        assert_eq!(snap.board[0].seq, 6);
+        let last_post = snap.board.last().unwrap();
+        assert_eq!(last_post.seq, 305);
+        assert_eq!(last_post.mentions, vec!["zeta"]);
+        assert_eq!(last_post.text.chars().count(), SWARM_BOARD_POST_MAX_CHARS + 1);
+
+        let names: Vec<&str> = snap.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "coordinator",
+                "alpha",
+                "beta-status",
+                "delta-done",
+                "epsilon-stale",
+                "gamma-tools",
+                "killed-worker",
+                "stopped-worker",
+                "zeta",
+            ],
+        );
+
+        let by_name: HashMap<&str, &SwarmMemberView> = snap.members.iter().map(|m| (m.name.as_str(), m)).collect();
+        assert_eq!(by_name["coordinator"].state, "waiting");
+        assert_eq!(by_name["coordinator"].last_post_seq, Some(305));
+        assert_eq!(by_name["coordinator"].last_post_time.as_deref(), Some("12:05:00"));
+        assert_eq!(by_name["alpha"].state, "working");
+        assert_eq!(by_name["alpha"].task.as_deref(), Some("Alpha task"));
+        assert_eq!(by_name["beta-status"].state, "working");
+        assert_eq!(by_name["gamma-tools"].state, "working");
+        assert_eq!(by_name["delta-done"].state, "waiting");
+        // Even though seq 1 was evicted from the 300-post window, last_post_seq is preserved.
+        assert_eq!(by_name["delta-done"].last_post_seq, Some(1));
+        assert_eq!(by_name["epsilon-stale"].state, "waiting");
+        assert_eq!(by_name["stopped-worker"].state, "stopped");
+        assert_eq!(by_name["killed-worker"].state, "killed");
+        // Unread @zeta mention at seq 305 > last_read_seq 304 marks zeta as working.
+        assert_eq!(by_name["zeta"].state, "working");
+        assert_eq!(by_name["zeta"].task.as_deref(), Some("Zeta task"));
+
+        // An unread @all post wakes caught-up workers (seq 306 > 305), without waking the author itself.
+        rows.push(json!({"seq": 306, "agent": "coordinator", "text": "@all final check", "time": "12:06:00"}).to_string());
+        std::fs::write(swarm_dir.join("board.jsonl"), rows.join("\n")).unwrap();
+        let snap_all = load_antigravity_swarm_under_at(&home, coord_id, now);
+        let by_name_all: HashMap<&str, &SwarmMemberView> = snap_all.members.iter().map(|m| (m.name.as_str(), m)).collect();
+        assert_eq!(by_name_all["delta-done"].state, "working");
+        assert_eq!(by_name_all["coordinator"].state, "waiting");
+        assert_eq!(by_name_all["killed-worker"].state, "killed");
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn antigravity_swarm_screenshots_enforce_member_containment_and_reject_symlinks() {
+        use axum::body::to_bytes;
+        use std::os::unix::fs::symlink;
+
+        let home = temp_dir();
+        let brain = home.join(".gemini/antigravity/brain");
+        let coord_id = "coord-shots";
+        let worker_cid = "worker-ui-1";
+        let other_cid = "worker-other-2";
+
+        let swarm_dir = brain.join(coord_id).join(".system_generated/swarm");
+        let worker_dir = brain.join(worker_cid);
+        let other_dir = brain.join(other_cid);
+        std::fs::create_dir_all(&swarm_dir).unwrap();
+        std::fs::create_dir_all(worker_dir.join("artifacts")).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nswarm-ui";
+        let webp_bytes = b"RIFF\x10\0\0\0WEBPswarm";
+        let valid_png = worker_dir.join("artifacts/step 1.png");
+        let valid_webp = worker_dir.join("overview.webp");
+        let other_member_png = other_dir.join("other.png");
+        let outside_png = home.join("outside.png");
+        let bad_ext = worker_dir.join("notes.svg");
+        std::fs::write(&valid_png, png_bytes).unwrap();
+        std::fs::write(&valid_webp, webp_bytes).unwrap();
+        std::fs::write(&other_member_png, png_bytes).unwrap();
+        std::fs::write(&outside_png, png_bytes).unwrap();
+        std::fs::write(&bad_ext, b"<svg/>").unwrap();
+
+        let symlink_outside = worker_dir.join("escape.png");
+        symlink(&outside_png, &symlink_outside).unwrap();
+        let symlink_inside = worker_dir.join("alias.webp");
+        symlink(&valid_webp, &symlink_inside).unwrap();
+        let symlink_dir = worker_dir.join("linked_dir");
+        symlink(&other_dir, &symlink_dir).unwrap();
+
+        std::fs::write(
+            swarm_dir.join("members.json"),
+            json!({
+                "title": "UI Review",
+                "members": {
+                    "coordinator": { "conversation_id": coord_id, "role": "coordinator", "last_read_seq": 2, "killed": false },
+                    "ui-worker": { "conversation_id": worker_cid, "role": "worker", "last_read_seq": 2, "killed": false },
+                    "other-worker": { "conversation_id": other_cid, "role": "worker", "last_read_seq": 2, "killed": false }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let post_text = [
+            "Updated split panes:",
+            &format!("Screenshot: {} | Split pane dark theme", valid_png.display()),
+            &format!("Screenshot: {} | Overview card", valid_webp.display()),
+            &format!("Screenshot: {} | Another member folder", other_member_png.display()),
+            &format!("Screenshot: {} | Outside brain", outside_png.display()),
+            &format!("Screenshot: {}/../{other_cid}/other.png | Dot-dot traversal", worker_dir.display()),
+            &format!("Screenshot: {} | Symlink outside", symlink_outside.display()),
+            &format!("Screenshot: {} | Symlink inside", symlink_inside.display()),
+            &format!("Screenshot: {}/other.png | Symlink dir", symlink_dir.display()),
+            &format!("Screenshot: {} | Disallowed svg", bad_ext.display()),
+        ]
+        .join("\n");
+        std::fs::write(
+            swarm_dir.join("board.jsonl"),
+            format!(
+                "{}\n",
+                json!({ "seq": 2, "agent": "ui-worker", "text": post_text, "time": "14:20:00" })
+            ),
+        )
+        .unwrap();
+
+        let snap = load_antigravity_swarm_under(&home, coord_id);
+        assert_eq!(snap.screenshots.len(), 2);
+        assert_eq!(snap.screenshots[0].caption, "Split pane dark theme");
+        assert_eq!(
+            snap.screenshots[0].url,
+            format!("/api/sessions/antigravity/{coord_id}/swarm/screenshot?member={worker_cid}&path=artifacts%2Fstep%201.png"),
+        );
+        assert_eq!(snap.screenshots[1].caption, "Overview card");
+        assert_eq!(
+            snap.screenshots[1].url,
+            format!("/api/sessions/antigravity/{coord_id}/swarm/screenshot?member={worker_cid}&path=overview.webp"),
+        );
+
+        // Serving valid screenshots works via both coordinator id and worker id.
+        for lookup_id in [coord_id, worker_cid] {
+            let resp = serve_antigravity_swarm_screenshot_under(
+                &home,
+                "antigravity",
+                lookup_id,
+                &SwarmScreenshotQuery { member: worker_cid.into(), path: "artifacts/step 1.png".into() },
+            );
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, max-age=60");
+            assert_eq!(to_bytes(resp.into_body(), 4096).await.unwrap().as_ref(), png_bytes);
+        }
+
+        // Reject invalid provider, unsafe IDs, non-member conversation_ids, traversal, bad extensions, and symlinks.
+        let call = |prov: &str, id: &str, member: &str, path: &str| {
+            serve_antigravity_swarm_screenshot_under(
+                &home,
+                prov,
+                id,
+                &SwarmScreenshotQuery { member: member.into(), path: path.into() },
+            )
+            .status()
+        };
+        assert_eq!(call("claude", coord_id, worker_cid, "overview.webp"), StatusCode::BAD_REQUEST);
+        assert_eq!(call("antigravity", "../bad", worker_cid, "overview.webp"), StatusCode::BAD_REQUEST);
+        assert_eq!(call("antigravity", coord_id, "../bad", "overview.webp"), StatusCode::BAD_REQUEST);
+        assert_eq!(call("antigravity", coord_id, "stranger-cid", "overview.webp"), StatusCode::FORBIDDEN);
+        for bad_path in [
+            "../outside.png",
+            "artifacts/../../outside.png",
+            "/etc/passwd.png",
+            "./overview.webp",
+            "notes.svg",
+            "notes.txt",
+            "overview.webp\\evil.png",
+        ] {
+            assert_eq!(call("antigravity", coord_id, worker_cid, bad_path), StatusCode::BAD_REQUEST, "{bad_path}");
+        }
+        assert_eq!(call("antigravity", coord_id, worker_cid, "escape.png"), StatusCode::FORBIDDEN);
+        assert_eq!(call("antigravity", coord_id, worker_cid, "alias.webp"), StatusCode::FORBIDDEN);
+        assert_eq!(call("antigravity", coord_id, worker_cid, "linked_dir/other.png"), StatusCode::FORBIDDEN);
+        assert_eq!(call("antigravity", coord_id, worker_cid, "missing.png"), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(home);
     }
 }

@@ -28,8 +28,10 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.nocap.mobile.core.Provider
 import kotlin.math.PI
@@ -195,30 +197,32 @@ internal fun providerAccent(provider: Provider, dark: Boolean): ProviderAccent =
 private class ProviderSurfaces(val userBubble: Color, val userBubbleBorder: Color, val topBar: Color)
 
 /**
- * Each provider keeps a calm, readable surface of its own so three chats open side by side
- * read apart at a glance. Bubbles always sit above the canvas, never sunk below it.
+ * Each provider keeps a calm, subtle top-bar tone of its own so open chats read apart at a glance,
+ * while user bubbles stay clean and neutral above the crisp reading canvas.
  */
-private fun providerSurfaces(provider: Provider, dark: Boolean): ProviderSurfaces = when (provider) {
-    // Codex: crisp monochrome.
-    Provider.Codex -> if (dark) ProviderSurfaces(Color(0xFF262624), Color(0xFF3F3F3B), Color(0xFF161615))
-        else ProviderSurfaces(Color(0xFFFFFFFF), Color(0xFFCFCFC6), Color(0xFFF7F6F1))
-    // Claude: warm, terracotta-tinted slate.
-    Provider.Claude -> if (dark) ProviderSurfaces(Color(0xFF29211D), TerracottaDark.copy(alpha = .38f), Color(0xFF1D1917))
-        else ProviderSurfaces(Color(0xFFFAF1EC), Terracotta.copy(alpha = .30f), Color(0xFFF7F2EE))
-    // Antigravity: cool, Gemini-blue slate.
-    Provider.Antigravity -> if (dark) ProviderSurfaces(Color(0xFF1B2331), GeminiBlueDark.copy(alpha = .38f), Color(0xFF151922))
-        else ProviderSurfaces(Color(0xFFEDF3FD), GeminiBlue.copy(alpha = .28f), Color(0xFFEFF3FA))
+private fun providerSurfaces(provider: Provider, dark: Boolean): ProviderSurfaces {
+    val userBubble = if (dark) Color(0xFF232320) else Color(0xFFF1F0EB)
+    val userBubbleBorder = if (dark) Color(0xFF34342F) else Color(0xFFDFDED7)
+    val topBar = when (provider) {
+        // Codex: crisp monochrome.
+        Provider.Codex -> if (dark) Color(0xFF161615) else Color(0xFFF7F6F1)
+        // Claude: warm, terracotta-tinted slate.
+        Provider.Claude -> if (dark) Color(0xFF1D1917) else Color(0xFFF7F2EE)
+        // Antigravity: cool, Gemini-blue slate.
+        Provider.Antigravity -> if (dark) Color(0xFF151922) else Color(0xFFEFF3FA)
+    }
+    return ProviderSurfaces(userBubble, userBubbleBorder, topBar)
 }
 
-/** Shared stone and gunmetal workspace, with provider-tinted bubbles, top bar and controls. */
+/** Crisp Antigravity paper/matte-dark reading canvas, with subtle provider top bar and micro-accents. */
 internal fun providerChatSkin(provider: Provider, dark: Boolean): ProviderChatSkin {
     val tint = providerAccent(provider, dark)
     val surfaces = providerSurfaces(provider, dark)
     val tokens = instrumentTokens(dark)
-    val canvas = tokens.background
-    val card = tokens.surface
-    val well = tokens.well
-    val border = tokens.border
+    val canvas = if (dark) Color(0xFF141413) else Color(0xFFFBFBF9)
+    val card = if (dark) Color(0xFF1B1B19) else Color(0xFFF6F5F1)
+    val well = if (dark) Color(0xFF191917) else Color(0xFFF4F3EE)
+    val border = if (dark) Color(0xFF2B2B28) else Color(0xFFE6E5DE)
     val ink = tokens.ink
     val inkMuted = tokens.mutedInk
     // The composer is lifted clearly above the canvas so it never blends into the transcript.
@@ -242,7 +246,7 @@ internal fun providerChatSkin(provider: Provider, dark: Boolean): ProviderChatSk
         code = well,
         codeHeader = card,
         codeInk = ink, codeMuted = inkMuted, codeBorder = border,
-        inlineCode = well, inlineCodeInk = ink,
+        inlineCode = ink.copy(alpha = if (dark) 0.11f else 0.065f), inlineCodeInk = ink,
         quoteBar = border,
         composer = composer,
         composerBorder = composerBorder,
@@ -256,7 +260,12 @@ internal fun providerChatSkin(provider: Provider, dark: Boolean): ProviderChatSk
         chipShape = RoundedCornerShape(8.dp), buttonShape = RoundedCornerShape(10.dp),
         sheet = card,
         titleFont = FontFamily.SansSerif, latinFont = null,
-        prose = TextStyle(fontSize = 15.sp, lineHeight = 23.sp),
+        prose = TextStyle(
+            fontSize = 15.sp,
+            lineHeight = 25.5.sp,
+            letterSpacing = (-0.006).em,
+            lineBreak = LineBreak.Paragraph.copy(wordBreak = LineBreak.WordBreak.Phrase),
+        ),
     )
 }
 

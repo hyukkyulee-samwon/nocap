@@ -6,9 +6,11 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const MANUAL_MODE_SINCE: (u64, u64, u64) = (2, 1, 336);
 const DIFF_LINES: usize = 400;
 const PERMISSION_MODES: [&str; 6] = ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"];
-const SCRUB_ENV: [&str; 7] = [
+const FORWARD_SUBAGENT_TEXT_SINCE: (u64, u64, u64) = (2, 1, 350);
+const SCRUB_ENV: [&str; 10] = [
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
     "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT",
 ];
 const INTERNAL_OR_TUI: &[&str] = &[
     "agents", "auto-mode-setup", "color", "config", "design-consent", "design-revoke",
@@ -22,6 +24,9 @@ const MODELS_REPROBE_AFTER_SECS: u64 = 6 * 3600;
 /// After an attempt (successful or not) against the same CLI version, unforced probes wait this long.
 const PROBE_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const PROBE_REQUEST: &str = "{\"type\":\"control_request\",\"request_id\":\"c1\",\"request\":{\"subtype\":\"initialize\",\"hooks\":null}}\n";
+const MAX_CWD_COMMANDS: usize = 64;
+
+type CwdCommandCatalog = (Vec<String>, Vec<SlashCommandInfo>);
 
 /// On-disk snapshot of the last model/command catalog the Claude CLI advertised, so the picker is right at startup.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -32,6 +37,8 @@ struct ClaudeModelsCache {
     models: Vec<ModelOption>,
     #[serde(default)]
     commands: Vec<String>,
+    #[serde(default)]
+    command_entries: Vec<SlashCommandInfo>,
 }
 
 #[derive(Default)]
@@ -54,16 +61,146 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+fn allowed_live_command_name(raw: &str) -> Option<String> { allowed_command_name(raw, true) }
+
+/// `INTERNAL_OR_TUI` names the CLI's own commands: a user's skill may share a name such as `focus`.
+fn allowed_command_name(raw: &str, is_builtin: bool) -> Option<String> {
+    let name = raw.trim().trim_start_matches('/').to_owned();
+    let lower = name.to_ascii_lowercase();
+    if name.is_empty()
+        || lower.starts_with("__")
+        || is_builtin && INTERNAL_OR_TUI.contains(&lower.as_str())
+        || commands::is_blocked_cloud_slash(Provider::Claude, &name)
+    {
+        return None;
+    }
+    Some(name)
+}
+
 fn command_names(commands: &Value) -> Vec<String> {
     array(commands)
         .filter_map(|c| c.as_str().map(str::to_owned).or_else(|| string(c, "name")))
-        .filter(|name| !commands::is_blocked_cloud_slash(Provider::Claude, name))
+        .filter_map(|name| allowed_live_command_name(&name))
         .collect()
+}
+
+fn parse_command_entries(commands: &Value) -> Vec<SlashCommandInfo> {
+    array(commands)
+        .filter_map(|c| {
+            let obj = c.as_object()?;
+            let is_builtin = obj.get("builtin").and_then(Value::as_bool) == Some(true);
+            let name = allowed_command_name(obj.get("name")?.as_str()?, is_builtin)?;
+            let raw_source = obj.get("source").and_then(Value::as_str);
+            let mut desc = obj
+                .get("menuDescription")
+                .or_else(|| obj.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let ending = obj.get("descriptionEnding").and_then(Value::as_str).filter(|e| !e.is_empty());
+            if let Some(ending) = ending
+                && let Some(stripped) = desc.strip_suffix(ending)
+            {
+                desc = stripped.trim_end().to_owned();
+            }
+            let argument_hint = obj
+                .get("argumentHint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let aliases: Vec<String> = obj
+                .get("aliases")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter_map(|alias| allowed_command_name(alias, is_builtin))
+                .collect();
+            // Bare placeholder objects like `{"name":"help"}` in synthetic fixtures fall through to `command_names`.
+            if raw_source.is_none() && ending.is_none() && !is_builtin && desc.is_empty() && argument_hint.is_none() && aliases.is_empty() && !name.contains(':') {
+                return None;
+            }
+            let is_project = matches!(raw_source, Some("project" | "projectSettings" | "local" | "localSettings"))
+                || ending.is_some_and(|e| e.to_ascii_lowercase().contains("project"));
+            let source = if is_builtin && raw_source != Some("workflow") {
+                "builtin"
+            } else if is_project {
+                "project"
+            } else {
+                "skill"
+            };
+            let execution = if source == "builtin" && commands::reserved_slash(Provider::Claude, &name) {
+                None
+            } else {
+                Some("passthrough".into())
+            };
+            Some(SlashCommandInfo {
+                name,
+                description: desc,
+                source: source.into(),
+                trigger: "/".into(),
+                argument_hint,
+                aliases,
+                execution,
+            })
+        })
+        .collect()
+}
+
+fn merge_command_entries(known: &mut Vec<SlashCommandInfo>, incoming: Vec<SlashCommandInfo>) -> bool {
+    let mut changed = false;
+    for entry in incoming {
+        if let Some(existing) = known.iter_mut().find(|e| e.name.eq_ignore_ascii_case(&entry.name)) {
+            if existing.description.is_empty() && !entry.description.is_empty() {
+                existing.description = entry.description;
+                changed = true;
+            }
+            if existing.argument_hint.is_none() && entry.argument_hint.is_some() {
+                existing.argument_hint = entry.argument_hint;
+                changed = true;
+            }
+            if existing.aliases.is_empty() && !entry.aliases.is_empty() {
+                existing.aliases = entry.aliases;
+                changed = true;
+            }
+        } else {
+            known.push(entry);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn merge_command_names(known: &mut Vec<String>, incoming: Vec<String>) -> bool {
+    let mut changed = false;
+    for name in incoming {
+        if !known.iter().any(|k| k.eq_ignore_ascii_case(&name)) {
+            known.push(name);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn canonical_cwd(cwd: Option<&str>) -> Option<PathBuf> {
+    let raw = cwd.map(str::trim).filter(|s| !s.is_empty())?;
+    let path = Path::new(raw);
+    Some(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn lookup_cwds(cwd: Option<&str>) -> Vec<PathBuf> {
+    let Some(raw) = cwd.map(str::trim).filter(|s| !s.is_empty()) else { return Vec::new() };
+    let dirs = commands::project_dirs(Path::new(raw));
+    if dirs.is_empty() { vec![PathBuf::from(raw)] } else { dirs }
 }
 
 pub(super) struct ClaudeManager {
     bin: PathBuf,
     commands: Mutex<Vec<String>>,
+    command_entries: Mutex<Vec<SlashCommandInfo>>,
+    by_cwd: Mutex<HashMap<PathBuf, CwdCommandCatalog>>,
     models: Mutex<Vec<ModelOption>>,
     cache_path: OnceLock<PathBuf>,
     probe_state: Mutex<ClaudeProbeState>,
@@ -75,9 +212,9 @@ pub(super) struct ClaudeManager {
 impl ClaudeManager {
     pub(super) fn new(bin: PathBuf) -> Self {
         Self {
-            bin, commands: Mutex::default(), models: Mutex::default(),
-            cache_path: OnceLock::new(), probe_state: Mutex::default(), probe_lock: tokio::sync::Mutex::default(),
-            cache_lock: Mutex::default(),
+            bin, commands: Mutex::default(), command_entries: Mutex::default(), by_cwd: Mutex::default(),
+            models: Mutex::default(), cache_path: OnceLock::new(), probe_state: Mutex::default(),
+            probe_lock: tokio::sync::Mutex::default(), cache_lock: Mutex::default(),
         }
     }
     pub(super) fn bin(&self) -> &Path { &self.bin }
@@ -97,8 +234,16 @@ impl ClaudeManager {
             .filter(|m| valid_cli_value(&m.id) && !m.display_name.trim().is_empty())
             .collect();
         if models.is_empty() { return; }
+        let project_names: HashSet<String> = cache.command_entries.iter()
+            .filter(|e| e.source == "project")
+            .map(|e| e.name.trim().trim_start_matches('/').to_ascii_lowercase())
+            .collect();
+        let command_entries: Vec<SlashCommandInfo> = cache.command_entries.into_iter()
+            .filter(|e| e.source != "project" && allowed_command_name(&e.name, e.source == "builtin").is_some())
+            .collect();
         let commands: Vec<String> = cache.commands.into_iter()
-            .filter(|n| !n.trim().is_empty() && !commands::is_blocked_cloud_slash(Provider::Claude, n))
+            .filter_map(|n| allowed_live_command_name(&n))
+            .filter(|n| !project_names.contains(&n.to_ascii_lowercase()))
             .collect();
         {
             let mut known = lock(&self.models);
@@ -107,6 +252,10 @@ impl ClaudeManager {
         if !commands.is_empty() {
             let mut known = lock(&self.commands);
             if known.is_empty() { *known = commands; }
+        }
+        if !command_entries.is_empty() {
+            let mut known = lock(&self.command_entries);
+            if known.is_empty() { *known = command_entries; }
         }
         let mut st = lock(&self.probe_state);
         if st.probed_version.is_none() {
@@ -124,7 +273,7 @@ impl ClaudeManager {
             self.probe_initialize(Some(v), force, patience).await;
         }
         (cap.slash_commands, cap.slash_command_entries) =
-            command_catalog(Provider::Claude, home, self.live_commands()).await;
+            command_catalog_with_entries(Provider::Claude, home, self.live_command_entries(), self.live_commands()).await;
         match version {
             Ok(v) => {
                 cap.cli_version = Some(v);
@@ -181,16 +330,18 @@ impl ClaudeManager {
         let _serial = self.probe_lock.lock().await;
         if !force && !self.wants_probe(cli_version, false) { return; }
         let reply = self.initialize_reply(patience).await;
-        let parsed = reply.map(|r| (parse_models(&r["models"]), command_names(&r["commands"])));
+        let parsed = reply.map(|r| (parse_models(&r["models"]), command_names(&r["commands"]), parse_command_entries(&r["commands"])));
         let mut st = lock(&self.probe_state);
         st.last_attempt = Some(Instant::now());
         st.probed_version = cli_version.map(str::to_owned);
         match parsed {
-            Some((models, commands)) if !models.is_empty() => {
+            Some((models, commands, entries)) if !models.is_empty() => {
+                let entries: Vec<SlashCommandInfo> = entries.into_iter().filter(|e| e.source != "project").collect();
                 st.probed_at_unix = Some(unix_now());
                 drop(st);
                 *lock(&self.models) = models;
                 if !commands.is_empty() { *lock(&self.commands) = commands; }
+                if !entries.is_empty() { *lock(&self.command_entries) = entries; }
                 self.save_cache();
             }
             _ => st.probed_at_unix = None,
@@ -257,18 +408,101 @@ impl ClaudeManager {
         let models = lock(&self.models).clone();
         if models.is_empty() { return; }
         let commands = lock(&self.commands).clone();
+        let command_entries = lock(&self.command_entries).clone();
         let (cli_version, probed_at_unix) = {
             let st = lock(&self.probe_state);
             (st.probed_version.clone().unwrap_or_default(), st.probed_at_unix.unwrap_or(0))
         };
-        let cache = ClaudeModelsCache { version: MODELS_CACHE_VERSION, cli_version, probed_at_unix, models, commands };
+        let cache = ClaudeModelsCache { version: MODELS_CACHE_VERSION, cli_version, probed_at_unix, models, commands, command_entries };
         if let Ok(bytes) = serde_json::to_vec(&cache) { let _ = write_private_file(path, &bytes); }
     }
-    pub(super) fn live_commands(&self) -> Vec<String> { lock(&self.commands).clone() }
-    fn learn(&self, m: &HarnessManager, response: &Value) {
+    #[allow(dead_code)]
+    pub(crate) fn live_commands(&self) -> Vec<String> { lock(&self.commands).clone() }
+    #[allow(dead_code)]
+    pub(crate) fn live_command_entries(&self) -> Vec<SlashCommandInfo> { lock(&self.command_entries).clone() }
+    #[allow(dead_code)]
+    pub(crate) fn live_commands_for(&self, cwd: Option<&str>) -> Vec<String> {
+        let mut out = self.live_commands();
+        let dirs = lookup_cwds(cwd);
+        if dirs.is_empty() { return out; }
+        let by_cwd = lock(&self.by_cwd);
+        for dir in &dirs {
+            if let Some((names, _)) = by_cwd.get(dir) {
+                merge_command_names(&mut out, names.clone());
+            }
+        }
+        out
+    }
+    #[allow(dead_code)]
+    pub(crate) fn live_command_entries_for(&self, cwd: Option<&str>) -> Vec<SlashCommandInfo> {
+        let mut out = self.live_command_entries();
+        let dirs = lookup_cwds(cwd);
+        if dirs.is_empty() { return out; }
+        let by_cwd = lock(&self.by_cwd);
+        for dir in &dirs {
+            if let Some((_, entries)) = by_cwd.get(dir) {
+                merge_command_entries(&mut out, entries.clone());
+            }
+        }
+        out
+    }
+    fn merge_live_catalog(
+        &self,
+        canon_cwd: Option<&Path>,
+        commands: Vec<String>,
+        entries: Vec<SlashCommandInfo>,
+    ) -> bool {
+        let Some(canon) = canon_cwd else {
+            let mut changed = false;
+            if !commands.is_empty() {
+                let mut known = lock(&self.commands);
+                changed |= merge_command_names(&mut known, commands);
+            }
+            let non_project: Vec<SlashCommandInfo> = entries.into_iter().filter(|e| e.source != "project").collect();
+            if !non_project.is_empty() {
+                let mut known = lock(&self.command_entries);
+                changed |= merge_command_entries(&mut known, non_project);
+            }
+            return changed;
+        };
+        let builtin_names: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.source == "builtin")
+            .map(|e| e.name.to_ascii_lowercase())
+            .collect();
+        let (global_entries, cwd_entries): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|e| e.source == "builtin" || commands::is_known_builtin(Provider::Claude, &e.name));
+        let (global_names, cwd_names): (Vec<_>, Vec<_>) = commands
+            .into_iter()
+            .partition(|n| builtin_names.contains(&n.to_ascii_lowercase()) || commands::is_known_builtin(Provider::Claude, n));
+        let mut global_changed = false;
+        if !global_names.is_empty() {
+            let mut known = lock(&self.commands);
+            global_changed |= merge_command_names(&mut known, global_names);
+        }
+        if !global_entries.is_empty() {
+            let mut known = lock(&self.command_entries);
+            global_changed |= merge_command_entries(&mut known, global_entries);
+        }
+        if !cwd_names.is_empty() || !cwd_entries.is_empty() {
+            let mut by_cwd = lock(&self.by_cwd);
+            if !by_cwd.contains_key(canon) && by_cwd.len() >= MAX_CWD_COMMANDS
+                && let Some(evict) = by_cwd.keys().next().cloned()
+            {
+                by_cwd.remove(&evict);
+            }
+            let (known_names, known_entries) = by_cwd.entry(canon.to_path_buf()).or_default();
+            merge_command_names(known_names, cwd_names);
+            merge_command_entries(known_entries, cwd_entries);
+        }
+        global_changed
+    }
+    fn learn(&self, m: &HarnessManager, cwd: Option<&str>, response: &Value) {
         lock(&self.probe_state).last_attempt = Some(Instant::now());
         let models = parse_models(&response["models"]);
         let commands = command_names(&response["commands"]);
+        let entries = parse_command_entries(&response["commands"]);
         let mut changed = false;
         let fresh_models = !models.is_empty();
         if fresh_models {
@@ -276,10 +510,8 @@ impl ClaudeManager {
             changed = *known != models;
             *known = models;
         }
-        if !commands.is_empty() {
-            let mut known = lock(&self.commands);
-            if known.is_empty() { *known = commands; changed = true; }
-        }
+        let canon = canonical_cwd(cwd);
+        changed |= self.merge_live_catalog(canon.as_deref(), commands, entries);
         // A live `initialize` reply is as fresh as a probe: stamp it so the cache isn't re-probed as stale.
         if fresh_models { lock(&self.probe_state).probed_at_unix = Some(unix_now()); }
         if changed { *lock(&m.inner.capability_cache) = None; }
@@ -301,8 +533,19 @@ impl ClaudeManager {
         for (flag, val) in [("--model", s.model.as_deref()), ("--effort", effort.as_deref()), ("--permission-mode", mode), ("--resume", resume)] {
             if let Some(val) = val { cmd.arg(format!("{flag}={val}")); }
         }
-        if resume.is_some() && s.api_credit_account_id.is_none()
-            && supports_version(self.cli_version(false, Duration::from_millis(m.inner.patience.load(Ordering::Relaxed))).await.ok().as_deref(), (2, 1, 341))
+        if mode == Some("bypassPermissions") {
+            cmd.arg("--allow-dangerously-skip-permissions");
+        }
+        let cli_ver = self
+            .cli_version(false, Duration::from_millis(m.inner.patience.load(Ordering::Relaxed)))
+            .await
+            .ok();
+        if supports_version(cli_ver.as_deref(), FORWARD_SUBAGENT_TEXT_SINCE) {
+            cmd.args(["--forward-subagent-text", "--include-hook-events"]);
+        }
+        if resume.is_some()
+            && s.api_credit_account_id.is_none()
+            && supports_version(cli_ver.as_deref(), (2, 1, 341))
         {
             cmd.arg("--allow-account-switch");
         }
@@ -319,9 +562,10 @@ impl ClaudeManager {
             None
         };
         if let Some(cwd) = cwd { cmd.current_dir(cwd); }
+        let canon_cwd = canonical_cwd(cwd);
         let revoke_on_err = token.as_ref().is_some_and(|t| t.revoke.is_none());
         let res = async {
-            let (tid, mut stream) = (id.to_owned(), Stream::default());
+            let (tid, mut stream) = (id.to_owned(), Stream { cwd: canon_cwd, ..Default::default() });
             let pipe = Pipe::spawn(cmd, m, PipeOwner::Claude(id, token), move |m, p, msg| stream.frame(m, p, &tid, &msg))?;
             let response = match control(&pipe, json!({"subtype":"initialize","hooks":null})).await {
                 Ok(r) => r,
@@ -330,13 +574,20 @@ impl ClaudeManager {
             if key_billed(&response["account"]) || m.threads().get(id).is_some_and(|r| r.state.snapshot.thread.api_credit_route.is_some()) {
                 pipe.login_disabled.store(true, Ordering::Release);
             }
-            self.learn(m, &response);
-            let reported = response["current_permission_mode"].as_str();
+            self.learn(m, cwd, &response);
+            let mut reported = response["current_permission_mode"].as_str();
             if s.permission_mode.as_deref() == Some("default") && reported != Some("default")
                 && let Err(e) = control(&pipe, json!({"subtype":"set_permission_mode","mode":"default"})).await
             {
                 pipe.close().await;
                 return Err(e);
+            }
+            if resume.is_some()
+                && s.permission_mode.as_deref() == Some("bypassPermissions")
+                && matches!(reported, Some("default" | "manual"))
+                && control(&pipe, json!({"subtype":"set_permission_mode","mode":"bypassPermissions"})).await.is_ok()
+            {
+                reported = Some("bypassPermissions");
             }
             if let Some(mode) = reported
                 && (s.permission_mode.is_none() && valid_cli_value(mode)
@@ -464,7 +715,39 @@ pub(super) async fn live_settings(
     }
     if old.permission_mode != new.permission_mode {
         m.ensure_visible(id)?;
-        control(&p, json!({"subtype":"set_permission_mode","mode":new.permission_mode.as_deref().unwrap_or("default")})).await?;
+        let target = new.permission_mode.as_deref().unwrap_or("default");
+        if let Err(e) = control(&p, json!({"subtype":"set_permission_mode","mode":target})).await {
+            if target != "bypassPermissions" {
+                return Err(e);
+            }
+            let has_native = m.native_id(id).is_some();
+            let resumable = has_native
+                || m.threads().get(id).is_some_and(|r| r.last_started.is_none() || r.waiting_for_prompt || r.preamble.is_some());
+            if idle && resumable && !p.background.load(Ordering::Acquire) && !p.in_flight() {
+                if has_native {
+                    let settled = m.threads().get(id).map(|r| r.last_activity + TRANSCRIPT_GRACE);
+                    if let Some(settled) = settled {
+                        tokio::time::sleep_until(settled).await;
+                    }
+                    let busy_now = m.threads().get(id).is_none_or(|r| {
+                        !m.visible(r)
+                            || r.state.snapshot.thread.active_turn_id.is_some()
+                            || !r.state.snapshot.pending_approvals.is_empty()
+                    }) || p.background.load(Ordering::Acquire)
+                        || p.in_flight();
+                    if busy_now {
+                        return Err("turn_active".into());
+                    }
+                }
+                m.revoke_claude_api_session(id);
+                p.close().await;
+                return Ok(resolved);
+            }
+            if !idle || p.background.load(Ordering::Acquire) || p.in_flight() {
+                return Err("turn_active".into());
+            }
+            return Err(e);
+        }
     }
     Ok(resolved)
 }
@@ -542,8 +825,17 @@ impl<'a> Lane<'a> {
     fn parent(self) -> Option<&'a str> { if let Self::Call(p) = self { Some(p) } else { None } }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrackedTask {
+    id: String,
+    tool_use_id: String,
+    step: String,
+    status: String,
+}
+
 #[derive(Default)]
 struct Stream {
+    cwd: Option<PathBuf>,
     main: Blocks,
     /// By tool call, with the `clock` of the last use. Only `MAX_LANES` ends an entry: background agents keep
     /// streaming after their `tool_result` and the turn's `result`, and losing one mid-message splits or overwrites its items.
@@ -556,6 +848,8 @@ struct Stream {
     announced: Option<String>,
     /// The model of the latest top-level answer in this turn.
     answering: Option<String>,
+    tasks: Vec<TrackedTask>,
+    next_task_seq: u64,
 }
 type TurnResultContext = (Option<String>, Option<(Option<String>, bool)>);
 
@@ -601,6 +895,88 @@ impl Stream {
         let res = need_result.then(|| (r.state.snapshot.thread.model.clone(), r.state.snapshot.thread.status == ThreadRunStatus::Stopping));
         Some((turn, res))
     }
+    fn plan_steps(&self) -> Vec<PlanStep> {
+        self.tasks.iter().map(|t| PlanStep { step: t.step.clone(), status: t.status.clone() }).collect()
+    }
+    fn apply_plan_block(&mut self, b: &Value) -> Option<Vec<PlanStep>> {
+        if b["type"] != "tool_use" {
+            return None;
+        }
+        match b["name"].as_str() {
+            Some("TodoWrite") => {
+                let steps = todo_steps(b)?;
+                self.tasks.clear();
+                Some(steps)
+            }
+            Some("TaskCreate") => {
+                let input = &b["input"];
+                let step = ["subject", "title", "content"]
+                    .into_iter()
+                    .find_map(|k| string(input, k).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))?;
+                let status = string(input, "status")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "pending".into());
+                let tool_use_id = string(b, "id").unwrap_or_default();
+                if !tool_use_id.is_empty()
+                    && let Some(existing) = self.tasks.iter_mut().find(|t| t.tool_use_id == tool_use_id)
+                {
+                    existing.step = step;
+                    if string(input, "status").is_some() {
+                        existing.status = status;
+                    }
+                } else {
+                    self.next_task_seq += 1;
+                    let id = json_task_id(&input["id"])
+                        .or_else(|| json_task_id(&input["taskId"]))
+                        .unwrap_or_else(|| self.next_task_seq.to_string());
+                    if let Ok(n) = id.parse::<u64>() {
+                        self.next_task_seq = self.next_task_seq.max(n);
+                    }
+                    self.tasks.push(TrackedTask { id, tool_use_id, step, status });
+                }
+                Some(self.plan_steps())
+            }
+            Some("TaskUpdate") => {
+                let input = &b["input"];
+                let target = json_task_id(&input["taskId"])
+                    .or_else(|| json_task_id(&input["task_id"]))
+                    .or_else(|| json_task_id(&input["id"]))?;
+                let new_status = string(input, "status").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let new_step = ["subject", "title", "content"]
+                    .into_iter()
+                    .find_map(|k| string(input, k).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()));
+                if new_status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("deleted")) {
+                    let before = self.tasks.len();
+                    self.tasks.retain(|t| t.id != target && t.tool_use_id != target);
+                    return (self.tasks.len() != before).then(|| self.plan_steps());
+                }
+                if let Some(existing) = self.tasks.iter_mut().find(|t| t.id == target || t.tool_use_id == target) {
+                    if let Some(step) = new_step {
+                        existing.step = step;
+                    }
+                    if let Some(status) = new_status {
+                        existing.status = status;
+                    }
+                    return Some(self.plan_steps());
+                }
+                if let Some(step) = new_step {
+                    if let Ok(n) = target.parse::<u64>() {
+                        self.next_task_seq = self.next_task_seq.max(n);
+                    }
+                    self.tasks.push(TrackedTask {
+                        id: target,
+                        tool_use_id: string(b, "id").unwrap_or_default(),
+                        step,
+                        status: new_status.unwrap_or_else(|| "pending".into()),
+                    });
+                    return Some(self.plan_steps());
+                }
+                None
+            }
+            _ => None,
+        }
+    }
     #[optimize(speed)]
     fn frame(&mut self, m: &HarnessManager, p: &Arc<Pipe>, id: &str, v: &Value) {
         let Some(kind) = v["type"].as_str() else { return };
@@ -614,12 +990,41 @@ impl Stream {
             }
         }
         let parent = v["parent_tool_use_id"].as_str();
+        let auto_starts_turn = parent.is_none()
+            && v["agent_id"].is_null()
+            && (kind == "assistant"
+                || (kind == "control_request" && matches!(v["request"]["subtype"].as_str(), Some("can_use_tool" | "elicitation")))
+                || (kind == "stream_event"
+                    && matches!(v["event"]["type"].as_str(), Some("message_start" | "content_block_start" | "content_block_delta"))));
+        if auto_starts_turn {
+            let auto_turn = uid();
+            let mut opened = false;
+            m.publish(id, Some(&auto_turn), |r| {
+                if r.generation != p.generation || r.closing || !m.visible(r) || r.state.snapshot.thread.active_turn_id.is_some() {
+                    return None;
+                }
+                opened = true;
+                Some(Payload::TurnStarted {
+                    turn_id: auto_turn.clone(),
+                    model: r.state.snapshot.thread.model.clone(),
+                })
+            });
+            if opened && !self.tasks.is_empty() {
+                m.publish_event(id, Some(&auto_turn), Payload::PlanUpdated {
+                    explanation: None,
+                    steps: self.plan_steps(),
+                });
+            }
+        }
         let need_turn = !matches!(kind, "control_response" | "control_cancel_request")
             && !(kind == "system" && v["subtype"] == "init")
             && !(kind == "stream_event" && v["event"]["type"] == "message_start");
         let Some((turn, res_meta)) = self.resolve_context(m, id, parent, need_turn, kind == "result") else { return };
         let turn = turn.as_deref();
         if kind == "system" && v["subtype"] == "init" && key_billed(v) { p.login_disabled.store(true, Ordering::Release); }
+        if kind == "system" && matches!(v["subtype"].as_str(), Some("init" | "status")) && let Some(mode) = v["permissionMode"].as_str() {
+            record_permission_mode(m, p, id, mode);
+        }
         if login_limit_reached(kind, v) {
             let model = m.thread_model(id);
             let info = &v["rate_limit_info"];
@@ -653,21 +1058,125 @@ impl Stream {
                 {
                     let bare = |name: &str| name.trim_start_matches('/').to_lowercase();
                     let terminal: HashSet<String> = array(&v["terminal_slash_commands"]).filter_map(Value::as_str).map(bare).collect();
-                    cmds.retain(|name| {
-                        let k = bare(name);
-                        !k.starts_with("__") && !terminal.contains(&k) && !INTERNAL_OR_TUI.contains(&k.as_str())
-                    });
-                    let changed = {
-                        let mut known = lock(&m.inner.claude.commands);
-                        let changed = *known != cmds;
-                        if changed { *known = cmds; }
-                        changed
-                    };
+                    cmds.retain(|name| !terminal.contains(&bare(name)));
+                    let filtered: Vec<String> = cmds.into_iter().filter_map(|n| allowed_live_command_name(&n)).collect();
+                    let changed = m.inner.claude.merge_live_catalog(self.cwd.as_deref(), filtered, Vec::new());
                     if changed {
                         *lock(&m.inner.capability_cache) = None;
                         m.inner.claude.save_cache();
                     }
                 }
+            }
+            "system" if v["subtype"] == "hook_started" => {
+                if let Some(r) = m.threads_mut().get_mut(id) {
+                    r.last_activity = Instant::now();
+                }
+            }
+            "system" if v["subtype"] == "hook_progress" => {
+                let hook_id = v["hook_id"].as_str().or_else(|| v["uuid"].as_str()).map(str::trim).filter(|s| !s.is_empty());
+                let hook = v["hook_name"].as_str().or_else(|| v["hook_event"].as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("hook");
+                if let (Some(hid), Some(text)) = (hook_id, hook_output_text(v)) {
+                    let item_id = format!("hook:{hid}");
+                    m.publish(id, turn, |r| {
+                        let mut i = r.state.snapshot.items.iter().rev().find(|i| i.id == item_id).cloned()
+                            .unwrap_or_else(|| item(item_id, turn, ChatItemKind::Artifact, v.clone()));
+                        if i.turn_id.is_none() && turn.is_some() {
+                            i.turn_id = turn.map(str::to_owned);
+                        }
+                        i.title = Some(hook.to_owned());
+                        i.text = text;
+                        i.status = Some("in_progress".into());
+                        i.metadata = v.clone();
+                        Some(Payload::ItemUpserted { item: i })
+                    });
+                } else if let Some(r) = m.threads_mut().get_mut(id) {
+                    r.last_activity = Instant::now();
+                }
+            }
+            "system" if v["subtype"] == "hook_response" => {
+                let outcome = v["outcome"].as_str().unwrap_or_default();
+                let failed = matches!(outcome, "error" | "blocked")
+                    || (!matches!(outcome, "success" | "cancelled") && v["exit_code"].as_i64().is_some_and(|c| c != 0));
+                let hook = v["hook_name"].as_str().or(v["hook_event"].as_str()).unwrap_or("hook");
+                let hook_item_id = v["hook_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|hid| format!("hook:{hid}"));
+                let detail = ["stderr", "output", "stdout"]
+                    .into_iter()
+                    .find_map(|k| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()));
+                let mut finalized_existing = false;
+                if let Some(ref item_id) = hook_item_id {
+                    m.publish(id, turn, |r| {
+                        let mut i = r.state.snapshot.items.iter().rev().find(|i| &i.id == item_id)?.clone();
+                        finalized_existing = true;
+                        i.metadata = v.clone();
+                        if failed {
+                            i.title = Some("warning".into());
+                            i.status = Some("failed".into());
+                            let d = detail.or_else(|| {
+                                let prev = i.text.trim();
+                                (!prev.is_empty()).then_some(prev)
+                            });
+                            i.text = match d {
+                                Some(d) => format!("Hook {hook} ({outcome}): {d}"),
+                                None if !outcome.is_empty() => format!("Hook {hook} ({outcome})"),
+                                None => format!("Hook {hook} failed"),
+                            };
+                        } else {
+                            i.status = Some(if outcome == "cancelled" { "interrupted" } else { "completed" }.into());
+                            if let Some(out) = hook_output_text(v) {
+                                i.text = out;
+                            }
+                        }
+                        Some(Payload::ItemUpserted { item: i })
+                    });
+                }
+                if !finalized_existing {
+                    if failed {
+                        let text = match detail {
+                            Some(d) => format!("Hook {hook} ({outcome}): {d}"),
+                            None if !outcome.is_empty() => format!("Hook {hook} ({outcome})"),
+                            None => format!("Hook {hook} failed"),
+                        };
+                        // A `SessionStart` hook runs before there is a turn.
+                        publish_completed(m, id, turn, v, ChatItemKind::Artifact, Some("warning"), text);
+                    } else if let Some(r) = m.threads_mut().get_mut(id) {
+                        r.last_activity = Instant::now();
+                    }
+                }
+            }
+            "system" if v["subtype"] == "task_notification" => {
+                let tool_id = v["tool_use_id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let task_id = v["task_id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                if tool_id.is_none() && task_id.is_none() { return; }
+                m.publish(id, turn, |r| {
+                    let known = tool_id
+                        .and_then(|tid| r.state.snapshot.items.iter().rev().find(|i| i.id == tid))
+                        .or_else(|| {
+                            let tk = task_id?;
+                            r.state.snapshot.items.iter().rev().find(|i| {
+                                let res = &i.metadata["tool_use_result"];
+                                res["backgroundTaskId"].as_str() == Some(tk) || res["agentId"].as_str() == Some(tk)
+                            })
+                        })?;
+                    let was_async_in_progress = known.status.as_deref() == Some("in_progress")
+                        || (is_async_tool_result(&known.metadata["tool_use_result"])
+                            && known.metadata.get("task_notification").is_none());
+                    let mut i = known.clone();
+                    match v["status"].as_str() {
+                        Some(status @ ("completed" | "failed")) => i.status = Some(status.into()),
+                        Some("stopped") => i.status = Some("interrupted".into()),
+                        _ => {}
+                    }
+                    i.metadata["task_notification"] = v.clone();
+                    if let Some(summary) = string(v, "summary").filter(|s| !s.trim().is_empty()) {
+                        if i.text.is_empty() {
+                            i.text = summary;
+                        } else if was_async_in_progress {
+                            i.text = format!("{}\n\n{}", i.text.trim_end(), summary.trim());
+                        }
+                    }
+                    (i.status != known.status || i.text != known.text || i.metadata != known.metadata)
+                        .then_some(Payload::ItemUpserted { item: i })
+                });
             }
             "system" if v["subtype"] == "local_command_output" => {
                 let Some(text) = tool_result_text(&v["content"]).filter(|t| !t.trim().is_empty()) else { return };
@@ -687,13 +1196,33 @@ impl Stream {
                 self.assistant(m, id, turn, lane, v);
             }
             "user" => {
+                let main_lane = parent.is_none() && v["agent_id"].is_null();
                 for b in array(&v["message"]["content"]).filter(|b| b["type"] == "tool_result") {
                     let Some(tool) = b["tool_use_id"].as_str() else { continue };
-                    let (output, result, detail) = (tool_result_text(&b["content"]), b.clone(), v["tool_use_result"].clone());
+                    let output = tool_result_text(&b["content"]);
+                    let is_error = b["is_error"] == true;
+                    let detail_ref = b.get("tool_use_result").filter(|x| !x.is_null()).unwrap_or(&v["tool_use_result"]);
+                    if main_lane && !is_error
+                        && let Some(task) = self.tasks.iter_mut().find(|t| t.tool_use_id == tool)
+                        && let Some(auth_id) = extract_created_task_id(detail_ref, output.as_deref())
+                    {
+                        if let Ok(n) = auth_id.parse::<u64>() {
+                            self.next_task_seq = self.next_task_seq.max(n);
+                        }
+                        task.id = auth_id;
+                    }
+                    let (result, detail) = (b.clone(), detail_ref.clone());
+                    let status = if is_error {
+                        "failed"
+                    } else if is_async_tool_result(&detail) {
+                        "in_progress"
+                    } else {
+                        "completed"
+                    };
                     m.publish(id, turn, |r| {
                         let mut i = r.state.snapshot.items.iter().rev().find(|i| i.id == tool).cloned()
                             .unwrap_or_else(|| item(tool.into(), turn, ChatItemKind::ToolCall, json!({})));
-                        i.status = Some(if b["is_error"] == true { "failed" } else { "completed" }.into());
+                        i.status = Some(status.into());
                         // Claude reads what was sent during the turn together with the first results that come after it.
                         i.timestamp = now();
                         if let Some(output) = output { i.text = output; }
@@ -825,6 +1354,9 @@ impl Stream {
             meta["block"] = std::mem::take(&mut i.metadata);
             i.metadata = meta;
             m.publish_event(id, turn, Payload::ItemUpserted { item: i });
+            if matches!(lane, Lane::Main) && let Some(steps) = self.apply_plan_block(b) {
+                m.publish_event(id, turn, Payload::PlanUpdated { explanation: None, steps });
+            }
         }
         if !single { self.blocks(lane).uncommitted.clear(); }
     }
@@ -838,6 +1370,71 @@ fn record_model(m: &HarnessManager, p: &Pipe, id: &str, model: &str, same: impl 
         (thread.model, thread.updated_at) = (Some(model.to_owned()), now());
         Some(Payload::ThreadUpdated { thread })
     });
+}
+/// Follows a mode the CLI changed itself, as when an approved plan ends plan mode. Only during a turn: what a starting
+/// CLI reports may still be the user's own default, which `launch` then replaces with the thread's mode.
+fn record_permission_mode(m: &HarnessManager, p: &Pipe, id: &str, mode: &str) {
+    if mode != "manual" && !PERMISSION_MODES.contains(&mode) { return; }
+    let asks = |mode: &str| matches!(mode, "default" | "manual");
+    m.publish(id, None, |r| {
+        let thread = &r.state.snapshot.thread;
+        if r.generation != p.generation || thread.active_turn_id.is_none() { return None; }
+        let ProviderSettings::Claude(s) = &thread.settings else { return None };
+        let known = s.permission_mode.as_deref()?;
+        // Two names for the same mode; the user's choice of name is kept.
+        if known == mode || asks(known) && asks(mode) { return None; }
+        let settings = ProviderSettings::Claude(ClaudeSettings { permission_mode: Some(mode.to_owned()), ..s.clone() });
+        let mut thread = thread.clone();
+        (thread.settings, thread.updated_at) = (settings, now());
+        Some(Payload::ThreadUpdated { thread })
+    });
+}
+fn is_async_tool_result(result: &Value) -> bool {
+    result["isAsync"] == true
+        || result["status"] == "async_launched"
+        || result["backgroundTaskId"].as_str().is_some_and(|s| !s.is_empty())
+        || result["backgroundOutputPath"].as_str().is_some_and(|s| !s.is_empty())
+}
+fn json_task_id(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let s = s.trim().trim_start_matches('#');
+            (!s.is_empty()).then(|| s.to_owned())
+        }
+        Value::Number(n) => n.as_i64().map(|i| i.to_string()).or_else(|| n.as_u64().map(|u| u.to_string())),
+        _ => None,
+    }
+}
+fn extract_created_task_id(tool_use_result: &Value, output: Option<&str>) -> Option<String> {
+    json_task_id(&tool_use_result["task"]["id"])
+        .or_else(|| json_task_id(&tool_use_result["id"]))
+        .or_else(|| json_task_id(&tool_use_result["taskId"]))
+        .or_else(|| {
+            let text = output?;
+            let pos = text.to_ascii_lowercase().find("task #")?;
+            let id: String = text[pos + 6..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+            (!id.is_empty()).then_some(id)
+        })
+}
+fn hook_output_text(v: &Value) -> Option<String> {
+    if let Some(out) = v["output"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(out.to_owned());
+    }
+    let parts: Vec<&str> = ["stdout", "stderr"]
+        .into_iter()
+        .filter_map(|k| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+/// The to-do list a `TodoWrite` call sets. An empty list clears the plan; one without a readable entry is ignored.
+fn todo_steps(b: &Value) -> Option<Vec<PlanStep>> {
+    if b["type"] != "tool_use" || b["name"] != "TodoWrite" { return None; }
+    let todos = b["input"]["todos"].as_array()?;
+    let steps: Vec<_> = todos.iter().filter_map(|t| Some(PlanStep {
+        step: string(t, "content").filter(|s| !s.trim().is_empty())?,
+        status: string(t, "status").unwrap_or_else(|| "pending".into()),
+    })).collect();
+    (todos.is_empty() || !steps.is_empty()).then_some(steps)
 }
 fn publish_completed(m: &HarnessManager, id: &str, turn: Option<&str>, v: &Value, kind: ChatItemKind, title: Option<&str>, text: String) {
     let mut i = item(string(v, "uuid").unwrap_or_else(uid), turn, kind, v.clone());
@@ -918,18 +1515,142 @@ fn send_async(p: &Arc<Pipe>, msg: Value) {
     let p = p.clone();
     tokio::spawn(async move { let _ = p.send(msg).await; });
 }
+fn parse_elicitation_bool(s: &str) -> Option<bool> {
+    if s.eq_ignore_ascii_case("yes") || s.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if s.eq_ignore_ascii_case("no") || s.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+fn elicitation_questions(fields: &Value) -> Vec<UserInputQuestion> {
+    fields.as_object().into_iter().flatten().map(|(key, field)| {
+        let text = |k: &str| string(field, k).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| key.clone());
+        let multi_select = field["type"] == "array";
+        let options = if field["type"] == "boolean" {
+            vec![
+                UserInputOption { label: "Yes".into(), description: None },
+                UserInputOption { label: "No".into(), description: None },
+            ]
+        } else {
+            let src = if multi_select { &field["items"] } else { field };
+            let names = src["enumNames"].as_array();
+            array(&src["enum"])
+                .enumerate()
+                .filter_map(|(idx, val)| {
+                    let label = val.as_str().map(str::to_owned)
+                        .or_else(|| val.as_i64().map(|n| n.to_string()))
+                        .or_else(|| val.as_f64().map(|n| n.to_string()))?;
+                    let description = names
+                        .and_then(|ns| ns.get(idx))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    Some(UserInputOption { label, description })
+                })
+                .collect()
+        };
+        UserInputQuestion {
+            id: key.clone(),
+            header: text("title"),
+            question: text("description"),
+            is_secret: field["format"] == "password" || field["writeOnly"].as_bool() == Some(true),
+            multi_select,
+            options,
+        }
+    }).collect()
+}
+fn elicitation_content(fields: &Value, answers: &std::collections::BTreeMap<String, Vec<String>>) -> Value {
+    let mut content = json!({});
+    for (key, field) in fields.as_object().into_iter().flatten() {
+        let Some(given) = answers.get(key) else { continue };
+        if field["type"] == "array" {
+            let items: Vec<Value> = given
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| match field["items"]["type"].as_str() {
+                    Some("integer") => s.parse::<i64>().map(Value::from).unwrap_or_else(|_| json!(s)),
+                    Some("number") => serde_json::from_str::<serde_json::Number>(s).map(Value::Number).unwrap_or_else(|_| json!(s)),
+                    Some("boolean") => parse_elicitation_bool(s).map(Value::from).unwrap_or_else(|| json!(s)),
+                    _ => json!(s),
+                })
+                .collect();
+            content[key.as_str()] = Value::Array(items);
+            continue;
+        }
+        let Some(first) = given.iter().map(|s| s.trim()).find(|s| !s.is_empty()) else { continue };
+        let typed = match field["type"].as_str() {
+            Some("boolean") => parse_elicitation_bool(first).map(Value::from),
+            Some("integer") => first.parse::<i64>().ok().map(Value::from),
+            Some("number") => serde_json::from_str::<serde_json::Number>(first).ok().map(Value::Number),
+            _ => None,
+        };
+        content[key.as_str()] = typed.unwrap_or_else(|| json!(first));
+    }
+    content
+}
+fn elicitation_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>, key: Value, r: &Value) {
+    let server = ["mcp_server_name", "server_name", "serverName"]
+        .into_iter()
+        .find_map(|k| string(r, k).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()));
+    let title = server.as_deref().unwrap_or("MCP elicitation");
+    let mut a = request(id, turn.map(str::to_owned), Provider::Claude, ApprovalKind::McpElicitation, title);
+    a.tool_name = server;
+    a.tool_input = Some(r.clone());
+    a.suppress_always_allow_rule = true;
+    let desc_parts: Vec<&str> = ["message", "url"]
+        .into_iter()
+        .filter_map(|k| r[k].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .collect();
+    a.description = (!desc_parts.is_empty()).then(|| desc_parts.join("\n"));
+    let schema = r.get("requested_schema").or_else(|| r.get("requestedSchema")).unwrap_or(&Value::Null);
+    let fields = schema["properties"].clone();
+    let url_mode = r["mode"] == "url" || (!fields.is_object() && r["url"].as_str().is_some_and(|s| !s.trim().is_empty()));
+    if fields.is_object() {
+        a.questions = elicitation_questions(&fields);
+    }
+    m.approval(p, key.clone(), a, Duration::MAX, move |decision| {
+        let action = match decision.as_ref().map(|d| d.decision.as_str()) {
+            Some("accept" | "accept_session") => "accept",
+            Some("cancel") | Some(TIMEOUT_DECISION) => "cancel",
+            _ => "decline",
+        };
+        let mut response = json!({"action": action});
+        if action == "accept" {
+            let content = decision.map(|d| {
+                if let Some(updated) = d.updated_input.filter(|u| !u.is_null()) {
+                    return updated;
+                }
+                if url_mode || !fields.is_object() {
+                    return json!({});
+                }
+                d.answers.as_ref().map_or_else(|| json!({}), |ans| elicitation_content(&fields, ans))
+            }).unwrap_or_else(|| json!({}));
+            response["content"] = content;
+        }
+        json!({"type":"control_response","response":{"subtype":"success","request_id":key,"response":response}})
+    });
+}
 fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>, v: &Value) {
     let (key, r) = (v["request_id"].clone(), &v["request"]);
+    if r["subtype"] == "elicitation" {
+        return elicitation_request(m, p, id, turn, key, r);
+    }
     if r["subtype"] != "can_use_tool" {
         return send_async(p, json!({"type":"control_response","response":{"subtype":"error","request_id":key,"error":"Unsupported control request"}}));
     }
     let name = r["tool_name"].as_str().unwrap_or("Tool");
     let is_question = name == "AskUserQuestion";
-    let bypass = !is_question && m.threads().get(id).filter(|t| m.visible(t)).is_some_and(|t| {
+    // Both wait for the user in every mode: one asks a question, the other shows a plan to approve.
+    let bypass = !is_question && name != "ExitPlanMode" && m.threads().get(id).filter(|t| m.visible(t)).is_some_and(|t| {
         matches!(&t.state.snapshot.thread.settings, ProviderSettings::Claude(s) if s.permission_mode.as_deref() == Some("bypassPermissions"))
     });
     if bypass {
-        return send_async(p, json!({"type":"control_response","response":{"subtype":"success","request_id":key,"response":{"behavior":"allow","updatedInput":r["input"]}}}));
+        let updated_input = r.get("input").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
+        return send_async(p, json!({"type":"control_response","response":{"subtype":"success","request_id":key,"response":{"behavior":"allow","updatedInput":updated_input}}}));
     }
     let mut a = request(id, turn.map(str::to_owned), Provider::Claude, if is_question { ApprovalKind::UserInput } else { ApprovalKind::ToolUse }, name);
     let input = r["input"].clone();
@@ -945,7 +1666,7 @@ fn tool_request(m: &HarnessManager, p: &Arc<Pipe>, id: &str, turn: Option<&str>,
             a.options.insert(1.min(a.options.len()), ApprovalOption { id: "accept_session".into(), label: "accept session".into(), style: "secondary".into() });
         }
     }
-    m.approval(p, key.clone(), a, APPROVAL_TIMEOUT, move |decision| {
+    m.approval(p, key.clone(), a, Duration::MAX, move |decision| {
         let response = match decision {
             Some(d) if matches!(d.decision.as_str(), "accept" | "accept_session") => {
                 let (mut input, mut allow) = (input, json!({"behavior":"allow"}));
@@ -1535,7 +2256,9 @@ done
         assert_eq!(reply["response"]["response"], json!({"behavior":"allow","updatedInput":input,"updatedPermissions":[{"type":"addRules","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"ls:*"}],"destination":"session"}]}));
         let cap = &m.probe_capabilities().await[1];
         assert_eq!(model_rows(&cap.models), [("opus", "Opus 5.5", true), ("haiku", "Haiku 5.5", false)]);
-        assert!(["btw", "help", "fixture-init"].iter().all(|cmd| cap.slash_commands.iter().any(|c| c == cmd)));
+        assert!(["btw", "help"].iter().all(|cmd| cap.slash_commands.iter().any(|c| c == cmd)));
+        assert!(!cap.slash_commands.iter().any(|c| c == "fixture-init"), "project init commands stay scoped to cwd");
+        assert!(m.inner.claude.live_commands_for(cli.cwd().as_deref()).iter().any(|c| c == "fixture-init"));
         assert_eq!(cap.permission_modes[..2], ["default", "manual"]);
         m.shutdown().await;
     }
@@ -1804,7 +2527,9 @@ done
         let thread = cli.create_with(&m, s.clone(), None, "create").await.unwrap();
         assert_eq!(thread.settings, ProviderSettings::Claude(s));
         let cap = &m.probe_capabilities().await[1];
-        assert!(["btw", "help", "fixture-command"].iter().all(|cmd| cap.slash_commands.iter().any(|c| c == cmd)));
+        assert!(["btw", "help"].iter().all(|cmd| cap.slash_commands.iter().any(|c| c == cmd)));
+        assert!(!cap.slash_commands.iter().any(|c| c == "fixture-command"), "cwd thread commands do not leak globally");
+        assert!(m.inner.claude.live_commands_for(cli.cwd().as_deref()).iter().any(|c| c == "fixture-command"));
         assert_eq!(cap.models, fallback_models());
         assert!(!cap.permission_modes.iter().any(|mode| mode == "manual"));
         m.shutdown().await;
@@ -1819,6 +2544,25 @@ done
             assert!(matches!(&thread.settings, ProviderSettings::Claude(c) if c.permission_mode.as_deref() == Some(mode)));
             m.shutdown().await;
         }
+        // Resuming an old `default` session into `bypassPermissions` re-asserts `bypassPermissions` via `set_permission_mode` when permitted.
+        let body = [
+            initialized(json!({"current_permission_mode":"default"})),
+            "read -r _\n".into(),
+            emit(json!({"type":"control_response","response":{"subtype":"success","request_id":"c2","response":{}}})),
+            "cat > /dev/null\n".into(),
+        ].concat();
+        let cli = Cli::new("fixture 1.0", &body);
+        let m = cli.manager();
+        let resumed = m.create_thread(
+            Provider::Claude,
+            cli.cwd(),
+            Some("saved-default-sess".into()),
+            Some(ProviderSettings::Claude(ClaudeSettings { permission_mode: Some("bypassPermissions".into()), ..Default::default() })),
+            None,
+            "resume-bypass",
+        ).await.unwrap();
+        assert!(matches!(&resumed.settings, ProviderSettings::Claude(c) if c.permission_mode.as_deref() == Some("bypassPermissions")));
+        m.shutdown().await;
     }
 
     #[tokio::test]
@@ -1843,7 +2587,120 @@ done
         }
     }
 
-    const FAILING_INIT: &str = "echo spawned >> \"$0.count\"\nexit 1\n";
+    #[tokio::test]
+    async fn a_plan_waits_for_approval_even_when_permissions_are_bypassed() {
+        let body = [
+            initialized(json!({"current_permission_mode":"bypassPermissions"})), "read -r _\n".into(),
+            emit(json!({"type":"control_request","request_id":"plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"Build it"}}})),
+            "cat > /dev/null\n".into(),
+        ].concat();
+        let cli = Cli::new("fixture 1.0", &body);
+        let m = cli.manager();
+        let s = ClaudeSettings { permission_mode: Some("bypassPermissions".into()), ..Default::default() };
+        let id = cli.create_with(&m, s, Some("plan"), "create").await.unwrap().thread_id;
+        let a = until(&m, &id, |s| !s.pending_approvals.is_empty()).await.pending_approvals.remove(0);
+        assert_eq!((a.tool_name.as_deref(), a.kind, a.tool_input), (Some("ExitPlanMode"), ApprovalKind::ToolUse, Some(json!({"plan":"Build it"}))));
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hook_failures_are_shown_without_a_turn_and_events_need_a_new_cli() {
+        let hook = |outcome: &str, code: i32| emit(json!({
+            "type":"system","subtype":"hook_response","uuid":outcome,"hook_name":"SessionStart:startup","outcome":outcome,"exit_code":code,"stderr":"boom",
+        }));
+        let body = [
+            "printf '%s\\n' \"$@\" > \"$0.args\"\n".into(), hook("success", 0), hook("cancelled", 130), hook("error", 1),
+            initialized(json!({})), "cat > /dev/null\n".into(),
+        ].concat();
+        for (version, passed) in [("fixture 1.0", false), ("2.1.349 (Claude Code)", false), ("2.1.350 (Claude Code)", true)] {
+            let cli = Cli::new(version, &body);
+            let m = cli.manager();
+            let id = cli.create(&m, None).await.unwrap();
+            let items = m.get_snapshot(&id).unwrap().items;
+            assert_eq!(items.iter().map(|i| (i.text.as_str(), i.title.as_deref(), i.turn_id.as_deref())).collect::<Vec<_>>(),
+                [("Hook SessionStart:startup (error): boom", Some("warning"), None)]);
+            assert_eq!(lines(&cli, "claude.args").iter().any(|a| a == "--include-hook-events"), passed, "{version}");
+            m.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_mode_follows_what_the_cli_reports_during_a_turn() {
+        let reports = |subtype: &str, mode: &str| emit(json!({"type":"system","subtype":subtype,"session_id":"native-1","permissionMode":mode}));
+        for (picked, reported, expected) in [
+            (Some("plan"), "acceptEdits", Some("acceptEdits")), (Some("plan"), "manual", Some("manual")),
+            (Some("plan"), "unheard-of", Some("plan")), (Some("manual"), "default", Some("manual")), (None, "acceptEdits", None),
+        ] {
+            for subtype in ["init", "status"] {
+                let body = [
+                    reports("status", "dontAsk"), initialized(json!({})), "read -r _\n".into(), init(HAIKU),
+                    reports(subtype, reported), ends(), "cat >/dev/null\n".into(),
+                ].concat();
+                let cli = Cli::new("fixture", &body);
+                let m = cli.manager();
+                let s = ClaudeSettings { permission_mode: picked.map(str::to_owned), ..Default::default() };
+                let thread = cli.create_with(&m, s, Some("hi"), "create").await.unwrap();
+                let done = until(&m, &thread.thread_id, |s| s.thread.last_completed_seq.is_some()).await.thread;
+                assert_eq!(done.settings, ProviderSettings::Claude(ClaudeSettings { permission_mode: expected.map(str::to_owned), ..Default::default() }),
+                    "{subtype}: {picked:?} -> {reported}");
+                m.shutdown().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn todo_lists_become_the_plan_and_background_tasks_report_back() {
+        let call = |parent: Option<&str>, id: &str, name: &str, input: Value| emit(json!({"type":"assistant","parent_tool_use_id":parent,
+            "message":{"id":format!("m-{id}"),"model":HAIKU,"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}}));
+        let result = |id: &str, text: &str| emit(json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":text}]}}));
+        let notice = |id: &str, status: &str| emit(json!({"type":"system","subtype":"task_notification","task_id":"b","tool_use_id":id,"status":status,"summary":"summed up"}));
+        let body = [
+            initialized(json!({})), "read -r _\n".into(), init(HAIKU),
+            call(None, "todo", "TodoWrite", json!({"todos":[{"content":"Read","status":"completed"},{"content":"Build","status":"pending"},{"status":"pending"}]})),
+            call(None, "quiet", "Bash", json!({})), result("quiet", ""), call(None, "chatty", "Bash", json!({})), result("chatty", "started"),
+            call(Some("quiet"), "helper", "TodoWrite", json!({"todos":[{"content":"Not the main plan","status":"pending"}]})),
+            ends(), notice("unknown", "failed"), notice("quiet", "completed"), notice("chatty", "failed"), "cat >/dev/null\n".into(),
+        ].concat();
+        let cli = Cli::new("fixture", &body);
+        let m = cli.manager();
+        let id = cli.create(&m, Some("hi")).await.unwrap();
+        let done = until(&m, &id, |s| s.items.iter().any(|i| i.id == "chatty" && i.status.as_deref() == Some("failed"))).await;
+        let step = |step: &str, status: &str| PlanStep { step: step.into(), status: status.into() };
+        assert_eq!(done.latest_plan, [step("Read", "completed"), step("Build", "pending")]);
+        let shown = |id: &str| done.items.iter().find(|i| i.id == id).map(|i| (i.status.as_deref(), i.text.as_str()));
+        assert_eq!(shown("quiet"), Some((Some("completed"), "summed up")));
+        assert_eq!(shown("chatty"), Some((Some("failed"), "started")), "a summary does not replace the output");
+        assert_eq!(shown("unknown"), None);
+        m.shutdown().await;
+    }
+
+    #[test]
+    fn only_readable_todo_lists_change_the_plan() {
+        let steps = |todos: Value| todo_steps(&json!({"type":"tool_use","name":"TodoWrite","input":{"todos":todos}})).map(|s| s.len());
+        assert_eq!([steps(json!([])), steps(json!([{"content":"a"}])), steps(json!([{"content":" "}])), steps(json!("a")), steps(Value::Null)],
+            [Some(0), Some(1), None, None, None]);
+    }
+
+    #[test]
+    fn a_users_skill_may_share_the_name_of_an_internal_command() {
+        let entries = parse_command_entries(&json!([
+            {"name":"focus","description":"Terminal focus","builtin":true},
+            {"name":"color","description":"Pick a palette","source":"user","aliases":["config"]},
+            {"name":"rc","description":"Still blocked","source":"user"},
+        ]));
+        assert_eq!(entries.iter().map(|e| (e.name.as_str(), e.source.as_str(), e.aliases.len())).collect::<Vec<_>>(), [("color", "skill", 1)]);
+        let dir = Cli::new("fixture", "");
+        let path = dir.0.join("cache.json");
+        let cache = ClaudeModelsCache {
+            version: MODELS_CACHE_VERSION, cli_version: "1".into(), probed_at_unix: 1, models: fallback_models(), commands: vec![], command_entries: entries.clone(),
+        };
+        fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        let manager = ClaudeManager::new(dir.0.join("claude"));
+        manager.configure_cache_path(path);
+        assert_eq!(manager.live_command_entries(), entries, "and survives a restart");
+    }
+
+    const FAILING_INIT: &str ="echo spawned >> \"$0.count\"\nexit 1\n";
     fn spawn_count(cli: &Cli) -> usize { fs::read_to_string(cli.0.join("claude.count")).map_or(0, |s| s.lines().count()) }
     fn version_count(cli: &Cli) -> usize { fs::read_to_string(cli.0.join("claude.versions")).map_or(0, |s| s.lines().count()) }
     /// `claude` as the native installer leaves it: a symlink to `versions/<number>`.
@@ -2049,5 +2906,448 @@ done
             assert!(m.list_threads().is_empty());
             m.shutdown().await;
         }
+    }
+
+    #[test]
+    fn parse_command_entries_preserves_plugin_skills_aliases_and_strips_source_suffix() {
+        let raw = json!([
+            {"name": "frontend-design:frontend-design", "description": "Distinctive frontend UI", "aliases": ["frontend-design"]},
+            {"name": "ego-browser", "description": "Drive Chromium (user)", "descriptionEnding": " (user)", "source": "user"},
+            {"name": "deep-research", "description": "Multi-step research", "source": "workflow", "builtin": true},
+            {"name": "advisor", "description": "Configure advisor model", "builtin": true, "argumentHint": "[model]"},
+            {"name": "remote-control", "description": "Cloud bridge", "builtin": true},
+            {"name": "help"}
+        ]);
+        let entries = parse_command_entries(&raw);
+        let summary: Vec<_> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.source.as_str(), e.description.as_str(), e.argument_hint.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("frontend-design:frontend-design", "skill", "Distinctive frontend UI", None),
+                ("ego-browser", "skill", "Drive Chromium", None),
+                ("deep-research", "skill", "Multi-step research", None),
+                ("advisor", "builtin", "Configure advisor model", Some("[model]")),
+            ]
+        );
+        assert_eq!(entries[0].aliases, ["frontend-design"]);
+    }
+
+    #[test]
+    fn cwd_scoped_live_commands_isolate_projects_and_heal_stale_cache() {
+        let project_variants = parse_command_entries(&json!([
+            {"name": "p1", "description": "One", "source": "project"},
+            {"name": "p2", "description": "Two", "source": "projectSettings"},
+            {"name": "p3", "description": "Three", "source": "local"},
+            {"name": "p4", "description": "Four", "source": "localSettings"},
+            {"name": "p5", "description": "Five (Project)", "descriptionEnding": " (Project)", "source": "custom"},
+        ]));
+        assert!(project_variants.iter().all(|e| e.source == "project"));
+        assert_eq!(project_variants[4].description, "Five");
+
+        let dir = Cli::new("fixture", "");
+        let cache_path = dir.0.join("cache.json");
+        let stale_entries = parse_command_entries(&json!([
+            {"name": "leaked-proj", "description": "From old repo", "source": "project"},
+            {"name": "global-skill", "description": "User skill", "source": "user"},
+        ]));
+        let cache = ClaudeModelsCache {
+            version: MODELS_CACHE_VERSION,
+            cli_version: "1".into(),
+            probed_at_unix: 1,
+            models: fallback_models(),
+            commands: vec!["help".into(), "leaked-proj".into(), "global-skill".into()],
+            command_entries: stale_entries,
+        };
+        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        let m = cli_manager_with_cache(&dir, &cache_path);
+        assert_eq!(m.inner.claude.live_commands(), ["help", "global-skill"]);
+        assert_eq!(
+            m.inner.claude.live_command_entries().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["global-skill"]
+        );
+
+        let proj_a = dir.0.join("repo-a");
+        let sub_a = proj_a.join("packages/web");
+        let proj_b = dir.0.join("repo-b");
+        fs::create_dir_all(proj_a.join(".git")).unwrap();
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+
+        m.inner.claude.learn(
+            &m,
+            proj_a.to_str(),
+            &json!({
+                "commands": [
+                    {"name": "usage"},
+                    {"name": "advisor", "description": "Advisor", "builtin": true},
+                    {"name": "deploy-a", "description": "Deploy A", "source": "project"},
+                    {"name": "plugin-a:lint", "description": "Lint A", "source": "user"}
+                ]
+            }),
+        );
+        m.inner.claude.learn(
+            &m,
+            proj_b.to_str(),
+            &json!({
+                "commands": [
+                    {"name": "deploy-b", "description": "Deploy B", "source": "localSettings"}
+                ]
+            }),
+        );
+
+        let global_names = m.inner.claude.live_commands();
+        assert!(global_names.contains(&"usage".to_owned()) && global_names.contains(&"advisor".to_owned()));
+        assert!(!global_names.iter().any(|n| n == "deploy-a" || n == "plugin-a:lint" || n == "deploy-b"));
+
+        let for_sub_a = m.inner.claude.live_commands_for(sub_a.to_str());
+        assert!(for_sub_a.contains(&"deploy-a".to_owned()) && for_sub_a.contains(&"plugin-a:lint".to_owned()));
+        assert!(!for_sub_a.contains(&"deploy-b".to_owned()));
+        let entries_sub_a = m.inner.claude.live_command_entries_for(sub_a.to_str());
+        assert!(entries_sub_a.iter().any(|e| e.name == "deploy-a" && e.source == "project"));
+        assert!(!entries_sub_a.iter().any(|e| e.name == "deploy-b"));
+
+        let for_b = m.inner.claude.live_commands_for(proj_b.to_str());
+        assert!(for_b.contains(&"deploy-b".to_owned()) && !for_b.contains(&"deploy-a".to_owned()));
+
+        for idx in 0..80 {
+            let extra = dir.0.join(format!("extra-{idx}"));
+            m.inner.claude.learn(&m, extra.to_str(), &json!({"commands": [format!("cmd-{idx}")]}));
+        }
+        assert!(lock(&m.inner.claude.by_cwd).len() <= MAX_CWD_COMMANDS);
+    }
+
+    fn cli_manager_with_cache(cli: &Cli, cache_path: &Path) -> HarnessManager {
+        let m = cli.manager();
+        m.inner.claude.configure_cache_path(cache_path.to_path_buf());
+        m
+    }
+
+    #[tokio::test]
+    async fn bypass_permissions_adds_flag_and_relaunches_when_control_refuses_in_place() {
+        let cli = Cli::new("2.1.500 (Claude Code)", &format!(r#"root=${{0%/*}}
+printf '%s\n' "$*" >> "$root/argv"
+allow_bypass=0
+case "$*" in *--allow-dangerously-skip-permissions*) allow_bypass=1 ;; esac
+while read -r frame; do
+  id=$(printf '%s' "$frame" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$frame" in
+    *'"initialize"'*) printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$id" ;;
+    *'"mode":"bypassPermissions"'*'"subtype":"set_permission_mode"'*|*'"subtype":"set_permission_mode"'*'"mode":"bypassPermissions"'*)
+      if [ "$allow_bypass" = "1" ]; then
+        printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$id"
+      else
+        printf '{{"type":"control_response","response":{{"subtype":"error","request_id":"%s","error":"bypass requires launch flag"}}}}\n' "$id"
+      fi ;;
+    *'"control_request"'*) printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$id" ;;
+    *'"type":"user"'*)
+      {init}
+      case "$frame" in
+        *'"hold"'*) ;;
+        *) {result} ;;
+      esac ;;
+  esac
+done
+"#,
+            init = emit(json!({"type":"system","subtype":"init","session_id":"native-1"})).trim(),
+            result = emit(json!({"type":"result","subtype":"success","is_error":false,"result":"done"})).trim(),
+        ));
+        let m = cli.manager();
+        let id = cli.create(&m, Some("hold")).await.unwrap();
+        let bypass = ProviderSettings::Claude(ClaudeSettings {
+            permission_mode: Some("bypassPermissions".into()),
+            ..Default::default()
+        });
+        assert_eq!(lines(&cli, "argv").len(), 1);
+        assert!(!lines(&cli, "argv")[0].contains("--allow-dangerously-skip-permissions"));
+
+        // Busy turn refuses relaunch into bypassPermissions with `turn_active`.
+        assert_eq!(m.update_settings(&id, bypass.clone()).await.unwrap_err(), "turn_active");
+        let active = m.get_snapshot(&id).unwrap().thread.active_turn_id.unwrap();
+        m.steer_turn(&id, &active, "release", "release").await.unwrap();
+        until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+
+        // While background work is active on the idle pipe, relaunch is also deferred with `turn_active`.
+        let first_pipe = m.pipe(&id).unwrap();
+        lock(&first_pipe.native_work).insert("bg-1".into());
+        first_pipe.background.store(true, Ordering::Release);
+        assert_eq!(m.update_settings(&id, bypass.clone()).await.unwrap_err(), "turn_active");
+        lock(&first_pipe.native_work).clear();
+        first_pipe.background.store(false, Ordering::Release);
+
+        // Once idle & resumable, `update_settings` closes the non-bypass pipe and the next turn relaunches with bypass flags.
+        m.update_settings(&id, bypass.clone()).await.unwrap();
+        assert!(!first_pipe.alive());
+        m.send_turn(&id, "next", None, "next").await.unwrap();
+        until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        let launches = lines(&cli, "argv");
+        assert_eq!(launches.len(), 2);
+        assert!(launches[1].contains("--resume=native-1"));
+        assert!(launches[1].contains("--permission-mode=bypassPermissions"));
+        assert!(launches[1].contains("--allow-dangerously-skip-permissions"));
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn task_tools_track_plan_and_background_followup_turns_complete_cleanly() {
+        let call = |parent: Option<&str>, id: &str, name: &str, input: Value| emit(json!({
+            "type": "assistant",
+            "parent_tool_use_id": parent,
+            "message": {"id": format!("m-{id}"), "model": HAIKU, "content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}
+        }));
+        let body = [
+            initialized(json!({})),
+            "read -r _\n".into(),
+            init(HAIKU),
+            call(None, "tc-1", "TaskCreate", json!({"subject": "Inspect repo"})),
+            emit(json!({
+                "type": "user",
+                "tool_use_result": {"task": {"id": "7"}},
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tc-1", "content": "Created"}]}
+            })),
+            call(None, "tc-2", "TaskCreate", json!({"title": "Run suite"})),
+            emit(json!({
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tc-2", "content": "Task #9 created successfully"}]}
+            })),
+            call(None, "tc-3", "TaskCreate", json!({"content": "Temporary task"})),
+            emit(json!({
+                "type": "user",
+                "tool_use_result": {"id": 11},
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tc-3", "content": "ok"}]}
+            })),
+            call(None, "tu-1", "TaskUpdate", json!({"taskId": 7, "status": "completed"})),
+            call(None, "tu-2", "TaskUpdate", json!({"taskId": "9", "subject": "Run full suite", "status": "in_progress"})),
+            call(None, "tu-3", "TaskUpdate", json!({"taskId": 11, "status": "deleted"})),
+            call(None, "bg-call", "Bash", json!({"command": "cargo test"})),
+            emit(json!({
+                "type": "user",
+                "tool_use_result": {"isAsync": true, "backgroundTaskId": "bg-42"},
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "bg-call", "content": "Launched in background"}]}
+            })),
+            call(None, "stop-call", "Bash", json!({"command": "sleep 30"})),
+            emit(json!({
+                "type": "user",
+                "tool_use_result": {"status": "async_launched", "backgroundTaskId": "bg-stop"},
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "stop-call", "content": "Sleeping"}]}
+            })),
+            "until [ -e \"$0.finish1\" ]; do sleep 0.02; done\n".into(),
+            ends(),
+            // Late subagent frame while idle must NOT auto-open a top-level turn.
+            says(Some("bg-call"), "sub-late", HAIKU),
+            "until [ -e \"$0.followup\" ]; do sleep 0.02; done\n".into(),
+            emit(json!({"type": "system", "subtype": "task_notification", "task_id": "bg-stop", "status": "stopped", "summary": " halted"})),
+            emit(json!({"type": "system", "subtype": "task_notification", "task_id": "bg-42", "status": "completed", "summary": "All green"})),
+            starts(None, "m-follow", SONNET),
+            emit(json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})),
+            emit(json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Background finished"}}})),
+            emit(json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "m-follow", "model": SONNET, "content": [{"type": "text", "text": "Background finished"}]}})),
+            emit(json!({"type": "result", "subtype": "success", "is_error": false, "result": "Background finished", "usage": {"input_tokens": 11, "output_tokens": 5}, "total_cost_usd": 0.05})),
+            "cat >/dev/null\n".into(),
+        ].concat();
+
+        let cli = Cli::new("fixture", &body);
+        let m = cli.manager();
+        let mut spent = spending(&m);
+        let settings = ClaudeSettings { api_credit_account_id: Some("acct".into()), ..Default::default() };
+        let id = cli.create_with(&m, settings, Some("go"), "create").await.unwrap().thread_id;
+
+        // Before turn 1 completes, async background tools have `in_progress` status and task plan is updated.
+        let mid = until(&m, &id, |s| s.items.iter().any(|i| i.id == "stop-call" && !i.text.is_empty())).await;
+        assert_eq!(mid.items.iter().find(|i| i.id == "bg-call").unwrap().status.as_deref(), Some("in_progress"));
+        assert_eq!(
+            mid.latest_plan,
+            [
+                PlanStep { step: "Inspect repo".into(), status: "completed".into() },
+                PlanStep { step: "Run full suite".into(), status: "in_progress".into() },
+            ]
+        );
+
+        fs::write(cli.0.join("claude.finish1"), "").unwrap();
+        let after_t1 = until(&m, &id, |s| s.thread.active_turn_id.is_none() && s.items.iter().any(|i| i.id == "sub-late:0")).await;
+        assert_eq!(after_t1.thread.status, ThreadRunStatus::Idle, "late subagent frame stays out of top-level turn lifecycle");
+        assert_eq!(spent.try_recv().unwrap(), (HAIKU.to_owned(), 0.02));
+
+        fs::write(cli.0.join("claude.followup"), "").unwrap();
+        let final_snap = until(&m, &id, |s| {
+            s.thread.active_turn_id.is_none() && s.items.iter().any(|i| i.text == "Background finished")
+        }).await;
+
+        let bg_item = final_snap.items.iter().find(|i| i.id == "bg-call").unwrap();
+        assert_eq!((bg_item.status.as_deref(), bg_item.text.as_str()), (Some("completed"), "Launched in background\n\nAll green"));
+        assert_eq!(bg_item.metadata["task_notification"]["task_id"], "bg-42");
+
+        let stopped_item = final_snap.items.iter().find(|i| i.id == "stop-call").unwrap();
+        assert_eq!((stopped_item.status.as_deref(), stopped_item.text.as_str()), (Some("interrupted"), "Sleeping\n\nhalted"));
+
+        assert_eq!(final_snap.token_usage.as_ref().unwrap().input_tokens, 11);
+        let (follow_model, follow_cost) = spent.try_recv().unwrap();
+        assert_eq!(follow_model, SONNET);
+        assert!((follow_cost - 0.03).abs() < 1e-9, "{follow_cost}");
+        assert_eq!(
+            final_snap.latest_plan,
+            [
+                PlanStep { step: "Inspect repo".into(), status: "completed".into() },
+                PlanStep { step: "Run full suite".into(), status: "completed".into() },
+            ],
+            "follow-up turn re-emitted tracked tasks and completed the running step"
+        );
+        let ReplayResult::Events(events) = m.replay_since(&id, None, 0) else { panic!("expected replay") };
+        assert_eq!(events.iter().filter(|e| matches!(e.payload, Payload::TurnStarted { .. })).count(), 2);
+        assert_eq!(events.iter().filter(|e| matches!(e.payload, Payload::TurnCompleted { .. })).count(), 2);
+
+        // TodoWrite clears tracked tasks cleanly.
+        let mut s = Stream::default();
+        assert!(s.apply_plan_block(&json!({"type":"tool_use","id":"c1","name":"TaskCreate","input":{"subject":"Task A"}})).is_some());
+        let cleared = s.apply_plan_block(&json!({"type":"tool_use","id":"td","name":"TodoWrite","input":{"todos":[{"content":"Only todo","status":"pending"}]}})).unwrap();
+        assert!(s.tasks.is_empty());
+        assert_eq!(cleared, [PlanStep { step: "Only todo".into(), status: "pending".into() }]);
+
+        m.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hook_progress_upserts_running_artifact_and_elicitation_answers_typed_content() {
+        let form_req = json!({
+            "type": "control_request",
+            "request_id": "elic-form",
+            "request": {
+                "subtype": "elicitation",
+                "mcp_server_name": "deploy-mcp",
+                "message": "Configure deployment",
+                "requested_schema": {
+                    "type": "object",
+                    "properties": {
+                        "confirm": {"type": "boolean", "title": "Confirm", "description": "Proceed now?"},
+                        "env": {"type": "string", "title": "Env", "description": "Target env", "enum": ["staging", "prod"]},
+                        "regions": {"type": "array", "title": "Regions", "description": "Pick regions", "items": {"type": "string", "enum": ["icn", "nrt", "sfo"]}},
+                        "replicas": {"type": "integer", "title": "Replicas", "description": "Count"},
+                        "ratio": {"type": "number", "title": "Ratio", "description": "Canary ratio"},
+                        "note": {"type": "string", "title": "Note", "description": "Release note"}
+                    }
+                }
+            }
+        });
+        let url_req = json!({
+            "type": "control_request",
+            "request_id": "elic-url",
+            "request": {
+                "subtype": "elicitation",
+                "serverName": "oauth-mcp",
+                "mode": "url",
+                "message": "Sign in",
+                "url": "https://example.invalid/auth"
+            }
+        });
+        let body = [
+            initialized(json!({"current_permission_mode": "bypassPermissions"})),
+            "read -r _\n".into(),
+            init(HAIKU),
+            emit(json!({"type": "system", "subtype": "hook_started", "hook_id": "h1", "hook_name": "PreToolUse:Bash"})),
+            emit(json!({"type": "system", "subtype": "hook_progress", "hook_id": "h1", "hook_name": "PreToolUse:Bash", "stdout": "checking lint..."})),
+            "until [ -e \"$0.hook_go\" ]; do sleep 0.02; done\n".into(),
+            emit(json!({"type": "system", "subtype": "hook_response", "hook_id": "h1", "hook_name": "PreToolUse:Bash", "outcome": "success", "exit_code": 0, "stdout": "lint clean"})),
+            emit(form_req),
+            "IFS= read -r r1\nprintf '%s\\n' \"$r1\" > \"$0.r1\"\n".into(),
+            emit(url_req),
+            "IFS= read -r r2\nprintf '%s\\n' \"$r2\" > \"$0.r2\"\n".into(),
+            ends(),
+            "cat >/dev/null\n".into(),
+        ].concat();
+
+        let cli = Cli::new("2.1.360 (Claude Code)", &body);
+        let m = cli.manager();
+        let bypass = ClaudeSettings { permission_mode: Some("bypassPermissions".into()), ..Default::default() };
+        let id = cli.create_with(&m, bypass, Some("deploy"), "create").await.unwrap().thread_id;
+
+        let mid = until(&m, &id, |s| s.items.iter().any(|i| i.id == "hook:h1")).await;
+        let hook_item = mid.items.iter().find(|i| i.id == "hook:h1").unwrap();
+        assert_eq!(
+            (hook_item.kind, hook_item.title.as_deref(), hook_item.status.as_deref(), hook_item.text.as_str()),
+            (ChatItemKind::Artifact, Some("PreToolUse:Bash"), Some("in_progress"), "checking lint...")
+        );
+
+        fs::write(cli.0.join("claude.hook_go"), "").unwrap();
+        let waiting = until(&m, &id, |s| !s.pending_approvals.is_empty()).await;
+        let done_hook = waiting.items.iter().find(|i| i.id == "hook:h1").unwrap();
+        assert_eq!((done_hook.status.as_deref(), done_hook.text.as_str()), (Some("completed"), "lint clean"));
+
+        // Even under bypassPermissions, MCP elicitation waits for user input.
+        let a1 = &waiting.pending_approvals[0];
+        assert_eq!((a1.kind, a1.tool_name.as_deref(), a1.suppress_always_allow_rule), (ApprovalKind::McpElicitation, Some("deploy-mcp"), true));
+        assert_eq!(a1.description.as_deref(), Some("Configure deployment"));
+        let q = |k: &str| a1.questions.iter().find(|q| q.id == k).unwrap();
+        assert_eq!(q("confirm").options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Yes", "No"]);
+        assert_eq!(q("env").options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["staging", "prod"]);
+        assert!(q("regions").multi_select);
+        assert_eq!(q("regions").options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["icn", "nrt", "sfo"]);
+
+        let answers = [
+            ("confirm".to_owned(), vec!["Yes".to_owned()]),
+            ("env".to_owned(), vec!["prod".to_owned()]),
+            ("regions".to_owned(), vec!["icn".to_owned(), "nrt".to_owned()]),
+            ("replicas".to_owned(), vec!["3".to_owned()]),
+            ("ratio".to_owned(), vec!["0.25".to_owned()]),
+            ("note".to_owned(), vec!["ship it".to_owned()]),
+        ].into_iter().collect();
+        m.resolve_approval(&a1.approval_id, ApprovalResolution {
+            decision: "accept".into(),
+            revision: Some(a1.revision),
+            answers: Some(answers),
+            updated_input: None,
+        }).unwrap();
+
+        let waiting_url = until(&m, &id, |s| s.pending_approvals.iter().any(|a| a.tool_name.as_deref() == Some("oauth-mcp"))).await;
+        let a2 = &waiting_url.pending_approvals[0];
+        assert_eq!(a2.description.as_deref(), Some("Sign in\nhttps://example.invalid/auth"));
+        assert!(a2.questions.is_empty());
+        m.resolve_approval(&a2.approval_id, ApprovalResolution {
+            decision: "accept".into(),
+            revision: Some(a2.revision),
+            answers: None,
+            updated_input: None,
+        }).unwrap();
+
+        until(&m, &id, |s| s.thread.active_turn_id.is_none()).await;
+        let r1: Value = serde_json::from_str(&fs::read_to_string(cli.0.join("claude.r1")).unwrap()).unwrap();
+        assert_eq!(
+            r1,
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "elic-form",
+                    "response": {
+                        "action": "accept",
+                        "content": {
+                            "confirm": true,
+                            "env": "prod",
+                            "regions": ["icn", "nrt"],
+                            "replicas": 3,
+                            "ratio": 0.25,
+                            "note": "ship it"
+                        }
+                    }
+                }
+            })
+        );
+        let r2: Value = serde_json::from_str(&fs::read_to_string(cli.0.join("claude.r2")).unwrap()).unwrap();
+        assert_eq!(
+            r2,
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": "elic-url",
+                    "response": {
+                        "action": "accept",
+                        "content": {}
+                    }
+                }
+            })
+        );
+        m.shutdown().await;
     }
 }

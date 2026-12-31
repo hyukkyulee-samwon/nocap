@@ -163,6 +163,8 @@ pub(crate) struct NativeThreadHistory {
     responses: Vec<Value>,
     gemini: Vec<Value>,
     last_account_id: Option<String>,
+    // Keep inputs apart from history until any outstanding tool calls have matching results.
+    steering: Option<(watch::Sender<()>, Vec<Value>)>,
 }
 impl NativeThreadHistory {
     pub(crate) fn conversation(&mut self, provider: Provider) -> &mut Vec<Value> {
@@ -187,6 +189,66 @@ fn message(provider: Provider, user: bool, text: &str) -> Value {
     let openai = provider == Provider::Codex;
     let role = if user { "user" } else if openai { "assistant" } else { "model" };
     if openai { json!({"role": role, "content": text}) } else { json!({"role": role, "parts": [{"text": text}]}) }
+}
+
+/// A conversation above this size is shortened before its next request.
+const HISTORY_BYTES: usize = 180_000;
+/// Well below the limit, so that the provider's prompt cache is not lost again on every round.
+const HISTORY_TARGET: usize = 120_000;
+/// Shorter results, such as errors, are worth more than the room they take.
+const SHORT_OUTPUT: usize = 512;
+const OMITTED: &str = "Older tool output was removed to save context. Run the tool again if it is needed.";
+
+/// Attached media is not counted: providers do not bill it by its encoded length, and it is never removed.
+fn context_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.len(),
+        Value::Array(a) => a.iter().map(context_bytes).sum(),
+        Value::Object(o) => o.iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "inlineData" | "image_url" | "file_data"))
+            .map(|(k, v)| k.len() + context_bytes(v)).sum(),
+        _ => 4,
+    }
+}
+
+fn is_tool_output(entry: &Value) -> bool {
+    entry["type"] == "function_call_output" || array(&entry["parts"]).any(|p| p.get("functionResponse").is_some())
+}
+
+/// Shorten the tool rounds before `fresh`, oldest first. What the user and the model said always stays,
+/// and a call is never separated from its result, which both providers refuse.
+fn compact_history(history: &mut Vec<Value>, mut fresh: usize) {
+    let mut total: usize = history.iter().map(context_bytes).sum();
+    if total <= HISTORY_BYTES { return; }
+    for entry in history[..fresh].iter_mut().filter(|m| is_tool_output(m)) {
+        if total <= HISTORY_TARGET { return; }
+        let (before, note) = (context_bytes(entry), json!({"omitted": OMITTED}));
+        if let Some(output) = entry.get_mut("output") && context_bytes(output) > SHORT_OUTPUT { *output = json!(note.to_string()); }
+        for part in entry.get_mut("parts").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(output) = part.get_mut("functionResponse").and_then(|r| r.get_mut("response")) && context_bytes(output) > SHORT_OUTPUT {
+                *output = note.clone();
+            }
+        }
+        total = total - before + context_bytes(entry);
+    }
+    // Calls can be large too, e.g. the content of written files. Drop whole rounds only when the older part alone is too big.
+    while history[..fresh].iter().map(context_bytes).sum::<usize>() > HISTORY_TARGET {
+        let Some(first) = history[..fresh].iter().position(is_tool_output) else { return };
+        if history[first].get("parts").is_some() {
+            // Gemini keeps a round's calls and its results in two neighbouring messages.
+            let start = first.saturating_sub(1);
+            fresh -= history.drain(start..=first).count();
+            continue;
+        }
+        // Every call before the first run of results belongs to it.
+        let end = first + history[first..fresh].iter().take_while(|m| is_tool_output(m)).count();
+        let dropped = history
+            .extract_if(..end, |m| matches!(m["type"].as_str(), Some("reasoning" | "function_call" | "function_call_output")))
+            .count();
+        // A message that still has its id is refused without the reasoning that led to it.
+        for m in history[..end - dropped].iter_mut().filter_map(Value::as_object_mut) { m.remove("id"); }
+        fresh -= dropped;
+    }
 }
 
 const API_AGENT_INLINE_MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -291,12 +353,33 @@ impl HarnessManager {
         self.launch_native_turn(thread, root, input, prompt, images, approval_timeout)
     }
 
+    pub(super) async fn steer_native_turn(
+        &self, thread: &HarnessThreadSummary, turn: &str, prompt: &str, images: &[Attachment],
+    ) -> Result<()> {
+        let (provider, text, files) = (thread.provider, prompt.to_owned(), images.to_vec());
+        let input = tokio::task::spawn_blocking(move || user_message(provider, &text, &files))
+            .await.map_err(|_| "attachment_not_found")??;
+        let mut result = Err("turn_mismatch".into());
+        self.publish(&thread.thread_id, Some(turn), |r| {
+            if r.closing || r.state.snapshot.thread.active_turn_id.as_deref() != Some(turn)
+                || r.native_cancel.as_ref().is_none_or(|c| *c.borrow()) { return None; }
+            let (wake, pending) = r.native_history.steering.as_mut()?;
+            if pending.len() >= 8 { result = Err("command_queue_full".into()); return None; }
+            pending.push(input);
+            wake.send_replace(());
+            result = Ok(());
+            Some(Self::steer_item_with_attachments(turn, prompt, images))
+        });
+        result
+    }
+
     fn launch_native_turn(
         &self, thread: HarnessThreadSummary, root: PathBuf, input: Value, prompt: &str, images: &[Attachment], approval_timeout: Duration,
     ) -> Result<String> {
         let generation = self.generation(&thread.thread_id)?;
         let turn = Turn { manager: self.clone(), thread, generation, id: uid(), root, approval_timeout };
         let (cancel, mut stopped) = watch::channel(false);
+        let (wake, mut steering) = watch::channel(());
         let (mut history, mut history_owner, mut started) = (Vec::new(), None, false);
         self.publish(&turn.thread.thread_id, Some(&turn.id), |r| {
             if self.inner.closed.load(Ordering::Acquire) || r.closing || r.generation != turn.generation
@@ -311,6 +394,7 @@ impl HarnessManager {
             r.preamble = None;
             r.sent_preamble = None;
             r.native_cancel = Some(cancel);
+            r.native_history.steering = Some((wake, Vec::new()));
             started = true;
             Some(Payload::TurnStarted { turn_id: turn.id.clone(), model: turn.thread.model.clone() })
         });
@@ -333,9 +417,10 @@ impl HarnessManager {
         let id = turn.id.clone();
         tokio::spawn(async move {
             use futures_util::FutureExt;
-            let result = std::panic::AssertUnwindSafe(turn.run(&mut history, history_owner, &mut stopped))
+            let result = std::panic::AssertUnwindSafe(turn.run(&mut history, history_owner, &mut stopped, &mut steering))
                 .catch_unwind().await.unwrap_or_else(|_| Err("native_runner_panicked".into()));
             turn.update(|r| {
+                r.native_history.steering = None;
                 let (status, error) = match (r.native_cancel.take().is_some_and(|c| *c.borrow()), result) {
                     (true, _) => ("interrupted", None),
                     (false, Ok(())) => ("completed", None),
@@ -386,6 +471,7 @@ impl Turn {
     #[inline]
     async fn run(
         &self, history: &mut Vec<Value>, mut history_owner: Option<String>, stopped: &mut watch::Receiver<bool>,
+        steering: &mut watch::Receiver<()>,
     ) -> std::result::Result<(), NativeApiError> {
         let runner = self.manager.inner.native_api_runner.read().unwrap_or_else(|e| e.into_inner())
             .clone().ok_or("native_api_runner_unavailable")?;
@@ -395,8 +481,21 @@ impl Turn {
             "You are a coding assistant working in {}. Use list_dir, search_files, read_file, write_file, edit_file and run_command for tasks in this workspace.",
             self.root.display()
         );
-        for round in 0..MAX_TOOL_ROUNDS {
+        // The model has not answered anything from here on yet.
+        let mut fresh = history.len().saturating_sub(1);
+        'rounds: for round in 0..MAX_TOOL_ROUNDS {
             check_stopped(stopped)?;
+            self.update(|r| {
+                let (_, pending) = r.native_history.steering.as_mut()?;
+                steering.borrow_and_update();
+                if !pending.is_empty() {
+                    history.append(pending);
+                    r.native_history.conversation(self.thread.provider).clone_from(history);
+                }
+                None
+            });
+            let unanswered = history.len() - fresh;
+            compact_history(history, fresh);
             let settings = self.manager.summary(&self.thread.thread_id)?.settings;
             let effort = match &settings {
                 ProviderSettings::Codex(s) => s.effort.clone(),
@@ -427,6 +526,13 @@ impl Turn {
                 tokio::select! {
                     biased;
                     _ = stopped.changed() => return Err("interrupted".into()),
+                    // Drop only the in-flight inference. Tools already started run to a safe boundary.
+                    _ = steering.changed() => {
+                        // Compaction may have removed older rounds before the request was redirected.
+                        fresh = history.len() - unanswered;
+                        if !streamed.trim().is_empty() { history.push(message(self.thread.provider, false, &streamed)); }
+                        continue 'rounds;
+                    },
                     result = &mut response => break result,
                     Some(c) = rx.recv() => on_chunk(c),
                 }
@@ -471,6 +577,7 @@ impl Turn {
             let signed_call_ids: HashSet<String> = if !self.openai() && !resp.tool_calls.is_empty() {
                 array(&resp.raw_output["parts"]).filter_map(|p| p["functionCall"]["id"].as_str().map(str::to_owned)).collect()
             } else { HashSet::new() };
+            fresh = history.len();
             match (self.openai(), resp.raw_output) {
                 (true, Value::Array(items)) if !items.is_empty() => history.extend(items),
                 (false, raw) if raw["parts"].as_array().is_some_and(|p| !p.is_empty()) => history.push(raw),
@@ -484,10 +591,12 @@ impl Turn {
             for call in &resp.tool_calls {
                 check_stopped(stopped)?;
                 if call.call_id.is_empty() { return Err("missing_native_call_id".into()); }
-                let result = if let Some(cached) = results.get(&call.call_id) {
+                let result = if steering.has_changed().unwrap_or(true) {
+                    json!({"error": "Tool skipped after a new user message"})
+                } else if let Some(cached) = results.get(&call.call_id) {
                     cached.clone()
                 } else {
-                    let out = self.tool(call, stopped).await;
+                    let out = self.tool(call, stopped, steering).await;
                     check_stopped(stopped)?;
                     let out = out.unwrap_or_else(|error| json!({"error": error}));
                     results.insert(call.call_id.clone(), out.clone());
@@ -503,13 +612,20 @@ impl Turn {
             }
             if !parts.is_empty() { history.push(json!({"role": "user", "parts": parts})); }
             // Commit only complete call/result batches, so cancellation leaves replayable input.
+            let mut done = false;
             let mut committed = if finished { std::mem::take(history) } else { history.clone() };
             self.update(|r| {
+                // Seal acceptance under the same lock as the last commit. A racing steer either
+                // continues this turn or gets turn_mismatch and stays in the composer.
+                done = finished && !steering.has_changed().unwrap_or(true);
+                if done { r.native_history.steering = None; }
                 r.native_history.last_account_id.clone_from(&history_owner);
-                std::mem::swap(r.native_history.conversation(self.thread.provider), &mut committed);
+                let conversation = r.native_history.conversation(self.thread.provider);
+                if finished && !done { history.clone_from(&committed); }
+                std::mem::swap(conversation, &mut committed);
                 None
             });
-            if finished { return Ok(()); }
+            if done { return Ok(()); }
             tokio::task::yield_now().await;
         }
         Err("native_tool_round_limit".into())
@@ -550,7 +666,7 @@ impl Turn {
             lock(&self.manager.inner.approvals.pending).insert(id.clone(), PendingApproval {
                 api_turn: Some(self.id.clone()), generation: self.generation.clone(),
                 thread: self.thread.thread_id.clone(), native: Value::Null, revision: a.revision,
-                deadline: Instant::now() + self.approval_timeout, permissions: None,
+                deadline: Some(Instant::now() + self.approval_timeout), permissions: None,
                 claude_questions: None, cancelled: Default::default(), options: a.options.clone(),
                 denial: Value::Null, tx,
             });
@@ -559,7 +675,7 @@ impl Turn {
         Ok((id, rx, expected))
     }
 
-    async fn tool(&self, call: &NativeApiToolCall, stopped: &mut watch::Receiver<bool>) -> Result<Value> {
+    async fn tool(&self, call: &NativeApiToolCall, stopped: &mut watch::Receiver<bool>, steering: &watch::Receiver<()>) -> Result<Value> {
         let mut expected = None;
         if matches!(call.name.as_str(), "write_file" | "edit_file" | "run_command") {
             let (readonly, ask) = match &self.manager.summary(&self.thread.thread_id)?.settings {
@@ -575,9 +691,14 @@ impl Turn {
             if ask {
                 let (id, mut rx, preview_base) = self.approval(call).await?;
                 expected = preview_base;
+                let mut redirect = steering.clone();
                 let answer = tokio::select! {
                     biased;
                     _ = stopped.changed() => return Err("interrupted".into()),
+                    _ = redirect.changed() => {
+                        self.manager.withdraw_steer_approvals(&self.thread.thread_id, &self.id)?;
+                        return Err("Tool skipped after a new user message".into());
+                    }
                     answer = timeout(self.approval_timeout, &mut rx) => answer,
                 };
                 let decision = match answer {
@@ -602,14 +723,21 @@ impl Turn {
             }
         }
         check_stopped(stopped)?;
+        if steering.has_changed().unwrap_or(true) { return Err("Tool skipped after a new user message".into()); }
         if call.name == "run_command" { return self.command(call, stopped).await; }
         // Await a started filesystem operation through completion so no write outlives the turn.
         let (root, input, cancel, manager) = (self.root.clone(), call.clone(), stopped.clone(), self.manager.clone());
-        let (value, change) = tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let _edit = matches!(input.name.as_str(), "write_file" | "edit_file").then(|| lock(&manager.inner.native_file_edits));
             check_stopped(&cancel)?;
             file_tool(&root, &input, expected.as_ref())
-        }).await.map_err(err)??;
+        }).await.map_err(err)?;
+        if check_stopped(stopped).is_ok()
+            && let Some(item) = lookup_item(call, &self.id, result.as_ref().err().map(String::as_str))
+        {
+            self.emit(Payload::ItemUpserted { item });
+        }
+        let (value, change) = result?;
         if let Some((path, diff)) = change {
             let mut i = item(uid(), Some(&self.id), ChatItemKind::FileChange, json!({"path": path, "diff": diff}));
             (i.role, i.title, i.status, i.tool_name, i.diff) =
@@ -618,6 +746,24 @@ impl Turn {
         }
         Ok(value)
     }
+}
+
+/// The card for a tool that only looks at the workspace. It shows the arguments, not the file's content.
+fn lookup_item(call: &NativeApiToolCall, turn: &str, error: Option<&str>) -> Option<ChatItem> {
+    let args = &call.arguments;
+    let subject = match call.name.as_str() {
+        "read_file" => args["path"].as_str(),
+        "list_dir" => Some(args["path"].as_str().unwrap_or(".")),
+        "search_files" => args["query"].as_str(),
+        _ => return None,
+    };
+    let mut i = item(uid(), Some(turn), ChatItemKind::ToolCall, Value::Null);
+    (i.role, i.tool_name) = (ChatRole::Tool, Some(call.name.clone()));
+    i.title = Some(capped(subject.unwrap_or(&call.name), 1024));
+    i.text = capped(&args.to_string(), APPROVAL_BYTES);
+    if let Some(error) = error { let _ = write!(i.text, "\n\n{error}"); }
+    i.status = Some(if error.is_some() { "failed" } else { "completed" }.into());
+    Some(i)
 }
 
 fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -1028,6 +1174,31 @@ impl Drop for CommandTemp {
     }
 }
 
+/// Installed toolchains that sandboxed commands may read but not change.
+fn toolchains(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![PathBuf::from("/usr/local")];
+    dirs.extend([
+        ".cargo", ".rustup", ".bun", ".nvm", ".pyenv", ".local/bin", ".local/share/mise",
+        ".local/share/fnm", ".local/share/uv", ".local/share/pnpm",
+    ].map(|d| home.join(d)));
+    // Never turn an external symlink into a broader toolchain grant.
+    dirs.retain(|d| d.is_dir() && d.canonicalize().is_ok_and(|real| real == *d));
+    dirs
+}
+
+/// The CLIs' search path without folders the sandbox hides: a program found there first would fail to start
+/// instead of being looked for further on.
+fn command_path(dirs: Vec<PathBuf>, toolchains: &[PathBuf]) -> std::ffi::OsString {
+    const SYSTEM: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    let readable = dirs.into_iter()
+        .filter(|d| d.starts_with("/opt/homebrew") || toolchains.iter().any(|t| d.starts_with(t)));
+    let mut path: Vec<PathBuf> = Vec::new();
+    for dir in readable.chain(std::env::split_paths(SYSTEM)) {
+        if !path.contains(&dir) { path.push(dir); }
+    }
+    std::env::join_paths(path).unwrap_or_else(|_| SYSTEM.into())
+}
+
 // Apply filesystem restrictions to every program started by the shell.
 #[cfg(target_os = "macos")]
 #[optimize(size)]
@@ -1067,20 +1238,11 @@ pub(crate) fn shell(root: &Path, temp: &Path) -> Result<Command> {
     }
     let home = dirs::home_dir().ok_or("workspace shell unavailable: missing home")?;
     let (mut profile, mut tool_denies) = (BASE.to_owned(), String::new());
-    let tools = [
-        PathBuf::from("/usr/local"),
-        home.join(".cargo"), home.join(".rustup"), home.join(".bun"), home.join(".nvm"),
-        home.join(".pyenv"), home.join(".local/bin"), home.join(".local/share/mise"),
-        home.join(".local/share/fnm"), home.join(".local/share/uv"), home.join(".local/share/pnpm"),
-    ];
-    for (i, path) in tools.iter().enumerate() {
-        // Never turn an external symlink into a broader toolchain grant.
-        if path.is_dir() && path.canonicalize().as_ref().ok() == Some(path) {
-            let key = format!("TOOLS{i}");
-            param(&key, path)?;
-            let _ = writeln!(tool_denies, "(deny file-write* (subpath (param \"{key}\")))");
-            let _ = writeln!(profile, "(allow file-read* file-map-executable (subpath (param \"{key}\")))");
-        }
+    for (i, path) in toolchains(&home).iter().enumerate() {
+        let key = format!("TOOLS{i}");
+        param(&key, path)?;
+        let _ = writeln!(tool_denies, "(deny file-write* (subpath (param \"{key}\")))");
+        let _ = writeln!(profile, "(allow file-read* file-map-executable (subpath (param \"{key}\")))");
     }
     profile.push_str(&tool_denies);
     profile.push_str(DENIES);
@@ -1542,7 +1704,15 @@ impl Turn {
             let prepare = tokio::task::spawn_blocking(move || -> Result<_> {
                 if workspace(root.to_str())? != root { return Err("workspace_required".into()); }
                 let temp = CommandTemp::new(&root).map_err(err)?;
-                let cmd = shell(&root, &temp.0)?;
+                let mut cmd = shell(&root, &temp.0)?;
+                let home = dirs::home_dir().unwrap_or_default();
+                let tools = toolchains(&home);
+                cmd.env_clear().env("PATH", command_path(cli_dirs(), &tools));
+                // HOME is a scratch folder, where rustup would find no toolchain and cargo no downloaded crates.
+                for (key, dir) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+                    let dir = home.join(dir);
+                    if cfg!(target_os = "macos") && tools.contains(&dir) { cmd.env(key, dir); }
+                }
                 Ok((temp, cmd))
             });
             let (temp, mut cmd) = tokio::select! {
@@ -1551,8 +1721,7 @@ impl Turn {
                 prepared = prepare => prepared.map_err(err)??,
             };
             let scratch = if cfg!(target_os = "macos") { temp.0.as_path() } else { Path::new("/tmp") };
-            cmd.args(["/bin/sh", "-c", line]).current_dir(&self.root).env_clear()
-                .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+            cmd.args(["/bin/sh", "-c", line]).current_dir(&self.root)
                 .env("HOME", scratch.join("home")).env("TMPDIR", scratch.join("tmp"))
                 .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
                 .kill_on_drop(true).process_group(0);
@@ -1633,5 +1802,129 @@ mod tests {
         assert_eq!(mounted("/plain").unwrap(), HashSet::from(["/plain".into()]));
         assert_eq!(mounted(r"/a\040b\011\012c\134040/end").unwrap(), HashSet::from(["/a b\t\nc\\040/end".into()]));
         for path in [r"/unknown\041", r"/short\04", r"/bare\"] { assert!(mounted(path).is_err(), "{path}"); }
+    }
+
+    #[test]
+    fn command_path_lists_readable_toolchains_once_before_the_system() {
+        let tools = ["/home/u/.cargo", "/home/u/.bun", "/usr/local"].map(PathBuf::from);
+        let dirs = ["/home/u/.bun/bin", "/home/u/.npm-global/bin", "/home/u/.cargo/bin", "/usr/bin", "/opt/homebrew/bin", "/home/u/.bun/bin", "/home/u/.cargo-other/bin"];
+        assert_eq!(
+            command_path(dirs.map(PathBuf::from).to_vec(), &tools),
+            "/home/u/.bun/bin:/home/u/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+    }
+
+    #[test]
+    fn toolchains_skip_missing_and_symlinked_folders() {
+        let home = std::env::temp_dir().canonicalize().unwrap().join(format!("nocap-tools-{}", uid()));
+        fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        fs::create_dir_all(home.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(home.join("elsewhere"), home.join(".bun")).unwrap();
+        let mut found = toolchains(&home);
+        found.retain(|d| d.starts_with(&home));
+        fs::remove_dir_all(&home).unwrap();
+        assert_eq!(found, [home.join(".cargo")]);
+    }
+
+    #[test]
+    fn lookups_have_a_card_with_their_subject_and_outcome() {
+        let card = |name: &str, arguments, error| lookup_item(&NativeApiToolCall { call_id: "c".into(), name: name.into(), arguments }, "turn", error);
+        for (name, args, title) in [
+            ("read_file", json!({"path": "src/main.rs"}), "src/main.rs"),
+            ("list_dir", json!({}), "."),
+            ("search_files", json!({"query": "needle", "path": "src"}), "needle"),
+        ] {
+            let i = card(name, args.clone(), None).unwrap();
+            assert_eq!((i.kind, i.role, i.turn_id.as_deref()), (ChatItemKind::ToolCall, ChatRole::Tool, Some("turn")));
+            assert_eq!((i.tool_name.as_deref(), i.title.as_deref(), i.status.as_deref()), (Some(name), Some(title), Some("completed")));
+            assert_eq!(i.text, args.to_string());
+        }
+        let denied = card("read_file", json!({"path": "../x"}), Some("workspace path denied")).unwrap();
+        assert_eq!((denied.status.as_deref(), denied.text.as_str()), (Some("failed"), "{\"path\":\"../x\"}\n\nworkspace path denied"));
+        for name in ["write_file", "edit_file", "run_command"] { assert!(card(name, json!({}), None).is_none()); }
+    }
+
+    /// One tool round in each provider's own format.
+    fn tool_round(openai: bool, n: usize, args: &str, output: &str) -> Vec<Value> {
+        let id = format!("call-{n}");
+        if openai {
+            vec![
+                json!({"type": "reasoning", "id": format!("rs-{n}"), "encrypted_content": "sealed"}),
+                json!({"type": "message", "id": format!("msg-{n}"), "role": "assistant", "content": [{"type": "output_text", "text": "looking"}]}),
+                json!({"type": "function_call", "call_id": id, "name": "t", "arguments": args}),
+                json!({"type": "function_call_output", "call_id": id, "output": json!({"content": output}).to_string()}),
+            ]
+        } else {
+            vec![
+                json!({"role": "model", "parts": [{"functionCall": {"id": id, "name": "t", "args": {"content": args}}, "thoughtSignature": "sealed"}]}),
+                json!({"role": "user", "parts": [{"functionResponse": {"id": id, "name": "t", "response": {"content": output}}}]}),
+            ]
+        }
+    }
+    fn conversation(openai: bool, rounds: usize, args: &str, output: &str) -> (Vec<Value>, usize) {
+        let provider = if openai { Provider::Codex } else { Provider::Antigravity };
+        let (mut history, mut fresh) = (vec![message(provider, true, "the request")], 0);
+        for n in 0..rounds { fresh = history.len(); history.extend(tool_round(openai, n, args, output)); }
+        (history, fresh)
+    }
+    fn total(history: &[Value]) -> usize { history.iter().map(context_bytes).sum() }
+
+    #[test]
+    fn a_long_history_loses_its_oldest_tool_output_first() {
+        for openai in [true, false] {
+            let (small, fresh) = conversation(openai, 5, "{}", &"x".repeat(30_000));
+            let mut kept = small.clone();
+            compact_history(&mut kept, fresh);
+            assert_eq!(kept, small, "below the limit nothing changes");
+
+            let (before, fresh) = conversation(openai, 10, "{}", &"x".repeat(30_000));
+            let mut after = before.clone();
+            compact_history(&mut after, fresh);
+            assert!(total(&after) <= HISTORY_TARGET);
+            assert_eq!((after.len(), &after[0], &after[fresh..]), (before.len(), &before[0], &before[fresh..]));
+            let shortened: Vec<_> = after.iter().filter(|m| is_tool_output(m)).map(|m| m.to_string().contains(OMITTED)).collect();
+            assert!(shortened[0] && shortened.is_sorted_by(|a, b| a >= b), "{shortened:?}");
+            for (old, new) in before.iter().zip(&after).filter(|(m, _)| !is_tool_output(m)) { assert_eq!(old, new); }
+
+            // The newest results stay whole even when they alone are over the limit.
+            let (mut huge, fresh) = conversation(openai, 2, "{}", &"x".repeat(200_000));
+            let newest = huge[fresh..].to_vec();
+            compact_history(&mut huge, fresh);
+            assert_eq!(huge[fresh..], newest);
+        }
+    }
+
+    #[test]
+    fn large_calls_are_dropped_together_with_their_results() {
+        for openai in [true, false] {
+            let (before, fresh) = conversation(openai, 10, &"x".repeat(30_000), "ok");
+            let mut after = before.clone();
+            compact_history(&mut after, fresh);
+            assert!(after.len() < before.len() && total(&after) <= HISTORY_BYTES);
+            assert_eq!(after[0], before[0]);
+            assert!(after.ends_with(&before[fresh..]));
+            let ids = |call: &str, result: &str| -> Vec<String> {
+                after.iter().flat_map(|m| if openai { vec![m] } else { array(&m["parts"]).collect() }).filter_map(|m| {
+                    if openai { (m["type"] == call).then(|| m["call_id"].as_str().unwrap().to_owned()) }
+                    else { m.get(result)?["id"].as_str().map(str::to_owned) }
+                }).collect()
+            };
+            assert_eq!(ids("function_call", "functionCall"), ids("function_call_output", "functionResponse"));
+            if openai {
+                assert_eq!(after.iter().filter(|m| m["type"] == "message").count(), 10, "what the model said stays");
+                assert!(after[1]["type"] == "message" && after[1].get("id").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn attached_media_does_not_count_towards_the_history_limit() {
+        let data = "A".repeat(HISTORY_BYTES * 2);
+        for media in [
+            json!({"role": "user", "content": [{"type": "input_image", "image_url": data}, {"type": "input_file", "file_data": data}]}),
+            json!({"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": data}}]}),
+        ] {
+            assert!(context_bytes(&media) < 200);
+        }
     }
 }

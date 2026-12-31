@@ -8,7 +8,12 @@ import { ProviderMark } from './ProviderControlsBar';
 import { approvalTitle } from './PunchedTapeStrip';
 
 type Rank = 'allow' | 'allow_session' | 'decline' | 'cancel' | 'other';
-const RANKS: Record<string, Rank> = { allow: 'allow', accept: 'allow', answer: 'allow', allow_session: 'allow_session', accept_session: 'allow_session', decline: 'decline', deny: 'decline', cancel: 'cancel' };
+const RANKS: Record<string, Rank> = {
+  allow: 'allow', allow_once: 'allow', accept: 'allow', answer: 'allow',
+  allow_session: 'allow_session', allow_always: 'allow_session', accept_session: 'allow_session',
+  decline: 'decline', reject_once: 'decline', deny: 'decline',
+  cancel: 'cancel', reject_always: 'cancel',
+};
 const ORDER: Rank[] = ['allow', 'allow_session', 'other', 'decline', 'cancel'];
 const SKINS: Record<ProviderKind, { card: string; btn: string; ask: [string, string]; input: [string, string] }> = {
   codex: { card: 'rounded-[10px]', btn: 'rounded-[6px]', ask: ['Codex needs your approval', 'Codex가 승인을 요청합니다'], input: ['Codex needs your input', 'Codex가 응답을 기다립니다'] },
@@ -38,28 +43,46 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   approval: ApprovalRequest; ko: boolean; disabled?: boolean; hotkeys?: boolean; resolve: (resolution: ApprovalResolution) => Promise<void>;
 }) {
   const t = (en: string, k: string) => (ko ? k : en);
-  const [answers, setAnswers] = useState(() => new Map<string, string[]>()), [feedback, setFeedback] = useState(''), [op, setOp] = useState({ busy: false, resolved: false, error: '' });
+  // Listed options (or the text of a question without any) and the "Other…" text stay apart, so typing an option's name does not tick it.
+  const [presetAnswers, setPresetAnswers] = useState(() => new Map<string, string[]>()), [custom, setCustom] = useState(() => new Map<string, { open: boolean; text: string }>()), [feedback, setFeedback] = useState(''), [op, setOp] = useState({ busy: false, resolved: false, error: '' });
   const questions = approval.questions ?? [], asking = questions.length > 0, planning = approval.provider === 'claude' && approval.tool_name === 'ExitPlanMode';
   const labels: Record<Rank, string> = { allow: planning ? t('Approve & code', '플랜대로 진행') : asking ? t('Answer', '응답') : t('Allow', '허용'), allow_session: t('Allow for session', '이 세션에서 허용'), decline: planning ? t('No, keep planning', '아니요, 플랜 수정') : t('Decline', '거절'), cancel: t('Stop turn', '턴 중단'), other: '' };
   const choices = useMemo(() => {
-    const raw = approval.options.length ? approval.options.map(o => ({ id: o.id, label: o.label })) : (asking ? ['accept', 'cancel'] : ['accept', 'accept_session', 'decline', 'cancel']).map(id => ({ id, label: id }));
-    return raw.map(o => ({ ...o, rank: RANKS[o.id] ?? 'other' })).filter(o => !approval.suppress_always_allow_rule || (o.rank !== 'allow_session' && !/always/i.test(o.id))).sort((a, b) => ORDER.indexOf(a.rank) - ORDER.indexOf(b.rank));
+    const all: { id: string; label: string; style?: string }[] = approval.options.length ? approval.options : (asking ? ['accept', 'cancel'] : ['accept', 'accept_session', 'decline', 'cancel']).map(id => ({ id, label: id }));
+    const known = (id: string): Rank | undefined => RANKS[id];
+    const raw = all.filter(o => !approval.suppress_always_allow_rule || (known(o.id) !== 'allow_session' && !/always/i.test(o.id)));
+    // ACP agents name their own option IDs: the first one styled for a rank takes it, unless an ID already has.
+    const styled = (style: string, rank: Rank) => (raw.some(o => known(o.id) === rank) ? undefined : raw.find(o => !known(o.id) && o.style === style));
+    const primary = styled('primary', 'allow'), danger = styled('danger', 'decline');
+    return raw.map(o => {
+      const rank: Rank = known(o.id) ?? (o === primary ? 'allow' : o === danger ? 'decline' : 'other');
+      // A label that only spells out a well-known ID ("accept session") is not a name of its own and gets translated.
+      const named = !!o.label.trim() && o.label !== o.id && (!known(o.id) || o.label.trim().toLowerCase() !== o.id.replace(/_/g, ' ').toLowerCase());
+      return { ...o, rank, named };
+    }).sort((a, b) => ORDER.indexOf(a.rank) - ORDER.indexOf(b.rank));
   }, [approval.options, approval.suppress_always_allow_rule, asking]);
-  const complete = questions.every(q => answers.get(q.id)?.some(v => v.trim())), locked = disabled || op.busy || op.resolved;
+  const choiceLabel = (o: (typeof choices)[number]) => (o.named ? o.label : labels[o.rank] || o.label);
+  const answersTo = (q: (typeof questions)[number]) => {
+    const presets = presetAnswers.get(q.id) ?? [], other = q.options.length ? custom.get(q.id) : undefined;
+    return [...(other?.open && !q.multi_select ? [] : presets), ...(other?.open ? [other.text] : [])].filter(v => v.trim());
+  };
+  const complete = questions.every(q => answersTo(q).length > 0), locked = disabled || op.busy || op.resolved;
   const answering = (rank: Rank) => asking && rank !== 'decline' && rank !== 'cancel', allow = choices.find(o => o.rank === 'allow'), decline = choices.find(o => o.rank === 'decline');
+  const noting = planning || (approval.provider === 'claude' && approval.kind === 'tool_use' && !asking && !!decline); // a decline can tell Claude why
   const guard = useComposerGuard('footer button'), sending = useRef(false), [away, setAway] = useState(false), active = !!hotkeys && !disabled;
   async function decide(decision: string, withAnswers: boolean) {
     if (locked || sending.current || (withAnswers && !complete)) return;
-    const note = planning && decision === decline?.id ? feedback.trim() : '';
+    const note = noting && decision === decline?.id ? feedback.trim() : '';
     sending.current = true; // stays set once resolved; the state above only updates on the next render
     setOp(s => ({ ...s, busy: true, error: '' }));
     try {
-      await resolve({ decision, revision: approval.revision, ...(withAnswers && { answers: Object.fromEntries(questions.map(q => [q.id, (answers.get(q.id) ?? []).filter(v => v.trim())])) }), ...(note && { answers: { feedback: [note] }, updated_input: { feedback: note } }) });
+      await resolve({ decision, revision: approval.revision, ...(withAnswers && { answers: Object.fromEntries(questions.map(q => [q.id, answersTo(q)])) }), ...(note && { answers: { feedback: [note] }, updated_input: { feedback: note } }) });
       setOp({ busy: false, resolved: true, error: '' });
     } catch (e) { sending.current = false; setOp(s => ({ ...s, busy: false, error: e instanceof Error ? e.message : String(e) })); }
   }
   const heading = approval.command ? '$ ' + approval.command : approval.tool_name !== approval.title ? approval.tool_name : undefined;
-  const input = asking ? undefined : approval.tool_input, formattedInput = useMemo(() => (input != null ? JSON.stringify(input, null, 2) : null), [input]);
+  const hasPreview = Boolean(approval.diff) || Boolean(approval.command);
+  const input = asking ? undefined : approval.tool_input, formattedInput = useMemo(() => (!hasPreview && input != null ? JSON.stringify(input, null, 2) : null), [hasPreview, input]);
   const proposed = input && typeof input === 'object' && !Array.isArray(input) ? input.plan : undefined;
   const plan = typeof proposed === 'string' && proposed.trim() ? proposed : approval.description;
   const card = useRef<HTMLElement>(null), allowButton = useRef<HTMLButtonElement>(null), feedbackBox = useRef<HTMLInputElement>(null), latest = useRef({ decide, allow, decline, answering, feedback, guard });
@@ -109,10 +132,18 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
   };
   const hint = (label: string) => hotkeys && <kbd aria-hidden="true" className={KEY_CLS + (away ? 'opacity-40' : '')}>{label}</kbd>;
   const keyProps = (keys: string) => (hotkeys ? { 'aria-keyshortcuts': keys, title: away ? t('Works outside text fields and the diff', '입력창·Diff 밖에서 동작') : undefined } : {});
-  const answer = (id: string, value: string, many = false) => setAnswers(prev => {
-    const cur = prev.get(id) ?? [];
-    return new Map(prev).set(id, !many ? [value] : cur.includes(value) ? cur.filter(v => v !== value) : [...cur, value]);
+  const answer = (id: string, value: string, many = false) => {
+    if (!many) setCustom(prev => (prev.get(id)?.open ? new Map(prev).set(id, { open: false, text: prev.get(id)?.text ?? '' }) : prev));
+    setPresetAnswers(prev => {
+      const cur = prev.get(id) ?? [];
+      return new Map(prev).set(id, !many ? [value] : cur.includes(value) ? cur.filter(v => v !== value) : [...cur, value]);
+    });
+  };
+  const toggleOther = (id: string, many: boolean) => setCustom(prev => {
+    const other = prev.get(id);
+    return new Map(prev).set(id, { open: !many || !other?.open, text: other?.text ?? '' });
   });
+  const updateOtherText = (id: string, text: string) => setCustom(prev => new Map(prev).set(id, { open: true, text }));
   const skin = SKINS[approval.provider];
   return <section ref={card} {...guard.formEvents} onKeyDownCapture={onKeyDownCapture} aria-label={t('Approval needed', '승인 필요')} style={{ boxShadow: 'var(--chat-composer-shadow)' }} className={`flex max-h-[38vh] flex-col overflow-y-auto border border-[var(--chat-composer-border)] bg-[var(--chat-composer-bg)] text-[12.5px] text-[var(--ink)] ${skin.card}`}>
     <div className={'min-h-16 overflow-y-auto ' + (roomy ? 'space-y-3 p-4' : 'space-y-2 p-2.5')}>
@@ -130,30 +161,37 @@ export default function ApprovalCard({ approval, ko, resolve, disabled, hotkeys 
       </>}
       {approval.diff && <UnifiedDiff diff={approval.diff} ko={ko}/>}
       {questions.map(q => {
-        const many = !!q.multi_select, picked = answers.get(q.id) ?? [];
+        const many = !!q.multi_select, picked = presetAnswers.get(q.id) ?? [], other = custom.get(q.id);
         return <fieldset key={q.id} disabled={locked} className="space-y-1.5">
           {q.header && <legend className="font-semibold">{q.header}</legend>}
           <p>{q.question}{many && <span className="ml-1.5 text-[var(--ink-muted)]">{t('(choose any)', '(여러 개 선택 가능)')}</span>}</p>
-          {q.options.length ? <div className="flex flex-wrap gap-1.5">{q.options.map(o => <label key={o.label} title={o.description} className={OPT_CLS + 'rounded-[6px]'}>
-            <input type={many ? 'checkbox' : 'radio'} name={`${approval.approval_id}:${q.id}`} className="accent-[var(--chat-accent)]" checked={picked.includes(o.label)} onChange={() => answer(q.id, o.label, many)}/>
-            <span>{o.label}{o.description && <small className="block max-w-64 text-[11px] font-normal text-[var(--ink-muted)]">{o.description}</small>}</span>
-          </label>)}</div> : <input type={q.is_secret ? 'password' : 'text'} autoComplete="off" aria-label={q.question} value={picked[0] ?? ''} onChange={e => answer(q.id, e.target.value)} className={`block w-full ${INPUT_CLS}`}/>}
+          {q.options.length ? <>
+            <div className="flex flex-wrap gap-1.5">{q.options.map(o => <label key={o.label} title={o.description} className={OPT_CLS + 'rounded-[6px]'}>
+              <input type={many ? 'checkbox' : 'radio'} name={`${approval.approval_id}:${q.id}`} className="accent-[var(--chat-accent)]" checked={(!other?.open || many) && picked.includes(o.label)} onChange={() => answer(q.id, o.label, many)}/>
+              <span>{o.label}{o.description && <small className="block max-w-64 text-[11px] font-normal text-[var(--ink-muted)]">{o.description}</small>}</span>
+            </label>)}
+            <label className={OPT_CLS + 'rounded-[6px]'}>
+              <input type={many ? 'checkbox' : 'radio'} name={`${approval.approval_id}:${q.id}`} className="accent-[var(--chat-accent)]" checked={!!other?.open} onChange={() => toggleOther(q.id, many)}/>
+              <span>{t('Other…', '기타(직접 입력)…')}</span>
+            </label></div>
+            {other?.open && <input type={q.is_secret ? 'password' : 'text'} autoComplete="off" aria-label={`${q.question} — ${t('Other', '직접 입력')}`} placeholder={t('Type your answer…', '답변을 직접 입력하세요…')} value={other.text} onChange={e => updateOtherText(q.id, e.target.value)} className={`block w-full ${INPUT_CLS}`}/>}
+          </> : <input type={q.is_secret ? 'password' : 'text'} autoComplete="off" aria-label={q.question} value={picked[0] ?? ''} onChange={e => answer(q.id, e.target.value)} className={`block w-full ${INPUT_CLS}`}/>}
         </fieldset>;
       })}
       {op.error && <p role="alert" className="text-[var(--danger-ink)]">{op.error}</p>}
     </div>
     <footer className={'flex shrink-0 flex-wrap items-center border-t border-dashed border-[var(--border)] py-2 ' + (roomy ? 'gap-2 px-4' : 'gap-1.5 px-2.5')}>
       {choices.map(o => {
-        if (planning && o === decline) return null;
-        const withAnswers = answering(o.rank), dropsNote = planning && !!feedback.trim() && o.rank !== 'decline' && o.rank !== 'cancel'; // only a decline carries the note
-        return <button key={o.id} ref={o === allow ? allowButton : undefined} type="button" data-tone={o.rank === 'decline' ? 'danger' : undefined} {...(o === allow ? keyProps('Meta+Enter Control+Enter') : o === decline ? keyProps('Escape') : {})} {...(dropsNote ? { title: t('Send or clear your note first', '작성한 수정 내용을 먼저 보내거나 지우세요') } : {})}
+        if (noting && o === decline) return null; // next to the note below
+        const withAnswers = answering(o.rank), dropsNote = noting && !!feedback.trim() && o.rank !== 'decline' && o.rank !== 'cancel'; // only a decline carries the note
+        return <button key={o.id} ref={o === allow ? allowButton : undefined} type="button" data-tone={o.rank === 'decline' || (o.rank === 'other' && o.style === 'danger') ? 'danger' : undefined} {...(o === allow ? keyProps('Meta+Enter Control+Enter') : o === decline ? keyProps('Escape') : {})} {...(dropsNote ? { title: t('Send or clear your note first', planning ? '작성한 수정 내용을 먼저 보내거나 지우세요' : '작성한 거절 메모를 먼저 보내거나 지우세요') } : {})}
           className={STYLES[o.rank] + (o.rank === 'cancel' ? '' : ' ' + skin.btn)} disabled={locked || (withAnswers && !complete) || dropsNote} onClick={e => { if (!e.defaultPrevented && e.detail < 2) void decide(o.id, withAnswers); /* a double click may land on the next approval */ }}>
-          {labels[o.rank] || o.label}{o === allow && hint(sendKeyLabel('mod_enter'))}{o === decline && hint('Esc')}
+          {choiceLabel(o)}{o === allow && hint(sendKeyLabel('mod_enter'))}{o === decline && hint('Esc')}
         </button>;
       })}
-      {planning && decline && <form className="flex w-full min-w-0 items-center gap-2" onSubmit={e => guard.submit(e, () => void decide(decline.id, false))}>
-        <input ref={feedbackBox} type="text" autoComplete="off" value={feedback} disabled={locked} onChange={e => setFeedback(e.target.value)} aria-label={t('What to change in the plan', '플랜에서 수정할 내용')} placeholder={t('Tell Claude what to change...', '수정할 내용을 입력하세요...')} className={`min-w-0 flex-1 placeholder:text-[var(--ink-muted)] ${INPUT_CLS}`}/>
-        <button type="submit" data-tone="danger" {...keyProps('Escape')} disabled={locked} className={`${STYLES.decline} shrink-0 ${skin.btn}`}>{labels.decline}{hint('Esc')}</button>
+      {noting && decline && <form className="flex w-full min-w-0 items-center gap-2" onSubmit={e => guard.submit(e, () => void decide(decline.id, false))}>
+        <input ref={feedbackBox} type="text" autoComplete="off" value={feedback} disabled={locked} onChange={e => setFeedback(e.target.value)} aria-label={planning ? t('What to change in the plan', '플랜에서 수정할 내용') : t('Note for declining (optional)', '거절 메모(선택)')} placeholder={planning ? t('Tell Claude what to change...', '수정할 내용을 입력하세요...') : t('If declining, tell Claude what to do instead (optional)', '거절할 경우 Claude에게 전할 내용(선택)')} className={`min-w-0 flex-1 placeholder:text-[var(--ink-muted)] ${INPUT_CLS}`}/>
+        <button type="submit" data-tone="danger" {...keyProps('Escape')} disabled={locked} className={`${STYLES.decline} shrink-0 ${skin.btn}`}>{choiceLabel(decline)}{hint('Esc')}</button>
       </form>}
     </footer>
   </section>;

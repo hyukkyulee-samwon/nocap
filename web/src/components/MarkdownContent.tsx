@@ -6,10 +6,205 @@ import { BrokenImage, ImageLightbox } from './ImageLightbox';
 
 interface Props { text: string; compact?: boolean; ko?: boolean }
 
-const REMARK_PLUGINS = [remarkGfm];
+export type NocapCustomLinkDetail =
+  | { kind: 'swarm'; href: string }
+  | { kind: 'conversation'; id: string; href: string }
+  | { kind: 'file'; href: string };
+
+const ALLOWED_URL_SCHEMES = new Set([
+  'http:',
+  'https:',
+  'mailto:',
+  'sidecar:',
+  'conversation:',
+  'file:',
+]);
+
+export function safeMarkdownUrlTransform(url: string): string {
+  const trimmed = url.replace(/^[\u0000-\u0020\u007f-\u009f\s]+|[\u0000-\u0020\u007f-\u009f\s]+$/g, '');
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return '';
+  if (trimmed.startsWith('#')) return trimmed;
+  if (/^[/\\]{2}/.test(trimmed)) return '';
+  const colon = trimmed.indexOf(':');
+  if (colon < 0) return trimmed;
+  const slash = trimmed.indexOf('/'), quest = trimmed.indexOf('?'), hash = trimmed.indexOf('#');
+  if ((slash >= 0 && colon > slash) || (quest >= 0 && colon > quest) || (hash >= 0 && colon > hash)) {
+    return trimmed;
+  }
+  const scheme = trimmed.slice(0, colon + 1).toLowerCase();
+  return ALLOWED_URL_SCHEMES.has(scheme) ? trimmed : '';
+}
+
+function dispatchCustomLink(detail: NocapCustomLinkDetail) {
+  const target: Pick<EventTarget, 'dispatchEvent'> | undefined =
+    typeof window !== 'undefined' ? window : (globalThis as unknown as Pick<EventTarget, 'dispatchEvent'>);
+  if (typeof target?.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    target.dispatchEvent(new CustomEvent('nocap:custom-link', { detail }));
+  }
+}
+
+export function renderMarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const safeHref = typeof href === 'string' ? safeMarkdownUrlTransform(href) : '';
+  if (!safeHref) {
+    return <span className="text-[var(--ink-secondary)]">{children}</span>;
+  }
+  if (/^sidecar:/i.test(safeHref)) {
+    return (
+      <a
+        href={safeHref}
+        onClick={e => {
+          e.preventDefault();
+          e.stopPropagation();
+          dispatchCustomLink({ kind: 'swarm', href: safeHref });
+        }}
+        className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 text-[0.92em] font-medium text-[var(--ink)] no-underline transition hover:bg-[var(--surface-hover)]"
+      >
+        {children}
+      </a>
+    );
+  }
+  if (/^conversation:/i.test(safeHref)) {
+    const id = safeHref.replace(/^conversation:\/*/i, '').replace(/\/+$/g, '');
+    return (
+      <a
+        href={safeHref}
+        onClick={e => {
+          e.preventDefault();
+          e.stopPropagation();
+          dispatchCustomLink({ kind: 'conversation', id, href: safeHref });
+        }}
+        className="cursor-pointer underline decoration-current/35 underline-offset-[3px] text-[var(--tone-info-ink)] transition hover:opacity-75"
+      >
+        {children}
+      </a>
+    );
+  }
+  if (/^file:/i.test(safeHref)) {
+    return (
+      <a
+        href={safeHref}
+        title={safeHref}
+        onClick={e => {
+          e.preventDefault();
+          e.stopPropagation();
+          dispatchCustomLink({ kind: 'file', href: safeHref });
+        }}
+        className="cursor-pointer underline decoration-current/35 underline-offset-[3px] text-[var(--tone-info-ink)] transition hover:opacity-75"
+      >
+        {children}
+      </a>
+    );
+  }
+  return (
+    <a href={safeHref} target="_blank" rel="noreferrer" className="underline decoration-current/35 underline-offset-[3px] text-[var(--tone-info-ink)] transition hover:opacity-75">
+      {children}
+    </a>
+  );
+}
+
+interface MdastNode {
+  type: string;
+  value?: string;
+  children?: MdastNode[];
+}
+
+const SOFT_BREAK_SKIP_NODES = new Set([
+  'code',
+  'inlineCode',
+  'html',
+  'math',
+  'inlineMath',
+  'link',
+  'linkReference',
+  'tableCell',
+]);
+
+const TRAILING_BREAK_TRIM_BLOCKS = new Set(['paragraph', 'heading']);
+
+// CommonMark leaves **"설정"**을 as literal text because a closing quote
+// followed by a Korean particle cannot close emphasis. Work on parsed prose
+// so backticks, fences, link destinations and valid emphasis stay intact.
+function koreanStrong(children: MdastNode[]): MdastNode[] {
+  if (!children.some(n => n.type === 'text' && n.value?.includes('**'))) return children;
+  const out: MdastNode[] = [];
+  let open = -1, attachedStart = false;
+  const append = (value: string) => { if (value) out.push({ type: 'text', value }); };
+  for (const node of children) {
+    if (node.type !== 'text' || !node.value) {
+      if (node.type === 'break' || node.type === 'html') open = -1;
+      out.push(node);
+      continue;
+    }
+    const text = node.value;
+    let from = 0;
+    for (const match of text.matchAll(/\*{2,}/g)) {
+      const at = match.index;
+      if (match[0].length !== 2 || text[at - 1] === '\\') continue;
+      const part = text.slice(from, at);
+      if (/[\r\n]/.test(part)) open = -1;
+      append(part);
+      from = at + 2;
+      const last = out.at(-1);
+      const after = text[from] ?? '';
+      const attachedEnd = /[가-힣]/.test(after) &&
+        (last?.type !== 'text' || /[\p{P}\p{S}]$/u.test(last.value ?? ''));
+      if (open >= 0 && out.length > open + 1 && (attachedEnd || attachedStart) &&
+          !(last?.type === 'text' && /\s$/.test(last.value ?? ''))) {
+        const content = out.splice(open + 1);
+        out[open] = { type: 'strong', children: content };
+        open = -1;
+      } else {
+        open = /\s/.test(after) ? -1 : out.length;
+        attachedStart = /[가-힣]/.test(text[at - 1] ?? '') && /[\p{P}\p{S}]/u.test(after);
+        append('**');
+      }
+    }
+    const rest = text.slice(from);
+    if (/[\r\n]/.test(rest)) open = -1;
+    append(rest);
+  }
+  return out;
+}
+
+function applySoftBreaks(node: MdastNode): void {
+  if (node.children && (node.type === 'paragraph' || node.type === 'heading' || node.type === 'tableCell' || node.type === 'link')) {
+    node.children = koreanStrong(node.children);
+  }
+  if (SOFT_BREAK_SKIP_NODES.has(node.type) || !Array.isArray(node.children)) return;
+  const children = node.children;
+  let next: MdastNode[] | null = null;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (child.type === 'text' && typeof child.value === 'string' && /[\r\n]/.test(child.value)) {
+      if (!next) next = children.slice(0, i);
+      const parts = child.value.split(/\r\n|\r|\n/);
+      for (let j = 0; j < parts.length; j++) {
+        if (j > 0) next.push({ type: 'break' });
+        if (parts[j]) next.push({ type: 'text', value: parts[j] });
+      }
+    } else {
+      applySoftBreaks(child);
+      if (next) next.push(child);
+    }
+  }
+  const out = next ?? children;
+  if (TRAILING_BREAK_TRIM_BLOCKS.has(node.type)) {
+    while (out.length > 0 && out[out.length - 1].type === 'break') out.pop();
+  }
+  if (next) node.children = next;
+}
+
+export function remarkSoftBreaks() {
+  return (tree: MdastNode) => {
+    applySoftBreaks(tree);
+  };
+}
+
+const REMARK_PLUGINS = [remarkGfm, remarkSoftBreaks];
 const langListeners = new Set<() => void>();
 let langObserver: MutationObserver | null = null;
 function subscribeLang(listener: () => void) {
+  if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return () => {};
   langListeners.add(listener);
   if (!langObserver) {
     langObserver = new MutationObserver(() => langListeners.forEach(fn => fn()));
@@ -20,7 +215,8 @@ function subscribeLang(listener: () => void) {
     if (!langListeners.size) { langObserver?.disconnect(); langObserver = null; }
   };
 }
-const documentIsKorean = () => document.documentElement.lang.toLowerCase().startsWith('ko');
+const documentIsKorean = () => typeof document !== 'undefined' && document.documentElement.lang.toLowerCase().startsWith('ko');
+const serverIsKorean = () => false;
 
 function CodeBlock({ className, children, ko }: { className?: string; children?: ReactNode; ko: boolean }) {
   const [copied, setCopied] = useState(false);
@@ -39,23 +235,52 @@ function CodeBlock({ className, children, ko }: { className?: string; children?:
   };
 
   return (
-    <div className="my-2.5 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-      <div className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-1.5 font-mono-num text-[10px] text-[var(--ink-muted)]">
+    <div className="my-3.5 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+      <div className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--surface-subtle)] px-3.5 py-1.5 font-mono-num text-[11px] text-[var(--ink-muted)]">
         <span>{lang || 'code'}</span>
         <button type="button" onClick={handleCopy} className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[var(--ink-secondary)] transition hover:opacity-80">
           {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
           <span>{copied ? (ko ? '복사됨' : 'Copied') : (ko ? '복사' : 'Copy')}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono-num text-[length:max(11.5px,0.88em)] leading-relaxed">
+      <pre className="overflow-x-auto px-3.5 py-3 font-mono-num text-[length:max(12px,0.86em)] leading-[1.65]">
         <code>{codeText}</code>
       </pre>
     </div>
   );
 }
 
-function MarkdownImage({ src, alt = '', title, ko }: { src: string; alt?: string; title?: string; ko: boolean }) {
+// A Mac file path is not a route on the dashboard. Keep attachment URLs and
+// network images on their normal paths, including the external-image consent gate.
+export function isLocalPreview(src: string): boolean {
+  const path = src.replace(/^file:\/\//, '');
+  return /^\/(?![\/\\]|api\/|assets\/)/.test(path) && /\.(?:png|jpe?g|webp|gif)$/i.test(path);
+}
+
+function MarkdownImage({ src: source, alt = '', title, ko }: { src: string; alt?: string; title?: string; ko: boolean }) {
   const [loaded, setLoaded] = useState(false), [failed, setFailed] = useState(false), [zoomed, setZoomed] = useState(false);
+  const local = isLocalPreview(source);
+  const [preview, setPreview] = useState<string>();
+  useEffect(() => {
+    if (!local) return;
+    const controller = new AbortController();
+    let url: string | undefined;
+    void fetch('/api/harness/preview-image', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ src: source }),
+      signal: controller.signal, redirect: 'error',
+    }).then(async res => {
+      if (!res.ok || !res.headers.get('content-type')?.startsWith('image/')) throw Error('image_unavailable');
+      const blob = await res.blob();
+      if (!controller.signal.aborted) {
+        url = URL.createObjectURL(blob);
+        setPreview(url);
+      }
+    }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => { controller.abort(); if (url) URL.revokeObjectURL(url); };
+  }, [local, source]);
+  if (failed) return <BrokenImage name={alt || undefined} ko={ko} attachment={false} />;
+  const src = local ? preview : source;
+  if (!src) return <span aria-busy="true" className="text-xs text-[var(--ink-muted)]">{alt}</span>;
   const remote = /^[\x00-\x20]*(?:https?:|[/\\]{2})/i.test(src.replace(/[\t\r\n]/g, ''));
   if (remote && !loaded) {
     return (
@@ -65,7 +290,6 @@ function MarkdownImage({ src, alt = '', title, ko }: { src: string; alt?: string
       </button>
     );
   }
-  if (failed) return <BrokenImage name={alt || undefined} ko={ko} attachment={false} />;
   // An image inside a link keeps acting as that link.
   const open = (e: MouseEvent<HTMLImageElement> | KeyboardEvent<HTMLImageElement>) => {
     if (e.currentTarget.closest('a')) return;
@@ -86,8 +310,9 @@ const BLOCK_START = /^(?:\p{L}|#{1,6} )/u;
 
 // Splits only where an unindented block after a blank line must begin a new top-level block,
 // so finished chunks keep their parsed output while the tail streams.
-function splitBlocks(text: string): string[] {
-  if (text.length <= MIN_CHUNK || text.includes(']:') || text.includes('\r')) return [text];
+export function splitBlocks(rawText: string): string[] {
+  const text = rawText.includes('\r') ? rawText.replace(/\r\n?/g, '\n') : rawText;
+  if (text.length <= MIN_CHUNK || text.includes(']:')) return [text];
   const chunks: string[] = [];
   let start = 0, blank = false, fence = '';
   for (let pos = 0; pos < text.length;) {
@@ -110,25 +335,23 @@ function splitBlocks(text: string): string[] {
 }
 
 const MarkdownChunk = memo(function MarkdownChunk({ text, components }: { text: string; components: Components }) {
-  return <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>{text}</ReactMarkdown>;
+  return <ReactMarkdown remarkPlugins={REMARK_PLUGINS} urlTransform={safeMarkdownUrlTransform} components={components}>{text}</ReactMarkdown>;
 });
 
 export default memo(function MarkdownContent({ text, compact = false, ko }: Props) {
-  const documentKo = useSyncExternalStore(subscribeLang, documentIsKorean);
+  const documentKo = useSyncExternalStore(subscribeLang, documentIsKorean, serverIsKorean);
   const korean = ko ?? documentKo;
   const components = useMemo<Components>(() => ({
     img: ({ src, alt, title }: ComponentProps<'img'>) =>
       typeof src === 'string' && src ? <MarkdownImage key={src} src={src} alt={alt} title={title} ko={korean} /> : null,
-    a: ({ href, children }) => (
-      <a href={href} target="_blank" rel="noreferrer" className="underline decoration-current/40 underline-offset-2 transition hover:opacity-75">{children}</a>
-    ),
+    a: ({ href, children }) => renderMarkdownLink({ href, children }),
     pre: ({ children }) => <>{children}</>,
     code: ({ className, children, ...props }) =>
       Boolean(className) || String(children ?? '').includes('\n')
         ? <CodeBlock className={className} ko={korean}>{children}</CodeBlock>
-        : <code {...props} className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono-num text-[length:max(11px,0.88em)] text-[var(--ink)]">{children}</code>,
+        : <code {...props} className="md-inline-code rounded-[5px] bg-[color-mix(in_srgb,var(--ink)_6.5%,transparent)] px-[0.42em] py-[0.14em] font-mono-num text-[length:max(11.5px,0.875em)] text-[var(--ink)]">{children}</code>,
     table: ({ children }) => (
-      <div className="my-2.5 overflow-x-auto rounded-lg border border-[var(--border)]">
+      <div className="my-3.5 overflow-x-auto rounded-lg border border-[var(--border)]">
         <table className="w-full border-collapse text-left text-[length:max(11.5px,0.88em)] [&_code]:text-[length:1em]">{children}</table>
       </div>
     ),

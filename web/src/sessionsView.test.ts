@@ -1,17 +1,22 @@
+import * as React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { HttpError } from './api';
-import {
+import PunchedTapeStrip from './components/studio/PunchedTapeStrip';
+import { defaultSettingsFor } from './components/studio/ProviderControlsBar';
+import SessionsView, {
   activeLocalIds, appendComposerText, archiveTurnRequest, branchOptions, buildProviderCredits, cliContinuation, composerSubmission, copyLatestReply, createPendingSideDrafts, exportSavedChat, exportStarted, latestReply, movedChatKey,
   applySideDraftResult, createSideDraftMemory, createSideSessionStore, createSideThreadStore, mergedText, pickedCliRequest, sidePanelAfter, takesOverTyping,
-  createDeepLinkJump, failoverDismissed, takeBackQueued,
-  migrateDraft, migrateSideSession, newChatPrompt, quotaOf, restoreSideDraft, searchResultCount, sessionCookOrder, sideContext, sideThreadIdsAfter, turnDiff, worktreeError,
+  createDeepLinkJump, failoverDismissed, isCliSessionDiverged, isThreadOf, takeBackQueued,
+  migrateDraft, migrateSideSession, launchDraftKey, newChatPrompt, quotaOf, restoreSideDraft, searchResultCount, sessionCookOrder, sideContext, sideThreadIdsAfter, turnDiff, worktreeError,
 } from './components/SessionsView';
 import { createAttachmentStore, sidePromotion } from './components/studio/ComposerExtras';
 import { createDiffDrafts } from './components/studio/DiffDrawer';
 import { restoreDrafts } from './components/studio/promptQueue';
 import { detectWorktree, managedWt } from './components/studio/SessionTree';
+import * as harnessStream from './components/studio/useHarnessStream';
 import { createCapabilityLoader } from './components/studio/useHarnessStream';
 import { mergeVoiceTranscript } from './components/studio/voiceText';
-import type { ApiCreditAccountSummary, ChatItem, ProviderCapabilities, PublicAccount, SessionMessage } from './types';
+import type { ApiCreditAccountSummary, ChatItem, HarnessThreadSummary, ProviderCapabilities, PublicAccount, SessionMessage, SessionSummary } from './types';
 
 interface BunMatchers { toBe(expected: unknown): void; toEqual(expected: unknown): void; toThrow(message: string): void; }
 interface BunTestApi {
@@ -19,9 +24,10 @@ interface BunTestApi {
   test(name: string, fn: () => void | Promise<void>): void;
   expect(actual: unknown): BunMatchers;
   setSystemTime(time?: number): void;
+  spyOn(target: object, name: string): { mockImplementation(fn: (...args: any[]) => unknown): { mockRestore(): void } };
 }
 const bunTestModuleId: string = 'bun:test';
-const { describe, expect, setSystemTime, test } = (await import(/* @vite-ignore */ bunTestModuleId)) as BunTestApi;
+const { describe, expect, setSystemTime, spyOn, test } = (await import(/* @vite-ignore */ bunTestModuleId)) as BunTestApi;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -552,6 +558,13 @@ describe('chat drafts', () => {
     expect(appendComposerText('  ', 'comment', 'diff')).toBe('comment');
   });
 
+  test('ordinary and project launches keep separate drafts, handoffs and privacy use none', () => {
+    expect(launchDraftKey(undefined, false, false)).toBe('default');
+    expect(launchDraftKey('/work', false, false)).toBe('project:/work');
+    expect(launchDraftKey('/work', true, false)).toBe(undefined);
+    expect(launchDraftKey('/work', false, true)).toBe(undefined);
+  });
+
   test('a new agent restores only an unseeded, non-private prompt and preserves whitespace', () => {
     const saved = '  unsent\n';
     expect(newChatPrompt(undefined, saved, false)).toBe(saved);
@@ -593,17 +606,17 @@ describe('chat commands', () => {
   });
 
   test('among branch commands only forks request an idle continuation', () => {
-    expect(wire(branchOptions('fork', live))).toEqual({ settings, continue_from: { provider: 'claude', session_id: 'thread' }, wait_for_prompt: true });
-    expect(wire(branchOptions('fork', archived))).toEqual({ continue_from: { provider: 'claude', session_id: 'past' }, wait_for_prompt: true });
+    expect(wire(branchOptions('fork', live))).toEqual({ fork: true, settings, continue_from: { provider: 'claude', session_id: 'thread' }, wait_for_prompt: true });
+    expect(wire(branchOptions('fork', archived))).toEqual({ fork: true, settings: defaultSettingsFor('claude'), continue_from: { provider: 'claude', session_id: 'past' }, wait_for_prompt: true });
     expect(wire(branchOptions('worktree', live))).toEqual({ settings, create_worktree: true });
     for (const name of ['new', 'clear'] as const) expect(wire(branchOptions(name, live))).toEqual({ settings });
   });
 
-  test('only chosen settings for the source CLI carry over from an archive', () => {
+  test('only chosen settings for the source CLI carry over from an archive, otherwise defaulting to YOLO', () => {
     for (const name of ['new', 'clear', 'fork', 'worktree'] as const) {
       expect(branchOptions(name, archived, settings).settings).toBe(settings);
-      expect(branchOptions(name, archived).settings).toBe(undefined);
-      expect(branchOptions(name, archived, { provider: 'codex' }).settings).toBe(undefined);
+      expect(branchOptions(name, archived).settings).toEqual(defaultSettingsFor('claude'));
+      expect(branchOptions(name, archived, { provider: 'codex' }).settings).toEqual(defaultSettingsFor('claude'));
     }
   });
 
@@ -783,5 +796,367 @@ describe('copy latest reply', () => {
     }, Item, () => { if (privateNow) throw Error('hidden'); });
     expect(await copying.catch((e: Error) => e.message)).toBe('hidden');
     expect(copied).toBe('');
+  });
+});
+
+describe('pane execution bar vs sidebar compact tape', () => {
+  const items: ChatItem[] = [
+    { id: '1', role: 'tool', kind: 'file_change', status: 'completed', diff: '--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-x\n+y\n', text: '', timestamp: '' },
+    { id: '2', role: 'tool', kind: 'command', status: 'running', text: '', timestamp: '' },
+  ];
+  const approvals = [{ approval_id: 'ap-1', thread_id: 't', provider: 'codex' as const, kind: 'command_execution' as const, title: 'Run test', options: [], revision: 1, created_at: '' }];
+
+  test('full pane mode renders a slim perforation-free bar with lowercase summary, micro-pills and prominent signal approval', () => {
+    const html = renderToStaticMarkup(React.createElement(PunchedTapeStrip, {
+      items,
+      approvals,
+      status: 'running',
+      onSelectItem: () => {},
+    }));
+    expect(html.includes('radial-gradient')).toBe(false);
+    expect(html.includes('aria-label="Execution tape · 2 STEPS · 1 FILE"')).toBe(true);
+    expect(html.includes('>2 steps · 1 file<')).toBe(true);
+    expect(html.includes('bg-[var(--chat-canvas)]')).toBe(true);
+    expect(html.includes('border-transparent bg-transparent')).toBe(true);
+    expect(html.includes('aria-current="step"')).toBe(true);
+    expect(html.includes('border-[var(--signal)]')).toBe(true);
+  });
+
+  test('compact sidebar mode preserves sprocket-hole perforations', () => {
+    const html = renderToStaticMarkup(React.createElement(PunchedTapeStrip, {
+      compact: true,
+      items,
+      status: 'running',
+      onSelectItem: () => {},
+    }));
+    expect(html.includes('radial-gradient')).toBe(true);
+    expect(html.includes('aria-current="step"')).toBe(true);
+  });
+
+  test('SessionsView panes and sidebar do not mount Execution tape UI in live, archive, or presentation modes', () => {
+    const liveThread: HarnessThreadSummary = {
+      thread_id: 't1',
+      provider: 'antigravity',
+      settings: { provider: 'antigravity' },
+      title: 'Clean Antigravity Session',
+      cwd: '/repo',
+      status: 'running',
+      active_turn_id: 'turn-1',
+      epoch: 'e1',
+      last_seq: 2,
+      updated_at: '2026-12-30T05:00:00Z',
+      pending_approval_count: 1,
+      remote_shared: false,
+    };
+    const archivedSession: SessionSummary = {
+      id: 'arch-1',
+      resume_id: 'arch-1',
+      provider: 'antigravity',
+      provider_name: 'Antigravity',
+      title: 'Archived Antigravity Session',
+      project: 'nocap',
+      cwd: '/repo',
+      last_user_message: 'hi',
+      last_assistant_message: 'hello',
+      updated_at: '2026-12-30T05:00:00Z',
+      status: 'active',
+      message_count: 2,
+      model: 'gemini-3-pro',
+      native_app: 'Antigravity',
+      is_background_worker: false,
+    };
+    const savedGlobals = ['window', 'localStorage'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
+    let selectedKey = 'live:t1';
+    Object.assign(globalThis, {
+      window: { innerWidth: 1440 },
+      localStorage: {
+        getItem: (k: string) => (k === 'nocap-sessions-selected' ? selectedKey : null),
+        setItem() {},
+        removeItem() {},
+      },
+    });
+    const syncSpy = spyOn(React, 'useSyncExternalStore').mockImplementation((_, read) => read());
+    const streamSpy = spyOn(harnessStream, 'useHarnessStream').mockImplementation(() => ({
+      connected: true,
+      connectionError: '',
+      indexLoaded: true,
+      capabilities: [],
+      threads: [liveThread],
+      snapshotsById: {
+        t1: {
+          thread: liveThread,
+          epoch: 'e1',
+          seq: 2,
+          items: [
+            ...items,
+            { id: '3', role: 'assistant', kind: 'message', text: 'Antigravity clean reply', timestamp: '' },
+          ],
+          pending_approvals: approvals,
+          latest_plan: [],
+        },
+      },
+      synchronizedById: { t1: true },
+      errorsById: {},
+      cookOrder: null,
+      watchedTranscript: {
+        provider: 'antigravity',
+        id: 'arch-1',
+        title: 'Archived Antigravity Session',
+        status: 'active',
+        updated_at: '2026-12-30T05:00:00Z',
+        revision: 1,
+        turn_completed: false,
+        active_run: false,
+        items: [
+          ...items,
+          { id: '4', role: 'assistant', kind: 'message', text: 'Archived clean reply', timestamp: '' },
+        ],
+        latest_plan: [],
+      },
+      watchEnded: false,
+      unreadDoneIds: new Set<string>(),
+      markRead() {},
+      remember() {},
+      refresh: async () => {},
+    }));
+    const stateSpy = spyOn(React, 'useState').mockImplementation((initial: unknown) => {
+      const val = typeof initial === 'function' ? (initial as () => unknown)() : initial;
+      if (Array.isArray(val) && val.length === 0) return [[archivedSession], () => {}];
+      if (val === true) return [false, () => {}]; // loading -> false so sidebar renders active rows
+      return [val, () => {}];
+    });
+    try {
+      const noop = () => {};
+      for (const lang of ['en', 'ko'] as const) {
+        for (const [key, presentationMode] of [['live:t1', false], ['antigravity:arch-1', false], ['live:t1', true]] as const) {
+          selectedKey = key;
+          const html = renderToStaticMarkup(React.createElement(SessionsView, {
+            lang,
+            privacy: false,
+            presentationMode,
+            privacyRef: { current: false },
+            accounts: [],
+            recommendations: [],
+            navigation: null,
+            onToast: noop,
+            onActivateClaude: noop,
+            onActivateCodex: noop,
+            onActivateAntigravity: noop,
+            onNavigated: noop,
+            onOpenRelay: noop,
+            onOpenPairing: noop,
+          }));
+          expect(html.includes('Execution tape')).toBe(false);
+          expect(html.includes('Execution tapes')).toBe(false);
+          expect(html.includes('실행 테이프')).toBe(false);
+          if (presentationMode) {
+            expect(html.includes('AGENT 01')).toBe(true);
+          } else if (key === 'live:t1') {
+            expect(html.includes('Antigravity clean reply')).toBe(true);
+          } else {
+            expect(html.includes('Archived clean reply')).toBe(true);
+          }
+        }
+      }
+    } finally {
+      stateSpy.mockRestore();
+      streamSpy.mockRestore();
+      syncSpy.mockRestore();
+      for (const [k, d] of savedGlobals) {
+        if (d) Object.defineProperty(globalThis, k, d);
+        else Reflect.deleteProperty(globalThis, k);
+      }
+    }
+  });
+
+  test('unedited archived chats and new chat launches default to YOLO settings instead of bare CLI default', () => {
+    const savedGlobals = ['window', 'localStorage'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
+    let selectedKey = '';
+    Object.assign(globalThis, {
+      window: { innerWidth: 1440 },
+      localStorage: {
+        getItem: (k: string) => (k === 'nocap-sessions-selected' ? selectedKey : null),
+        setItem() {},
+        removeItem() {},
+      },
+    });
+    const syncSpy = spyOn(React, 'useSyncExternalStore').mockImplementation((_, read) => read());
+    const caps: ProviderCapabilities[] = (['codex', 'claude', 'antigravity'] as const).map(provider => ({
+      provider,
+      available: true,
+      surface: provider === 'codex' ? 'codex_app_server' : provider === 'claude' ? 'claude_stream_json' : 'agy_acp',
+      supports_streaming: true,
+      supports_interrupt: true,
+      supports_approvals: true,
+      supports_live_settings: true,
+      supports_steer: true,
+      slash_commands: [],
+      permission_modes: [],
+      approval_policies: [],
+      sandbox_modes: [],
+      models: [],
+      observed_at: '',
+    }));
+    const sessions: SessionSummary[] = (['codex', 'claude', 'antigravity'] as const).map(provider => ({
+      id: `${provider}-1`,
+      resume_id: `${provider}-1`,
+      provider,
+      provider_name: provider,
+      title: `${provider} saved session`,
+      project: 'nocap',
+      cwd: '/repo',
+      last_user_message: 'hello',
+      last_assistant_message: 'world',
+      updated_at: '2026-12-30T06:00:00Z',
+      status: 'idle',
+      message_count: 2,
+      model: provider === 'codex' ? 'gpt-5.4' : provider === 'claude' ? 'claude-opus-4-6' : 'gemini-3-pro',
+      native_app: provider,
+      is_background_worker: false,
+    }));
+    const streamSpy = spyOn(harnessStream, 'useHarnessStream').mockImplementation(() => ({
+      connected: true,
+      connectionError: '',
+      indexLoaded: true,
+      capabilities: caps,
+      threads: [],
+      snapshotsById: {},
+      synchronizedById: {},
+      errorsById: {},
+      cookOrder: null,
+      watchedTranscript: null,
+      watchEnded: false,
+      unreadDoneIds: new Set<string>(),
+      markRead() {},
+      remember() {},
+      refresh: async () => {},
+    }));
+    let seededNewChat = false;
+    const stateSpy = spyOn(React, 'useState').mockImplementation((initial: unknown) => {
+      const val = typeof initial === 'function' ? (initial as () => unknown)() : initial;
+      if (Array.isArray(val) && val.length === 0) return [sessions, () => {}];
+      if (val === true) return [false, () => {}];
+      if (seededNewChat && val === null) {
+        seededNewChat = false;
+        return [{ provider: 'claude' as const }, () => {}];
+      }
+      return [val, () => {}];
+    });
+    try {
+      const noop = () => {};
+      for (const s of sessions) {
+        const expected = defaultSettingsFor(s.provider);
+        expect(expected.model).toBe(undefined);
+        expect(archiveTurnRequest(s, expected, 'continue', false).settings).toEqual(expected);
+        expect(pickedCliRequest(s, expected, { prompt: 'continue' }).settings).toEqual(expected);
+
+        selectedKey = `${s.provider}:${s.id}`;
+        for (const lang of ['en', 'ko'] as const) {
+          const html = renderToStaticMarkup(React.createElement(SessionsView, {
+            lang,
+            privacy: false,
+            presentationMode: false,
+            privacyRef: { current: false },
+            accounts: [],
+            recommendations: [],
+            navigation: null,
+            onToast: noop,
+            onActivateClaude: noop,
+            onActivateCodex: noop,
+            onActivateAntigravity: noop,
+            onNavigated: noop,
+            onOpenRelay: noop,
+            onOpenPairing: noop,
+          }));
+          // The composer controls on an archived chat must select active YOLO mode, never the empty 'CLI default' / 'CLI 기본값' option.
+          expect(html.includes('value="" selected="">CLI default<')).toBe(false);
+          expect(html.includes('value="" selected="">CLI 기본값<')).toBe(false);
+          if (s.provider === 'codex') {
+            expect(html.includes('value="danger-full-access" selected=""')).toBe(true);
+            expect(html.includes('value="never" selected=""')).toBe(true);
+          } else if (s.provider === 'claude') {
+            expect(html.includes('value="bypassPermissions" selected=""')).toBe(true);
+          } else {
+            expect(html.includes('value="auto" selected=""')).toBe(true);
+          }
+        }
+      }
+
+      // NewChatModal without explicit seed.settings also selects YOLO (never empty CLI default).
+      selectedKey = 'claude:claude-1';
+      seededNewChat = true;
+      const modalHtml = renderToStaticMarkup(React.createElement(SessionsView, {
+        lang: 'ko',
+        privacy: false,
+        presentationMode: false,
+        privacyRef: { current: false },
+        accounts: [],
+        recommendations: [],
+        navigation: null,
+        onToast: noop,
+        onActivateClaude: noop,
+        onActivateCodex: noop,
+        onActivateAntigravity: noop,
+        onNavigated: noop,
+        onOpenRelay: noop,
+        onOpenPairing: noop,
+      }));
+      expect(modalHtml.includes('새 에이전트')).toBe(true);
+      expect(modalHtml.includes('value="" selected="">CLI 기본값<')).toBe(false);
+      expect(modalHtml.includes('value="bypassPermissions" selected=""')).toBe(true);
+    } finally {
+      stateSpy.mockRestore();
+      streamSpy.mockRestore();
+      syncSpy.mockRestore();
+      for (const [k, d] of savedGlobals) {
+        if (d) Object.defineProperty(globalThis, k, d);
+        else Reflect.deleteProperty(globalThis, k);
+      }
+    }
+  });
+});
+
+describe('external divergence linking', () => {
+  test('isCliSessionDiverged and isThreadOf release externally moved or detached sessions', () => {
+    const agySummary = (overrides: Partial<SessionSummary> = {}): SessionSummary => ({
+      provider: 'antigravity', id: 'ag-1', resume_id: 'ag-1', title: 'Sim', status: 'recent', turn_completed: true,
+      updated_at: '2026-12-30T09:16:45Z', message_count: 10, provider_name: 'Antigravity', native_app: 'Antigravity',
+      cli_resumable: true, is_background_worker: false, project: null, cwd: '/repo', last_user_message: null,
+      last_assistant_message: null, model: null, ...overrides,
+    });
+    const baseCli = {
+      provider: 'antigravity' as const, native_resume_id: 'ag-1', settings: { provider: 'antigravity' as const },
+      last_seen_at: '2026-12-30T09:16:41Z', last_seen_message_count: 10,
+    };
+    const liveThread: HarnessThreadSummary = {
+      thread_id: 't1', provider: 'claude', title: 'Sim', status: 'running', settings: { provider: 'claude' },
+      pending_approval_count: 0, epoch: 'e', last_seq: 1, updated_at: '2026-12-30T11:50:00Z', remote_shared: false,
+      cli_sessions: [baseCli],
+    };
+
+    expect(isCliSessionDiverged(baseCli, agySummary())).toBe(false);
+    expect(isThreadOf(liveThread, agySummary())).toBe(true);
+
+    // Moved timestamp past grace window
+    expect(isCliSessionDiverged(baseCli, agySummary({ updated_at: '2026-12-30T11:50:03Z' }))).toBe(true);
+    expect(isThreadOf(liveThread, agySummary({ updated_at: '2026-12-30T11:50:03Z' }))).toBe(false);
+
+    // Active externally
+    expect(isCliSessionDiverged(baseCli, agySummary({ status: 'active', turn_completed: false }))).toBe(true);
+    expect(isThreadOf(liveThread, agySummary({ status: 'active', turn_completed: false }))).toBe(false);
+
+    // Message count grew
+    expect(isCliSessionDiverged(baseCli, agySummary({ message_count: 11 }))).toBe(true);
+
+    // Explicitly detached
+    const detachedThread: HarnessThreadSummary = { ...liveThread, cli_sessions: [{ ...baseCli, detached: true }] };
+    expect(isThreadOf(detachedThread, agySummary())).toBe(false);
+    const detachedCurrent: HarnessThreadSummary = {
+      ...liveThread, thread_id: 'ag-1', provider: 'antigravity', native_resume_id: undefined, detached_from_native: true, cli_sessions: [],
+    };
+    expect(isThreadOf(detachedCurrent, agySummary())).toBe(false);
+    const relinkedCurrent: HarnessThreadSummary = { ...detachedCurrent, native_resume_id: 'ag-new' };
+    expect(isThreadOf(relinkedCurrent, agySummary())).toBe(false);
+    expect(isThreadOf(relinkedCurrent, agySummary({ id: 'ag-new', resume_id: 'ag-new' }))).toBe(true);
   });
 });

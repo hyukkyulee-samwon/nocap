@@ -346,7 +346,7 @@ async fn codex_gets_exactly_what_the_user_typed() {
     let mut expected = vec![
         json!(["initialize", {"clientInfo":{"name":"nocap","title":"nocap","version":"1.7.0"},"capabilities":{"experimentalApi":true}}]),
         json!(["initialized", null]),
-        json!(["thread/start", {"approvalsReviewer":"user","cwd":cwd}]),
+        json!(["thread/start", {"cwd":cwd}]),
     ];
     let (turns, steers) = typed.split_at(prompts.len() + 1);
     for prompt in turns {
@@ -355,9 +355,12 @@ async fn codex_gets_exactly_what_the_user_typed() {
             expected.push(json!(["skills/list", {"cwds":[cwd]}]));
         }
         let input = json!([{"type":"text","text":prompt}]);
-        expected.push(json!(["turn/start", {"approvalsReviewer":"user","cwd":cwd,"threadId":"cx-1","input":input}]));
+        expected.push(json!(["turn/start", {"cwd":cwd,"threadId":"cx-1","input":input}]));
     }
     for prompt in steers {
+        if prompt.contains("$name") {
+            expected.push(json!(["skills/list", {"cwds":[cwd]}]));
+        }
         let input = json!([{"type":"text","text":prompt}]);
         expected.push(json!(["turn/steer", {"threadId":"cx-1","expectedTurnId":held,"input":input}]));
     }

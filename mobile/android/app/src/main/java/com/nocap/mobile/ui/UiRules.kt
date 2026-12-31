@@ -354,7 +354,8 @@ internal object ErrorRules {
     fun head(raw: String) = raw.substringBefore(": ").trim()
 
     /** The sentence for a wire error, matched whole or by the code before ": ". Null for anything else. */
-    fun resId(raw: String): Int? = if (RateLimitRules.isSubscriptionLimit(raw.trim())) R.string.error_subscription_limit
+    fun resId(raw: String): Int? = if (isCodexActiveWriterError(raw)) R.string.codex_writer_locked
+        else if (RateLimitRules.isSubscriptionLimit(raw.trim())) R.string.error_subscription_limit
         else codes[raw.trim()] ?: codes[head(raw)]
 
     fun submissionErrorRes(result: String?): Int? = when (result) {
@@ -800,6 +801,38 @@ internal data class InboxSections(
     val isEmpty get() = needsYou.isEmpty() && working.isEmpty() && doneUnread.isEmpty() && idleLive.isEmpty()
 }
 
+enum class SearchFieldScope(val wire: String, val label: Int) {
+    Overview("overview", R.string.search_overview),
+    Title("title", R.string.search_match_title),
+    Project("project", R.string.search_match_project),
+    Prompt("user", R.string.search_match_prompt),
+    Reply("assistant", R.string.search_match_reply),
+    All("all", R.string.search_everything);
+
+    companion object {
+        fun restore(value: String?) = entries.firstOrNull { it.wire == value } ?: Overview
+    }
+
+    fun accepts(role: String) = when (this) {
+        Overview -> role == "project" || role == "title"
+        All -> true
+        else -> role == wire
+    }
+
+    // Cached previews don't record the speaker. Only a role-tagged result from
+    // the Mac can satisfy a prompt-only or reply-only search.
+    fun matches(needle: String, title: String, project: String?, cwd: String?, vararg extra: String?): Boolean {
+        if (needle.isEmpty()) return true
+        return when (this) {
+            Overview -> GroupingText.matches(needle, title, project, cwd)
+            Project -> GroupingText.matches(needle, project, cwd)
+            Title -> GroupingText.matches(needle, title)
+            Prompt, Reply -> false
+            All -> GroupingText.matches(needle, title, project, cwd, *extra)
+        }
+    }
+}
+
 internal object SearchQueryRules {
     // The Mac can clear selection without a Back action. Ignore the outgoing home screen during a chat transition.
     fun canSearchHome(session: SessionUi, selectedThreadId: String?) =
@@ -942,8 +975,9 @@ internal object InboxRules {
         unreadDoneIds: Set<String>,
         macActiveThreadIds: Set<String> = emptySet(),
         online: Boolean = true,
+        deliveryProblems: Map<String, AttentionReason> = emptyMap(),
     ): AgentInboxStatus = when {
-        thread.pendingApprovalCount > 0uL || thread.status == "needs_approval" -> AgentInboxStatus.NeedsYou
+        thread.attention(deliveryProblems[thread.threadId]) != null -> AgentInboxStatus.NeedsYou
         thread.status in busy || (thread.activeTurnId != null && thread.status !in settled) ||
             (thread.status == "idle" && thread.threadId in macActiveThreadIds) ->
             if (online) AgentInboxStatus.Working else AgentInboxStatus.Idle
@@ -1031,6 +1065,8 @@ internal object InboxRules {
         extraMatchedThreadIds: Set<String> = emptySet(),
         searchRankByThreadId: Map<String, Int> = emptyMap(),
         online: Boolean = true,
+        field: SearchFieldScope = SearchFieldScope.All,
+        deliveryProblems: Map<String, AttentionReason> = emptyMap(),
     ): InboxSections {
         val needle = GroupingText.fold(query)
         val times = ParsedTimes()
@@ -1038,7 +1074,7 @@ internal object InboxRules {
             .filter { providerFilter == null || it.provider == providerFilter }
             .filter {
                 needle.isEmpty() || it.threadId in extraMatchedThreadIds ||
-                    GroupingText.matches(needle, it.title, it.cwd?.let { c -> folderName(projectRoot(c)) }, worktreeBadge(it.cwd), it.provider.label)
+                    field.matches(needle, it.title, it.cwd?.let { c -> folderName(projectRoot(c)) }, it.cwd, worktreeBadge(it.cwd), it.provider.label)
             }
             .sortedWith(
                 if (needle.isNotEmpty() && searchRankByThreadId.isNotEmpty()) {
@@ -1048,7 +1084,7 @@ internal object InboxRules {
                     compareByDescending { times.millis(it.updatedAt) }
                 }
             )
-            .groupBy { statusOf(it, unreadDoneIds, macActiveThreadIds, online) }
+            .groupBy { statusOf(it, unreadDoneIds, macActiveThreadIds, online, deliveryProblems) }
         return InboxSections(
             needsYou = byStatus[AgentInboxStatus.NeedsYou].orEmpty(),
             working = byStatus[AgentInboxStatus.Working].orEmpty(),
@@ -1137,6 +1173,8 @@ internal object ProjectGroupRules {
         searchRankBySessionKey: Map<String, Int> = emptyMap(),
         online: Boolean = true,
         macOnline: Boolean = online,
+        field: SearchFieldScope = SearchFieldScope.All,
+        deliveryProblems: Map<String, AttentionReason> = emptyMap(),
     ): List<ProjectGroup> {
         // The Mac's own name for each folder. A workspace entry wins over a session's.
         val named = HashMap<String, String>()
@@ -1205,13 +1243,13 @@ internal object ProjectGroupRules {
         val newestByKey = HashMap<String, Long>()
         return buckets.entries.mapNotNull { (key, group) ->
             // A query that names the project keeps all of it; otherwise only the chats that match.
-            val whole = GroupingText.matches(needle, group.name)
+            val whole = field.matches(needle, "", group.name, group.cwd)
             val liveThreads = group.threads
                 .filter {
-                    whole || it.threadId in extraMatchedThreadIds || it.threadId in searchRankByThreadId || GroupingText.matches(
+                    whole || it.threadId in extraMatchedThreadIds || it.threadId in searchRankByThreadId || field.matches(
                         needle,
                         it.title,
-                        group.name,
+                        group.name, it.cwd,
                         it.provider.label,
                         InboxRules.worktreeBadge(it.cwd),
                         macActive[it.threadId]?.liveActivity,
@@ -1219,13 +1257,13 @@ internal object ProjectGroupRules {
                 }
                 .sortedWith(
                     compareBy<HarnessThreadSummary> { threadRank(it) }
-                        .thenBy { InboxRules.statusOf(it, unreadDoneIds, macActive.keys, online) }
+                        .thenBy { InboxRules.statusOf(it, unreadDoneIds, macActive.keys, online, deliveryProblems) }
                         .thenByDescending { times.millis(it.updatedAt) }
                 )
             val sessions = group.recents
                 .filter {
                     whole || it.rowKey in extraMatchedSessionKeys || it.rowKey in searchRankBySessionKey ||
-                        GroupingText.matches(needle, it.title, group.name, it.providerKind?.label, it.preview, it.liveActivity)
+                        field.matches(needle, it.title, group.name, it.cwd, it.providerKind?.label, it.preview, it.liveActivity)
                 }
                 .sortedWith(
                     compareBy<RemoteRecentSession> { sessionRank(it) }
@@ -1239,7 +1277,7 @@ internal object ProjectGroupRules {
             )
             val liveIds = liveThreads.mapTo(HashSet()) { it.threadId }
             val groupMacActive = macActive.filterKeys { it in liveIds }
-            val threadStates = liveThreads.map { it to InboxRules.statusOf(it, unreadDoneIds, macActive.keys, online) }
+            val threadStates = liveThreads.map { it to InboxRules.statusOf(it, unreadDoneIds, macActive.keys, online, deliveryProblems) }
             val needsYouThreads = threadStates.filter { it.second == AgentInboxStatus.NeedsYou }.map { it.first }
             val workingThreads = threadStates.filter { it.second == AgentInboxStatus.Working }.map { it.first }
             val workingSessions = sessions.filter { macOnline && it.isActive }

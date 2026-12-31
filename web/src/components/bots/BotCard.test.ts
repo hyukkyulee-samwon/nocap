@@ -2,7 +2,7 @@ import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { gateResultLabel } from '../../botsI18n';
 import { BotCard, botMeterRemaining, dryRunCandidate } from './BotCard';
-import { defaultBotSchedule, defaultQuotaGatePolicy, type BotView, type DryRunResponse, type GateCandidateEval } from './botsTypes';
+import { botIntervalSlots, simpleBotClock, formatScheduleSummary, defaultBotSchedule, defaultQuotaGatePolicy, type BotView, type DryRunResponse, type GateCandidateEval } from './botsTypes';
 
 interface BunTestApi {
   test(name: string, fn: () => void): void;
@@ -27,6 +27,8 @@ test('denied snapshot prefers the selection, then the matching denial, then the 
   expect(dryRunCandidate({ ...denied, candidates: [] })).toEqual(undefined);
   const pass = { ...first, admitted: true, deny_reason: null };
   expect(dryRunCandidate({ ...denied, admitted: true, candidates: [depleted, pass] })).toEqual(pass);
+  // Schedule-level holds (e.g. outside_active_hours) show the admitted surplus account rather than an unrelated rejected first row.
+  expect(dryRunCandidate({ ...denied, deny_reason: 'outside_active_hours', candidates: [depleted, pass] })).toEqual(pass);
 });
 
 const meter = (label: string, remaining_percent: number) => ({ label, id: label, remaining_percent,
@@ -62,7 +64,26 @@ test('the live gauge stays at 90% while the denied snapshot shows the masked gat
     const stale = { ...denied, deny_reason: 'stale_quota' as const };
     expect(render(false, stale).includes('QUOTA RECHECK BEFORE RUN')).toEqual(true);
     expect(gateResultLabel(stale, 'ko')).toEqual('실행 전 쿼터 재확인');
+
+    const failedBot = { ...bot, status: 'error' as const, last_error: 'CLI failed (exit 2): bad flag' };
+    const renderErr = (privacy: boolean) => renderToStaticMarkup(React.createElement(BotCard, {
+      bot: failedBot, index: 0, lang: 'ko', privacy, presentationMode: false, dryRunResult: null,
+      accounts: [], onDryRun: noop, onRunNow: noop, onOpenRuns: noop, onEdit: noop, onToggleEnabled: noop, onDelete: noop, onOpenNeedsYou: noop,
+    }));
+    expect(renderErr(false).includes('최근 실행 실패: CLI failed (exit 2): bad flag')).toEqual(true);
+    expect(renderErr(true).includes('bad flag')).toEqual(false);
   } finally {
     clock.mockRestore();
   }
+});
+
+test('schedule edits distinguish ordinary times and custom cron, and show the interval cap', () => {
+  const schedule = { ...defaultBotSchedule(), active_hours: null, schedule: { kind: 'cron' as const, expr: '5 9 * * 1-5' } };
+  expect(formatScheduleSummary(schedule, 'ko')).toEqual('평일 09:05');
+  expect(simpleBotClock('0 0 * * *')?.time).toEqual('00:00');
+  expect(simpleBotClock('0 */3 * * *')).toEqual(null);
+  expect(simpleBotClock('60 25 * * *')).toEqual(null);
+  expect(botIntervalSlots(15, null)).toEqual(96);
+  expect(botIntervalSlots(15, { start_hour: 22, end_hour: 6 })).toEqual(32);
+  expect(botIntervalSlots(30, { start_hour: 8, end_hour: 8 })).toEqual(48);
 });

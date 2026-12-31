@@ -1,3 +1,4 @@
+import { isViewedCompletion } from './sessionVisibility';
 import { Component, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Bot, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Presentation, Radar, RefreshCw, Search, Settings, Smartphone, Sparkles, Sun, Terminal, X } from 'lucide-react';
@@ -68,12 +69,12 @@ function LazySlot({ lang, fallback = null, children }: { lang: Lang; fallback?: 
   return <LazyChunkBoundary lang={lang}><Suspense fallback={fallback}>{children}</Suspense></LazyChunkBoundary>;
 }
 
-type LiveNotification = Pick<NotificationHistoryItem, 'id' | 'title' | 'body' | 'action'>;
+type LiveNotification = Pick<NotificationHistoryItem, 'id' | 'title' | 'body' | 'action' | 'session_target'>;
 type LiveAlert = Omit<LiveNotification, 'action'> & { action?: string; tone: 'ok' | 'warn' | 'danger' | 'info' };
 
 declare global {
   interface Window {
-    __nocapNativeGoogleBilling?: boolean; __nocapNativeClaudeBilling?: boolean; __nocapNativeApiCreditBalance?: boolean;
+    __nocapNativeGoogleBilling?: boolean; __nocapNativeClaudeBilling?: boolean; __nocapNativeApiCreditBalance?: boolean; __nocapNativePickFolder?: boolean;
     __nocapOpenSettings?: (tab?: SettingsTab | 'autoFailover', checkUpdate?: boolean) => void;
     __nocapOpenNotifications?: () => void;
     __nocapOpenCommandPalette?: () => void;
@@ -86,10 +87,11 @@ declare global {
     __nocapOnApiCreditBalanceSynced?: (payload: ApiCreditBalanceSyncPayload) => void;
     webkit?: {
       messageHandlers?: {
-        nocapSync?: { postMessage: (msg: string | { action: 'setMenuBarMode'; mode: MenuBarMode } | { action: 'setLanguage'; lang: Lang }) => void };
+        nocapSync?: { postMessage: (msg: string | { action: 'visibleSessions'; keys: string[] } | { action: 'setMenuBarMode'; mode: MenuBarMode } | { action: 'setLanguage'; lang: Lang }) => void };
         nocapGoogleBilling?: { postMessage: (msg: { accountId: string; email?: string | null; interactive?: boolean }) => void };
         nocapClaudeBilling?: { postMessage: (msg: { accountId: string; email?: string | null; interactive?: boolean; expectedOrgUuid?: string | null }) => void };
         nocapApiCreditBalance?: { postMessage: (msg: { accountId: string; provider: ProviderKind; email?: string | null; interactive?: boolean }) => void };
+        nocapPickFolder?: { postMessage: (msg: { initialCwd?: string; prompt?: string }) => Promise<{ picked?: string | null; cancelled?: boolean }> };
       };
     };
   }
@@ -334,6 +336,12 @@ const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationM
     });
   }, []);
 
+  const shouldShow = useCallback((item: LiveNotification) => {
+    if (seen.current.has(item.id)) return false;
+    if (!isViewedCompletion(item)) return true;
+    seen.current.add(item.id);
+    return false;
+  }, []);
   const showNotification = useCallback(({ id, title, body, action }: LiveNotification, at: number) => {
     const tone = notificationTone(title);
     const outcome = /자동 사용|auto[- ]?redeem/i.test(title)
@@ -348,14 +356,14 @@ const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationM
   useEffect(() => {
     window.__nocapOnLiveNotifications = items => {
       // Native drains oldest first. Prefer the newest reset in a mixed batch.
-      const fresh = items.filter(item => !seen.current.has(item.id)).reverse();
+      const fresh = items.filter(shouldShow).reverse();
       if (fresh.some(n => n.action === 'open_account_switching')) onSwitch();
       const item = fresh.find(n => resetAlert.test(n.title + ' ' + n.action)) ?? fresh[0];
       if (item) showNotification(item, Date.now());
       for (const n of fresh) seen.current.add(n.id);
     };
     return () => { delete window.__nocapOnLiveNotifications; };
-  }, [showNotification, onSwitch]);
+  }, [showNotification, onSwitch, shouldShow]);
 
   useEffect(() => {
     if (!data) return;
@@ -383,13 +391,14 @@ const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationM
     let cancelled = false;
     void api.getNotificationHistory('all', 3).then(({ items }) => {
       if (cancelled) return;
-      const latest = items.find(item => !item.read);
+      // A muted completion must not bring an older unread alert back on screen.
+      const [latest] = items.filter(item => !item.read).slice(0, unread - previous).filter(shouldShow);
       if (!latest) return;
       const at = Date.parse(latest.created_at);
       if (Date.now() - at <= 120_000) showNotification(latest, at);
     }).catch(() => { /* Best effort when history is unavailable. */ });
     return () => { cancelled = true; };
-  }, [unread, showNotification]);
+  }, [unread, showNotification, shouldShow]);
 
   const dismiss = useCallback(() => {
     if (!liveAlert) return;
@@ -2062,6 +2071,10 @@ export default function App() {
               navigation={botsNav}
               onNavigated={onBotsNavigated}
               onCountsChange={setBotsCounts}
+              onFixInSessions={({ cwd, prompt, provider, isolate }) => {
+                setView('sessions');
+                setSessionsNavigation({ kind: 'new', cwd, prompt, provider, isolate });
+              }}
               onToast={showToast}
             />
           </LazySlot>

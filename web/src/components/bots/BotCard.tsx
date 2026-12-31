@@ -135,12 +135,23 @@ function activeProtectedPct(policies: ProtectedCapacityPolicy[] | undefined, pro
 }
 
 /** Why the bot is or is not running. A leaf, so a backoff that runs out re-renders only this. */
-function BotStatusLine({ bot, lang }: { bot: BotView; lang: Lang }) {
+function BotStatusLine({
+  bot,
+  lang,
+  privacy = false,
+  presentationMode = false,
+}: {
+  bot: BotView;
+  lang: Lang;
+  privacy?: boolean;
+  presentationMode?: boolean;
+}) {
   const now = useNow(30_000);
   const t = botsTr(lang);
   const denial = bot.last_gate_denial;
   const deferredUntil = botDeferredUntil(bot);
   const atLastCheck = t('마지막 확인 시:', 'At the last check:');
+  const errDetail = !privacy && !presentationMode ? bot.last_error?.trim() : undefined;
 
   let tone: 'warn' | 'danger' | undefined;
   let line: ReactNode;
@@ -161,9 +172,16 @@ function BotStatusLine({ bot, lang }: { bot: BotView; lang: Lang }) {
   } else if (bot.backoff_until && Date.parse(bot.backoff_until) > now) {
     tone = 'warn';
     line = (
-      <div className="font-mono-num font-semibold">
-        {BOTS_TEXT[lang].labelBackoffUntil}: {formatShortDate(bot.backoff_until, lang, true)}
-      </div>
+      <>
+        <div className="font-mono-num font-semibold">
+          {BOTS_TEXT[lang].labelBackoffUntil}: {formatShortDate(bot.backoff_until, lang, true)}
+        </div>
+        {errDetail && (
+          <div className="mt-0.5 line-clamp-2 break-words text-[10.5px] opacity-90" title={errDetail}>
+            {errDetail}
+          </div>
+        )}
+      </>
     );
   } else if (denial) {
     tone = 'warn';
@@ -191,7 +209,13 @@ function BotStatusLine({ bot, lang }: { bot: BotView; lang: Lang }) {
     );
   } else if (bot.status === 'error') {
     tone = 'danger';
-    line = t('최근 실행 실패. 실행 기록을 확인하세요.', 'Last run failed. See Runs.');
+    line = errDetail ? (
+      <span className="line-clamp-2 break-words" title={errDetail}>
+        {t(`최근 실행 실패: ${errDetail}`, `Last run failed: ${errDetail}`)}
+      </span>
+    ) : (
+      t('최근 실행 실패. 실행 기록을 확인하세요.', 'Last run failed. See Runs.')
+    );
   } else if (bot.status === 'needs_you') {
     // Pending items do not hold the schedule or the gate back.
     line = t(
@@ -199,7 +223,7 @@ function BotStatusLine({ bot, lang }: { bot: BotView; lang: Lang }) {
       'Waiting for your decision in Needs You. New runs can still start.',
     );
   } else {
-    line = t('준비됨. 실행할 때마다 게이트를 확인합니다.', 'Ready. The gate is checked before each run.');
+    line = t('실행 전에 남은 쿼터를 확인합니다.', 'Ready. The gate is checked before each run.');
   }
 
   return (
@@ -221,7 +245,11 @@ export function dryRunCandidate({ candidates, selected_account_id, admitted, den
   const selected = candidates.find(c => c.account_id === selected_account_id);
   if (selected) return selected;
   if (admitted) return candidates.find(c => c.admitted);
-  return candidates.find(c => deny_reason && c.deny_reason === deny_reason) ?? candidates[0];
+  return (
+    candidates.find(c => deny_reason && c.deny_reason === deny_reason) ??
+    candidates.find(c => c.admitted) ??
+    candidates[0]
+  );
 }
 
 export const BotCard = memo(function BotCard({
@@ -256,13 +284,13 @@ export const BotCard = memo(function BotCard({
   );
 
   // The gauge follows the live accounts. A dry run keeps its own numbers in the snapshot below it.
+  const usesApiCredit = spec.gate.trigger.kind === 'expiring_api_credit';
   const dryRunPick = dryRunResult && dryRunCandidate(dryRunResult);
   const judged5h = dryRunPick?.deny_reason === 'session_5h_headroom_low';
   const judgedPct = judged5h ? dryRunPick?.session_5h_remaining_pct : dryRunPick?.remaining_pct;
   const meterState = useMemo(() => {
     // The gate only admits the account the local CLI is signed in to, unless the bot runs on API credit.
     const signedIn = new Set(accounts.filter(acc => acc.is_active_local).map(acc => acc.provider));
-    const usesApiCredit = spec.gate.trigger.kind === 'expiring_api_credit';
     const candidates = accounts.filter(acc => {
       if (!acc.enabled) return false;
       if (!usesApiCredit && signedIn.has(acc.provider) && !acc.is_active_local) return false;
@@ -301,7 +329,7 @@ export const BotCard = memo(function BotCard({
       floorPct: floor,
       admitPinPct: Math.min(100, floor + spec.gate.min_surplus_pct),
     };
-  }, [accountName, accounts, protectedCapacity, spec.account_id, spec.gate, spec.provider, spec.model]);
+  }, [accountName, accounts, protectedCapacity, spec.account_id, spec.gate, spec.provider, spec.model, usesApiCredit]);
 
   const displayName = maskBotName(spec.name, index, presentationMode);
   const displayCwd = maskBotPath(spec.cwd, privacy, presentationMode);
@@ -346,8 +374,8 @@ export const BotCard = memo(function BotCard({
                 </button>
               )}
             </div>
-            {spec.description && !privacy && (
-              <p className="line-clamp-2 break-words wrap-anywhere text-xs text-[var(--ink-secondary)]">{spec.description}</p>
+            {!privacy && !presentationMode && (spec.description || spec.prompt) && (
+              <p className="line-clamp-2 break-words wrap-anywhere text-xs text-[var(--ink-secondary)]">{spec.description || spec.prompt}</p>
             )}
           </div>
 
@@ -388,7 +416,7 @@ export const BotCard = memo(function BotCard({
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
               <Gauge className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" aria-hidden />
               <span className="te-label shrink-0">
-                {t('쿼터 게이트 여유', 'QUOTA GATE RESERVE')}
+                {t('사용 가능한 쿼터', 'QUOTA GATE RESERVE')}
               </span>
               {meterState.accountLabel && (
                 <span className="min-w-0 truncate text-[var(--ink-secondary)]">· {meterState.accountLabel}</span>
@@ -425,7 +453,7 @@ export const BotCard = memo(function BotCard({
                   ? botStatusLabel('paused', lang)
                   : bot.next_run_at
                     ? <Countdown iso={bot.next_run_at} lang={lang} />
-                    : txt.labelManualOnly}
+                    : spec.schedule.schedule.kind === 'manual_only' ? txt.labelManualOnly : t('예정 시간 미정', 'Not scheduled yet')}
               </div>
             </div>
             <div>
@@ -445,16 +473,28 @@ export const BotCard = memo(function BotCard({
                 {bot.runs_today} / {spec.gate.max_runs_per_day}
               </div>
             </div>
-            <div>
-              <div className="te-label text-[9.5px]">{txt.labelSpendToday}</div>
+            <div
+              title={
+                usesApiCredit
+                  ? t('오늘 소진한 월간 API 크레딧 추정액', 'Estimated monthly API credit used today')
+                  : t(
+                      '구독 쿼터로 실행됨 (실제 추가 과금 $0) · 같은 분량을 종량제 API로 실행했을 때의 오늘 누적 환산 참고치',
+                      'Ran on subscription quota ($0 extra charge) · Pay-as-you-go API equivalent reference today',
+                    )
+              }
+            >
+              <div className="te-label text-[9.5px]">
+                {usesApiCredit ? txt.labelSpendToday : txt.labelApiEquivToday}
+              </div>
               <div className="mt-0.5 font-semibold text-[var(--ink)]">
-                ${bot.spend_today_usd.toFixed(2)}
+                {usesApiCredit ? '$' : '~$'}
+                {bot.spend_today_usd.toFixed(2)}
                 {spec.gate.max_daily_spend_usd != null ? ` / $${spec.gate.max_daily_spend_usd.toFixed(2)}` : ''}
               </div>
             </div>
           </div>
 
-          <BotStatusLine bot={bot} lang={lang} />
+          <BotStatusLine bot={bot} lang={lang} privacy={privacy} presentationMode={presentationMode} />
 
           {/* Inline Dry-Run Snapshot */}
           {dryRunResult && (
@@ -569,9 +609,9 @@ export const BotCard = memo(function BotCard({
             onClick={() => onEdit(bot)}
             title={presentationMode ? txt.demoReadOnlyBanner : txt.btnEdit}
             aria-label={txt.btnEdit}
-            className="te-key inline-flex size-7 cursor-pointer items-center justify-center rounded-[5px] text-[var(--ink-secondary)] disabled:cursor-not-allowed disabled:opacity-45"
+            className="te-key inline-flex h-7 gap-1 px-2 text-xs cursor-pointer items-center justify-center rounded-[5px] text-[var(--ink-secondary)] disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <Pencil className="h-3.5 w-3.5" aria-hidden />
+            <Pencil className="h-3.5 w-3.5" aria-hidden /><span>{txt.btnEdit}</span>
           </button>
 
           <button

@@ -14,6 +14,9 @@ import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.ContentCopy
@@ -50,26 +53,131 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.nocap.mobile.R
+import java.io.ByteArrayOutputStream
+import java.util.Locale
 import kotlinx.coroutines.delay
 
-/** [latin] restyles Latin runs of prose only, so a serif skin leaves Hangul and CJK in the system sans. */
-internal class InlineStyles(val code: SpanStyle, val link: SpanStyle, val latin: SpanStyle?)
+internal sealed interface ChatCustomLink {
+    val url: String
+    data class Swarm(override val url: String) : ChatCustomLink
+    data class Conversation(val id: String, override val url: String) : ChatCustomLink
+    data class File(val path: String, override val url: String) : ChatCustomLink
+}
 
-// Only these open from a transcript. Anything else (intent:, file:, javascript:) stays plain text.
+internal val LocalChatLinkHandler = staticCompositionLocalOf<((ChatCustomLink) -> Unit)?> { null }
+
+private fun decodePercent(input: String): String {
+    if ('%' !in input) return input
+    val out = ByteArrayOutputStream(input.length)
+    var i = 0
+    while (i < input.length) {
+        val ch = input[i]
+        if (ch == '%' && i + 2 < input.length) {
+            val hi = input[i + 1].digitToIntOrNull(16)
+            val lo = input[i + 2].digitToIntOrNull(16)
+            if (hi != null && lo != null) {
+                out.write((hi shl 4) or lo)
+                i += 3
+                continue
+            }
+        }
+        if (ch.code < 0x80) {
+            out.write(ch.code)
+            i++
+        } else if (Character.isHighSurrogate(ch) && i + 1 < input.length && Character.isLowSurrogate(input[i + 1])) {
+            out.write(input.substring(i, i + 2).toByteArray(Charsets.UTF_8))
+            i += 2
+        } else {
+            out.write(ch.toString().toByteArray(Charsets.UTF_8))
+            i++
+        }
+    }
+    return String(out.toByteArray(), Charsets.UTF_8)
+}
+
+internal fun parseChatCustomLink(url: String): ChatCustomLink? {
+    val trimmed = url.trim()
+    if (trimmed.isEmpty() || trimmed.any { it.code < 0x20 || it.code == 0x7f }) return null
+    val lower = trimmed.lowercase(Locale.US)
+    return when {
+        lower.startsWith("sidecar:") -> {
+            val rest = trimmed.substring("sidecar:".length).trimStart('/')
+            if (rest.isEmpty()) null else ChatCustomLink.Swarm(trimmed)
+        }
+        lower.startsWith("conversation:") -> {
+            val id = trimmed.substring("conversation:".length)
+                .trimStart('/')
+                .substringBefore('?')
+                .substringBefore('#')
+                .trimEnd('/')
+            if (id.isEmpty()) null else ChatCustomLink.Conversation(id = id, url = trimmed)
+        }
+        lower.startsWith("file:") -> {
+            val withoutScheme = trimmed.substring("file:".length)
+                .substringBefore('?')
+                .substringBefore('#')
+            val rawPath = when {
+                withoutScheme.startsWith("//localhost/", ignoreCase = true) ->
+                    withoutScheme.substring("//localhost".length)
+                withoutScheme.startsWith("///") ->
+                    withoutScheme.substring(2)
+                withoutScheme.startsWith("//") ->
+                    withoutScheme.substring(2)
+                else -> withoutScheme
+            }
+            val decoded = decodePercent(rawPath)
+            if (decoded.isEmpty()) null else ChatCustomLink.File(path = decoded, url = trimmed)
+        }
+        else -> null
+    }
+}
+
+/** [latin] restyles Latin runs of prose only, so a serif skin leaves Hangul and CJK in the system sans. */
+internal class InlineStyles(
+    val code: SpanStyle,
+    val link: SpanStyle,
+    val latin: SpanStyle?,
+    val swarmPill: SpanStyle? = null,
+)
+
+// Only these open directly via the browser/system handler. Custom in-app links go through [parseChatCustomLink].
 private val openableSchemes = listOf("https://", "http://", "mailto:")
 
-internal fun AnnotatedString.Builder.appendInline(nodes: List<MdInline>, styles: InlineStyles) {
+internal fun AnnotatedString.Builder.appendInline(
+    nodes: List<MdInline>,
+    styles: InlineStyles,
+    onCustomLink: ((ChatCustomLink) -> Unit)? = null,
+) {
     for (node in nodes) when (node) {
         is MdInline.Text -> appendProse(node.text, styles.latin)
         is MdInline.Code -> withStyle(styles.code) { append(node.text) }
-        is MdInline.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { appendInline(node.children, styles) }
-        is MdInline.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { appendInline(node.children, styles) }
-        is MdInline.Strike -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { appendInline(node.children, styles) }
-        is MdInline.Link ->
-            if (openableSchemes.any { node.url.startsWith(it, ignoreCase = true) }) {
-                val url = node.url.replace(" ", "%20")
-                withLink(LinkAnnotation.Url(url, TextLinkStyles(style = styles.link))) { appendInline(node.children, styles) }
-            } else appendInline(node.children, styles)
+        is MdInline.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { appendInline(node.children, styles, onCustomLink) }
+        is MdInline.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { appendInline(node.children, styles, onCustomLink) }
+        is MdInline.Strike -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { appendInline(node.children, styles, onCustomLink) }
+        is MdInline.Link -> {
+            val custom = if (onCustomLink != null) parseChatCustomLink(node.url) else null
+            when {
+                custom != null -> {
+                    val linkStyle = if (custom is ChatCustomLink.Swarm) {
+                        styles.swarmPill ?: styles.link.copy(fontWeight = FontWeight.SemiBold)
+                    } else {
+                        styles.link
+                    }
+                    val annotation = LinkAnnotation.Clickable(
+                        tag = custom.url,
+                        styles = TextLinkStyles(style = linkStyle),
+                    ) { onCustomLink?.invoke(custom) }
+                    withLink(annotation) { appendInline(node.children, styles, onCustomLink) }
+                }
+                openableSchemes.any { node.url.startsWith(it, ignoreCase = true) } -> {
+                    val url = node.url.replace(" ", "%20")
+                    withLink(LinkAnnotation.Url(url, TextLinkStyles(style = styles.link))) {
+                        appendInline(node.children, styles, onCustomLink)
+                    }
+                }
+                else -> appendInline(node.children, styles, onCustomLink)
+            }
+        }
     }
 }
 
@@ -121,18 +229,28 @@ private fun inlineStyles(skin: ProviderChatSkin?): InlineStyles {
     val wash = skin?.inlineCode ?: MaterialTheme.colorScheme.onSurface.copy(alpha = .08f)
     val codeInk = skin?.inlineCodeInk ?: Color.Unspecified
     val latin = skin?.latinFont
-    return remember(link, wash, codeInk, latin) {
+    val swarmInk = skin?.accentInk ?: link
+    val swarmBg = skin?.accent?.copy(alpha = if (skin.dark) 0.18f else 0.11f) ?: link.copy(alpha = 0.12f)
+    return remember(link, wash, codeInk, latin, swarmInk, swarmBg) {
         InlineStyles(
             code = SpanStyle(color = codeInk, fontFamily = FontFamily.Monospace, fontSize = .9.em, background = wash),
             link = SpanStyle(color = link, textDecoration = TextDecoration.Underline),
             latin = latin?.let { SpanStyle(fontFamily = it) },
+            swarmPill = SpanStyle(color = swarmInk, fontWeight = FontWeight.SemiBold, background = swarmBg),
         )
     }
 }
 
 @Composable
-private fun rememberInline(nodes: List<MdInline>, styles: InlineStyles): AnnotatedString =
-    remember(nodes, styles) { buildAnnotatedString { appendInline(nodes, styles) } }
+private fun rememberInline(nodes: List<MdInline>, styles: InlineStyles): AnnotatedString {
+    val handler = LocalChatLinkHandler.current
+    val hasHandler = handler != null
+    val currentHandler by rememberUpdatedState(handler)
+    return remember(nodes, styles, hasHandler) {
+        val callback: ((ChatCustomLink) -> Unit)? = if (hasHandler) { link -> currentHandler?.invoke(link) } else null
+        buildAnnotatedString { appendInline(nodes, styles, callback) }
+    }
+}
 
 /** Parsed messages that scrolled out of view, by text and bounded by total length, so scrolling back does not parse them again. */
 private val offscreenReaders by lazy {
@@ -157,7 +275,7 @@ internal fun MarkdownText(
     DisposableEffect(reader) { onDispose { offscreenReaders.put(shown, reader) } }
     val styles = inlineStyles(skin)
     SelectionContainer(modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(if (skin == null) 8.dp else 10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(if (skin == null) 10.dp else 12.dp)) {
             MarkdownBlocks(blocks, style, styles, skin)
         }
     }
@@ -185,10 +303,10 @@ private fun MarkdownBlock(block: MdBlock, style: TextStyle, styles: InlineStyles
                 3 -> 17.sp
                 else -> 16.sp
             }
-            Text(rememberInline(block.content, styles), Modifier.padding(top = if (block.level <= 2) 6.dp else 2.dp),
-                style = style.copy(fontSize = size, lineHeight = size * 1.3f, fontWeight = FontWeight.SemiBold))
+            Text(rememberInline(block.content, styles), Modifier.padding(top = if (block.level <= 2) 10.dp else 6.dp),
+                style = style.copy(fontSize = size, lineHeight = size * 1.38f, fontWeight = FontWeight.SemiBold))
         }
-        is MdBlock.Code -> FencedCode(block.language, block.text, skin)
+        is MdBlock.Code -> FencedCode(block.language, block.text, skin, fold = MobileTranscript.foldCode(block.text))
         is MdBlock.Rule -> HorizontalDivider(Modifier.padding(vertical = 4.dp))
         is MdBlock.Quote -> {
             val bar = skin?.quoteBar ?: MaterialTheme.colorScheme.outline
@@ -199,7 +317,7 @@ private fun MarkdownBlock(block: MdBlock, style: TextStyle, styles: InlineStyles
                 }
             }
         }
-        is MdBlock.Items -> Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        is MdBlock.Items -> Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
             for (item in block.items) Row(Modifier.padding(start = (item.depth.coerceAtMost(5) * 16).dp)) {
                 // A fixed marker column keeps wrapped lines and multi-digit numbers aligned.
                 Box(Modifier.widthIn(min = 24.dp).padding(end = 6.dp), contentAlignment = Alignment.TopEnd) {
@@ -214,7 +332,7 @@ private fun MarkdownBlock(block: MdBlock, style: TextStyle, styles: InlineStyles
                         }, style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                if (code != null && item === block.items.last()) FencedCode(code.language, code.text, skin)
+                if (code != null && item === block.items.last()) FencedCode(code.language, code.text, skin, fold = MobileTranscript.foldCode(code.text))
                 else Text(rememberInline(item.content, styles), Modifier.weight(1f), style = style)
             }
         }
@@ -375,7 +493,8 @@ internal fun CopyButton(
 
 /** A fenced block: language badge, one-tap copy, then the code. */
 @Composable
-internal fun FencedCode(language: String, code: String, skin: ProviderChatSkin? = LocalChatSkin.current) {
+internal fun FencedCode(language: String, code: String, skin: ProviderChatSkin? = LocalChatSkin.current, fold: Boolean = false) {
+    var expanded by rememberSaveable(language) { mutableStateOf(false) }
     val muted = skin?.codeMuted ?: MaterialTheme.colorScheme.onSurfaceVariant
     Surface(Modifier.fillMaxWidth(), shape = if (skin == null) MaterialTheme.shapes.small else MaterialTheme.shapes.medium,
         color = skin?.code ?: MaterialTheme.colorScheme.surfaceContainerLow,
@@ -386,12 +505,17 @@ internal fun FencedCode(language: String, code: String, skin: ProviderChatSkin? 
             DisableSelection {
                 Row(Modifier.fillMaxWidth().background(skin?.codeHeader ?: MaterialTheme.colorScheme.surfaceContainerHigh)
                     .padding(start = 12.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(language.ifEmpty { stringResource(R.string.code) }, Modifier.weight(1f), maxLines = 1,
-                        fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium, color = muted)
+                    Row(Modifier.weight(1f).clickable(enabled = fold, role = Role.Button) { expanded = !expanded }.heightIn(min = 44.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(language.ifEmpty { stringResource(R.string.code) }, Modifier.weight(1f, fill = false), maxLines = 1,
+                            fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelMedium, color = muted)
+                        if (fold) Icon(if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            stringResource(if (expanded) R.string.banner_details_hide else R.string.banner_details_show), Modifier.size(18.dp), tint = muted)
+                    }
                     CopyButton(code, color = muted)
                 }
             }
-            CodeBlock(code, Modifier.padding(horizontal = 12.dp, vertical = 10.dp))
+            if (!fold || expanded) CodeBlock(code, Modifier.padding(horizontal = 12.dp, vertical = 10.dp))
         }
     }
 }

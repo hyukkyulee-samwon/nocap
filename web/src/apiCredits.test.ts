@@ -72,3 +72,10 @@ test('the call log identifies each API credit source in both languages', () => {
     expect(callSourceLabel(source, true)).toBe(ko);
   }
 });
+
+test('Codex writer conflicts are localized without showing thread IDs', () => {
+  for (const error of ['thread thread-id already has an active writer', 'CODEX_ACTIVE_WRITER: busy', 'thread-store conflict: busy']) {
+    expect(knownErr(error, true)).toBe('다른 Codex 창이 이 대화에 연결돼 있습니다.');
+    expect(knownErr(error, false)).toBe('Another Codex window has this chat open for writing.');
+  }
+});

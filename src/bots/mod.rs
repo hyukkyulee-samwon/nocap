@@ -1688,10 +1688,14 @@ impl BotManager {
                 store: &store,
                 api_credits: &api_credits,
                 now,
-                runs_today: rt_snapshot.runs_today,
+                runs_today: if bypass_schedule || bypass_gate {
+                    0
+                } else {
+                    rt_snapshot.runs_today
+                },
                 spend_today_usd: rt_snapshot.spend_today_usd,
                 is_running: false,
-                backoff_until: if bypass_gate {
+                backoff_until: if bypass_schedule || bypass_gate {
                     None
                 } else {
                     rt_snapshot.backoff_until
@@ -2488,6 +2492,15 @@ async fn finalize_bot_run(
                     }
                     BotRunOutcome::Failed | BotRunOutcome::TimedOut => {
                         rt.last_error = Some(record.summary.clone());
+                        // Instant launch/flag/cwd errors that consumed zero quota must not eat up
+                        // the user's daily quota-run allowance (`max_runs_per_day`).
+                        if record.outcome == BotRunOutcome::Failed && record.est_cost_usd.is_none() {
+                            let started_bucket =
+                                local_day_bucket(&spec.schedule.timezone, record.started_at);
+                            if rt.day_bucket.as_deref() == Some(started_bucket.as_str()) {
+                                rt.runs_today = rt.runs_today.saturating_sub(1);
+                            }
+                        }
                         if transient_failure || record.outcome == BotRunOutcome::TimedOut {
                             rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
                             let delay = scheduler::backoff_duration(rt.consecutive_failures);

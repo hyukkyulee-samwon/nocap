@@ -8,6 +8,7 @@ import com.nocap.mobile.core.RemoteSessionSearchHit
 import com.nocap.mobile.core.defaultSettings
 import com.nocap.mobile.ui.GroupingText
 import com.nocap.mobile.ui.ProjectGroupRules
+import com.nocap.mobile.ui.SearchFieldScope
 import com.nocap.mobile.ui.SearchHighlightRules
 import com.nocap.mobile.ui.SearchQueryRules
 import com.nocap.mobile.ui.SessionGroups
@@ -127,6 +128,51 @@ class SessionSearchRulesTest {
         id = id, provider = provider, title = "Fixture", cwd = "/fixture/$project", resumeId = id,
         updatedAt = "2026-01-01T00:00:00Z",
     )
+
+    @Test fun searchFieldAppliesToBothProjectAndRecentViewsWithoutLeakingPreviews() {
+        val title = recent("title", "codex", "other").copy(title = "메모 제목")
+        val project = recent("project", "codex", "메모")
+        val message = recent("message", "codex", "other").copy(preview = "메모 본문")
+        val state = MobileUiState(recentSessions = listOf(title, project, message))
+        fun check(field: SearchFieldScope, vararg ids: String) {
+            val groups = SessionGroups(state, emptySet(), "메모", field = field)
+            assertEquals(ids.toSet(), groups.archived.map { it.id }.toSet())
+            assertEquals(ids.toSet(), groups.projects(emptyList()).flatMap { it.recentSessions }.map { it.id }.toSet())
+        }
+        check(SearchFieldScope.restore(null), "project", "title")
+        check(SearchFieldScope.restore("project"), "project")
+        check(SearchFieldScope.Title, "title")
+        check(SearchFieldScope.Prompt)
+        check(SearchFieldScope.Reply)
+        check(SearchFieldScope.All, "title", "project", "message")
+        assertFalse(SearchFieldScope.Prompt.accepts("assistant"))
+        assertTrue(SearchFieldScope.Prompt.accepts("user"))
+        assertFalse(SearchFieldScope.Overview.accepts("user"))
+        val prompt = hit(Provider.Codex, message.id).copy(session = message)
+        val matched = SessionGroups(state, emptySet(), "메모", listOf(prompt), field = SearchFieldScope.Prompt)
+        assertEquals(listOf(message), matched.archived)
+        assertEquals(listOf(message), matched.projects(emptyList()).flatMap { it.recentSessions })
+    }
+
+    @Test fun homeAndSwitcherFindTheBranchByPrefixOrOriginalTitle() {
+        val original = recent("original", "codex", "demo").copy(title = "작업 동작 수정")
+        val fork = HarnessThreadSummary(threadId = "fork", nativeResumeId = "new-native", provider = Provider.Codex,
+            title = "[브랜치] ${original.title}", status = "idle", settings = Provider.Codex.defaultSettings(),
+            epoch = "fixture", lastSeq = 1uL, updatedAt = "2026-01-01T00:00:00Z")
+        val state = MobileUiState(threads = listOf(fork), recentSessions = listOf(
+            original, recent("new-native", "codex", "demo").copy(title = fork.title),
+        ))
+        for (switcher in listOf(false, true)) {
+            fun search(query: String) = SessionGroups(state, emptySet(), query,
+                knownProvidersOnly = switcher, field = SearchFieldScope.Title)
+            val byPrefix = search("브랜치")
+            assertEquals(listOf(fork.title), byPrefix.live.idleLive.map { it.title })
+            assertTrue(byPrefix.archived.isEmpty())
+            val byTitle = search(original.title)
+            assertEquals(listOf(fork.title), byTitle.live.idleLive.map { it.title })
+            assertEquals(listOf(original), byTitle.archived)
+        }
+    }
 
     @Test fun switcherRanksBothArchiveSectionsAndDeduplicatesResumedSessions() {
         val active = recent("working", "agy", "demo").copy(status = "active")

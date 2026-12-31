@@ -290,11 +290,12 @@ export const WorkspaceLanding = memo(function WorkspaceLanding({ ko, order, coun
   </div>;
 });
 
-const statusLabels: Record<AgentStatus, [string, string]> = { needs_you: ['Needs you', '확인 필요'], working: ['Working', '작업 중'], done: ['Done', '완료'], idle: ['Idle', '대기'] };
+const statusLabels: Record<AgentStatus, [string, string]> = { needs_you: ['Needs you', '확인 필요'], working: ['Working', '작업 중'], done: ['Unread', '안 읽음'], idle: ['Idle', '대기'] };
 export const statusLabel = (s: AgentStatus, ko: boolean) => statusLabels[s][ko ? 1 : 0];
-export const StatusDot = memo(function StatusDot({ status, ko = false, size = 6, still, decorative, className = '' }: { status: AgentStatus; ko?: boolean; size?: number; still?: boolean; decorative?: boolean; className?: string }) {
+export const StatusDot = memo(function StatusDot({ status, ko = false, size, still, decorative, className = '' }: { status: AgentStatus; ko?: boolean; size?: number; still?: boolean; decorative?: boolean; className?: string }) {
   const lbl = decorative ? undefined : statusLabel(status, ko);
-  return <span role={decorative ? undefined : 'img'} aria-label={lbl} aria-hidden={decorative || undefined} title={lbl} data-status={status === 'needs_you' ? 'needs-you' : status} data-still={still || undefined} style={{ width: size, height: size }} className={'status-dot ' + className}/>;
+  const dim = size ?? (status === 'done' ? undefined : 6);
+  return <span role={decorative ? undefined : 'img'} aria-label={lbl} aria-hidden={decorative || undefined} title={lbl} data-status={status === 'needs_you' ? 'needs-you' : status} data-still={still || undefined} style={dim != null ? { width: dim, height: dim } : undefined} className={'status-dot ' + className}/>;
 });
 
 const fmtMD = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }), fmtMY = new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' });

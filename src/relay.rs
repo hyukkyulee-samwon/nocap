@@ -927,6 +927,24 @@ pub(crate) fn check_target_dispatch_readiness(dash: &DashboardResponse, target: 
     Ok(())
 }
 
+fn yolo_settings_for(provider: Provider) -> chat_protocol::ProviderSettings {
+    match provider {
+        Provider::Codex => chat_protocol::ProviderSettings::Codex(chat_protocol::CodexSettings {
+            approval_policy: Some("never".into()),
+            sandbox_mode: Some("danger-full-access".into()),
+            ..Default::default()
+        }),
+        Provider::Claude => chat_protocol::ProviderSettings::Claude(chat_protocol::ClaudeSettings {
+            permission_mode: Some("bypassPermissions".into()),
+            ..Default::default()
+        }),
+        Provider::Antigravity => chat_protocol::ProviderSettings::Antigravity(chat_protocol::AntigravitySettings {
+            mode: Some("auto".into()),
+            ..Default::default()
+        }),
+    }
+}
+
 pub async fn execute_relay_handoff(
     harness: &HarnessManager,
     dash: &DashboardResponse,
@@ -1074,11 +1092,12 @@ pub async fn execute_relay_handoff(
                 cwd: req.cwd.clone().or(preview.cwd),
                 resume_id: None,
                 continue_from: None,
-                settings: None,
+                settings: (!harness.lacks_approvals()).then(|| yolo_settings_for(req.target_provider)),
                 initial_prompt: Some(prompt),
                 command_id: Some(relay_command_id(pid, &dedupe_key)),
                 create_worktree: req.create_worktree,
                 wait_for_prompt: false,
+                fork: false,
             },
             preview.source_thread_id,
             shared,
@@ -1143,8 +1162,12 @@ mod tests {
             fs::write(&path, json!({"version": 1, "threads": [snap]}).to_string()).unwrap();
             let cli = self.0.join("claude");
             fs::write(&cli, r#"#!/bin/sh
+mode="default"
+case "$*" in
+  *--permission-mode=bypassPermissions*) mode="bypassPermissions" ;;
+esac
 read -r _
-echo '{"type":"control_response","response":{"subtype":"success","request_id":"c1","response":{"current_permission_mode":"default"}}}'
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"c1","response":{"current_permission_mode":"%s"}}}\n' "$mode"
 while read -r _; do :; done
 "#).unwrap();
             fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1186,7 +1209,11 @@ while read -r _; do :; done
             remote_shared: false,
             api_credit_route: None,
             parent_thread_id: None,
-            interrupted_reason: None, cli_sessions: vec![],
+            interrupted_reason: None,
+            native_synced_at: None,
+            native_synced_message_count: None,
+            detached_from_native: false,
+            cli_sessions: vec![],
         };
         let message = |id: usize, role, text: String| ChatItem {
             id: id.to_string(),
@@ -1453,6 +1480,7 @@ while read -r _; do :; done
         assert_ne!(id, "source");
         let child = harness.get_snapshot(&id).unwrap();
         assert_eq!(child.thread.parent_thread_id.as_deref(), Some("source"));
+        assert_eq!(child.thread.settings, yolo_settings_for(Provider::Claude));
         assert!(!child.thread.remote_shared && harness.remote_only().get_snapshot(&id).is_none());
         assert_eq!(child.items.len(), 1);
         assert_eq!(child.items[0].text, assemble_relay_prompt(&p, &execute.included_section_ids, Some("Continue")));
@@ -1477,6 +1505,28 @@ while read -r _; do :; done
         let child = remote.list_threads().into_iter().find(|t| t.thread_id == id).unwrap();
         assert!(child.remote_shared);
         assert_eq!(child.parent_thread_id.as_deref(), Some("source"));
+        assert_eq!(
+            child.settings,
+            ProviderSettings::Claude(chat_protocol::ClaudeSettings {
+                permission_mode: Some("default".into()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            yolo_settings_for(Provider::Codex),
+            ProviderSettings::Codex(chat_protocol::CodexSettings {
+                approval_policy: Some("never".into()),
+                sandbox_mode: Some("danger-full-access".into()),
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            yolo_settings_for(Provider::Antigravity),
+            ProviderSettings::Antigravity(chat_protocol::AntigravitySettings {
+                mode: Some("auto".into()),
+                ..Default::default()
+            })
+        );
         harness.set_remote_shared(&id, false).unwrap();
         assert_eq!(execute_relay_handoff(&remote, &dash, &execute, true).await.unwrap_err(), "thread_not_found");
         harness.set_remote_shared(&id, true).unwrap();

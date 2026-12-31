@@ -72,8 +72,8 @@ function reasonMeta(reason: string, ko: boolean): { chip: string; headline: stri
       headline: L(ko, 'Turn interrupted by app restart', '앱 재시작으로 이전 턴이 중단됨'),
       detail: L(
         ko,
-        'nocap restarted while a turn was active. Nothing was auto-resent.',
-        '턴 실행 중 nocap이 재시작되었습니다. 메시지는 자동 재전송되지 않았습니다.',
+        'nocap restarted during this task. If it stays paused, check the workspace below and resume here.',
+        'nocap이 재시작되었습니다. 작업이 계속 멈춰 있다면 아래에서 작업 상태를 확인하고 이어서 실행하세요.',
       ),
     };
   }

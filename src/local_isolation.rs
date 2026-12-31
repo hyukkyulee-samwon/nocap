@@ -5,7 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::process::Command;
 
@@ -45,7 +45,44 @@ struct ParsedRemotePids {
 fn is_real_dir(p: &Path) -> bool { fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir()) }
 fn read_json_value(p: &Path) -> Option<Value> { serde_json::from_slice(&fs::read(p).ok()?).ok() }
 
-fn patch_json_object_if_needed(path: &Path, create_if_missing: bool, backup: bool, mutate: impl FnOnce(&mut Map<String, Value>) -> bool) -> Result<bool, String> {
+/// Identifies one saved version of a config file. The inode also tells apart equal-length atomic saves within one clock tick.
+#[derive(PartialEq, Eq)]
+struct FileSig { len: u64, modified: Option<SystemTime>, #[cfg(unix)] ino: u64 }
+
+fn file_sig(path: &Path) -> Option<FileSig> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some(FileSig { len: meta.len(), modified: meta.modified().ok(), #[cfg(unix)] ino: std::os::unix::fs::MetadataExt::ino(&meta) })
+}
+
+/// Swaps in `bytes` only while `path` is still the version `seen`; `Ok(false)` means another app saved it in between.
+fn replace_if_unchanged(path: &Path, seen: Option<&FileSig>, backup: Option<&[u8]>, bytes: &[u8]) -> Result<bool, String> {
+    if let Some(prev) = backup {
+        let mut bak = path.as_os_str().to_owned();
+        bak.push(".nocap.bak");
+        providers::atomic_write_private(Path::new(&bak), prev).map_err(|e| format!("{} 백업 실패: {e}", path.display()))?;
+    }
+    let failed = |e: std::io::Error| format!("{} 교체 실패: {e}", path.display());
+    let staged = path.with_extension(format!("nocap.{}.staged", uuid::Uuid::new_v4().simple()));
+    providers::atomic_write_private(&staged, bytes).map_err(failed)?;
+    // The slow write and sync are done, so only the rename separates this check from the swap.
+    let swapped = if file_sig(path).as_ref() == seen { fs::rename(&staged, path).map(|()| true) } else { Ok(false) };
+    if !matches!(swapped, Ok(true)) { let _ = fs::remove_file(&staged); }
+    swapped.map_err(failed)
+}
+
+/// Applies `mutate` to a config file that its own app may save at any moment. If that happens, the newer version is read
+/// and patched once more; if it changes again, it is left alone. Nothing is written when `mutate` reports no change.
+fn patch_json_object_if_needed(path: &Path, create_if_missing: bool, backup: bool, mut mutate: impl FnMut(&mut Map<String, Value>) -> bool) -> Result<bool, String> {
+    for _ in 0..2 {
+        if let Some(changed) = try_patch_json_object(path, create_if_missing, backup, &mut mutate)? { return Ok(changed); }
+    }
+    Err(format!("{} keeps being changed by another app — leaving untouched", path.display()))
+}
+
+/// One read-patch-replace pass; `Ok(None)` means the file changed underneath it.
+fn try_patch_json_object(path: &Path, create_if_missing: bool, backup: bool, mutate: &mut impl FnMut(&mut Map<String, Value>) -> bool) -> Result<Option<bool>, String> {
+    // Taken before the read, so a save during the read also counts as a change.
+    let seen = file_sig(path);
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("Refusing to modify symlinked config: {}", path.display()));
     }
@@ -55,32 +92,35 @@ fn patch_json_object_if_needed(path: &Path, create_if_missing: bool, backup: boo
         Ok(raw) => match serde_json::from_str::<Value>(raw) {
             Ok(Value::Object(map)) => map,
             Ok(_) => return Err(format!("Expected JSON object in {} — leaving untouched", path.display())),
+            Err(_) if file_sig(path) != seen => return Ok(None), // read halfway through another app's save
             Err(e) => return Err(format!("Malformed JSON in {} ({e}) — leaving untouched", path.display())),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => if create_if_missing { Map::new() } else { return Ok(false); },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => if create_if_missing { Map::new() } else { return Ok(Some(false)); },
         Err(e) => return Err(format!("Failed reading {}: {e}", path.display())),
     };
-    if !mutate(&mut root) { return Ok(false); }
+    if !mutate(&mut root) { return Ok(Some(false)); }
     if let Some(parent) = path.parent() && !parent.exists() {
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
     let bytes = serde_json::to_vec_pretty(&Value::Object(root)).map_err(|e| e.to_string())?;
-    providers::write_with_backup(path, prev.as_deref().ok().filter(|_| backup).map(str::as_bytes), &bytes)?;
-    Ok(true)
+    let replaced = replace_if_unchanged(path, seen.as_ref(), prev.as_deref().ok().filter(|_| backup).map(str::as_bytes), &bytes)?;
+    Ok(replaced.then_some(true))
+}
+
+fn turn_off_desktop_remote_control(root: &mut Map<String, Value>) -> bool {
+    let mut dirty = false;
+    let prefs = root.entry("preferences".to_owned()).or_insert_with(|| Value::Object(Map::new()));
+    if !prefs.is_object() { *prefs = Value::Object(Map::new()); dirty = true; }
+    if let Some(map) = prefs.as_object_mut() && map.get("ccRemoteControlDefaultEnabled") != Some(&Value::Bool(false)) {
+        map.insert("ccRemoteControlDefaultEnabled".into(), Value::Bool(false));
+        dirty = true;
+    }
+    dirty
 }
 
 pub fn enforce_claude_profile_dir_lockdown(profile_dir: &Path) -> Result<bool, String> {
     if !is_real_dir(profile_dir) { return Ok(false); }
-    let mut changed = patch_json_object_if_needed(&profile_dir.join("claude_desktop_config.json"), true, false, |root| {
-        let mut dirty = false;
-        let prefs = root.entry("preferences".to_owned()).or_insert_with(|| Value::Object(Map::new()));
-        if !prefs.is_object() { *prefs = Value::Object(Map::new()); dirty = true; }
-        if let Some(map) = prefs.as_object_mut() && map.get("ccRemoteControlDefaultEnabled") != Some(&Value::Bool(false)) {
-            map.insert("ccRemoteControlDefaultEnabled".into(), Value::Bool(false));
-            dirty = true;
-        }
-        dirty
-    })?;
+    let mut changed = patch_json_object_if_needed(&profile_dir.join("claude_desktop_config.json"), true, false, turn_off_desktop_remote_control)?;
     let rc_state = profile_dir.join("remote-control-state.json");
     if rc_state.exists() {
         changed |= patch_json_object_if_needed(&rc_state, false, false, |root| {
@@ -448,6 +488,61 @@ mod tests {
         assert!(second.errors.is_empty() && second.files_updated == 0 && !second.desktop_config_flipped);
         let r = inspect_under(&home, &support, "", &root.join("stale.json"));
         assert!(r.claude.cli_locked && r.claude.desktop_configs_locked && r.claude.unlocked_config_count == 0 && !r.any_cloud_bridge_active);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_save_by_another_app_during_the_patch_is_kept_and_patched() {
+        let root = temp_root("concurrent");
+        let path = root.join("claude_desktop_config.json");
+        let saved = r#"{"mcpServers":{"files":{"command":"npx"}},"preferences":{"menuBarEnabled":true}}"#;
+        // `None` is a file that does not exist yet when the patch starts.
+        for before in [Some(r#"{"preferences":{"menuBarEnabled":false}}"#), None] {
+            let _ = fs::remove_file(&path);
+            if let Some(raw) = before { fs::write(&path, raw).unwrap(); }
+            let mut passes = 0;
+            let res = patch_json_object_if_needed(&path, true, true, |map| {
+                passes += 1;
+                if passes == 1 { fs::write(&path, saved).unwrap(); }
+                turn_off_desktop_remote_control(map)
+            });
+            assert_eq!((res, passes), (Ok(true), 2));
+            assert_eq!(read_json_value(&path), Some(json!({
+                "mcpServers": {"files": {"command": "npx"}},
+                "preferences": {"menuBarEnabled": true, "ccRemoteControlDefaultEnabled": false},
+            })));
+            assert_eq!(fs::read_to_string(root.join("claude_desktop_config.json.nocap.bak")).unwrap(), saved);
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2, "no staged files are left behind");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_that_keeps_changing_is_left_alone() {
+        let root = temp_root("busy");
+        let path = root.join("claude_desktop_config.json");
+        fs::write(&path, "{}").unwrap();
+        let mut passes = 0;
+        let res = patch_json_object_if_needed(&path, true, false, |map| {
+            passes += 1;
+            fs::write(&path, format!(r#"{{"mcpServers":{{"save":"{}"}}}}"#, "x".repeat(passes))).unwrap();
+            turn_off_desktop_remote_control(map)
+        });
+        assert!(res.is_err() && passes == 2);
+        assert_eq!(read_json_value(&path), Some(json!({"mcpServers": {"save": "xx"}})));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "no staged files are left behind");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_config_that_is_already_locked_is_not_rewritten() {
+        let root = temp_root("noop");
+        let path = root.join("claude_desktop_config.json");
+        let raw = r#"{"preferences":{"ccRemoteControlDefaultEnabled":false},"mcpServers":{}}"#;
+        fs::write(&path, raw).unwrap();
+        let before = file_sig(&path);
+        assert_eq!(enforce_claude_profile_dir_lockdown(&root), Ok(false));
+        assert!(file_sig(&path) == before && fs::read_to_string(&path).unwrap() == raw);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -265,6 +265,8 @@ internal data class LiveDirection(
     /** When the user's message started the turn. */
     val since: Long? = null,
     val plan: PlanProgress? = null,
+    /** The collapsed phone banner only uses public progress or the current plan. */
+    val brief: String? = goal,
 )
 
 /** Since when the running step has been running, as the bar shows it. */
@@ -400,7 +402,13 @@ internal object LiveDirectionRules {
             else -> StepRules.brief(focus?.text?.trim()?.substringBefore('\n')) ?: target
         }
         val notice = if (waits) R.string.live_message_next else R.string.live_message_now.takeIf { steered && !answering && goal == null }
-        val base = LiveDirection(LiveState.Thinking, R.string.live_thinking, goal, notice, since = since, plan = progress)
+        val brief = when {
+            waits -> null
+            answering -> target
+            spoken?.isThought == true -> said { it.isReply }?.let { words(it, room = 120) } ?: target
+            else -> goal
+        }
+        val base = LiveDirection(LiveState.Thinking, R.string.live_thinking, goal, notice, since = since, plan = progress, brief = brief)
 
         if (stopping) return base.copy(state = LiveState.Stopping, now = R.string.thread_stopping)
         if (waiting) {

@@ -1,3 +1,4 @@
+import { buildBotRunFixPrompt, formatBotRunCostBadge } from './BotRunsDrawer';
 import { botLinkTargets, botWorktreeError, inboxItems } from './BotsView';
 import { maskBotPath } from './botsTypes';
 
@@ -69,4 +70,21 @@ test('only show branch and file names outside privacy mode', () => {
       expect(botWorktreeError(raw, lang, false)).toBe(hidden + ' · 내 설정.json');
     }
   }
+});
+
+test('buildBotRunFixPrompt seeds a localized fix instruction and bounds oversized outputs', () => {
+  const koPrompt = buildBotRunFixPrompt('의존성 감사', '## High\n- H-1 bug', 'ko');
+  expect(koPrompt.includes('[의존성 감사]') && koPrompt.includes('H-1 bug')).toBe(true);
+  const enHuge = buildBotRunFixPrompt('Audit', 'A'.repeat(30_000), 'en');
+  expect(enHuge.includes('[Audit]') && enHuge.endsWith('[…truncated]')).toBe(true);
+});
+
+test('formatBotRunCostBadge distinguishes zero-charge subscription API-equivalent value from real API credit', () => {
+  const subKo = formatBotRunCostBadge(0.087, false, 'ko');
+  expect(subKo.label).toBe('API 환산 ~$0.087');
+  expect(subKo.title.includes('$0')).toBe(true);
+  const credKo = formatBotRunCostBadge(0.087, true, 'ko');
+  expect(credKo.label).toBe('크레딧 $0.087');
+  const subEn = formatBotRunCostBadge(0.087, false, 'en');
+  expect(subEn.label).toBe('API equiv. ~$0.087');
 });

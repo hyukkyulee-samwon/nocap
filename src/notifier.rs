@@ -649,6 +649,7 @@ impl ResetNotice {
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingNotification {
     pub id: String,
+    pub created_at_ms: i64,
     pub title: String,
     pub body: String,
     pub action: String,
@@ -721,8 +722,10 @@ fn enqueue_notification_with_target(
                 let evict_idx = q.items.iter().position(|n| !n.priority && n.reset.as_ref().is_none_or(|r| !r.outcome)).unwrap_or(0);
                 q.items.remove(evict_idx);
             }
+            let created_at = Utc::now();
             q.items.push_back(PendingNotification {
                 id: id.clone(),
+                created_at_ms: created_at.timestamp_millis(),
                 title: title.to_owned(),
                 body: body.to_owned(),
                 action: action.to_owned(),
@@ -730,10 +733,10 @@ fn enqueue_notification_with_target(
                 priority: !dedup,
                 reset,
             });
-            Some((id, session_target))
+            Some((id, session_target, created_at))
         }
     };
-    if let Some((id, session_target)) = emitted {
+    if let Some((id, session_target, created_at)) = emitted {
         let sink = history_sink().lock().ok().and_then(|g| g.clone());
         if let Some(history) = sink {
             let category = classify_notification(title, action, session_target.as_ref());
@@ -743,7 +746,7 @@ fn enqueue_notification_with_target(
                 body: body.to_owned(),
                 action: action.to_owned(),
                 category,
-                created_at: Utc::now(),
+                created_at,
                 read: false,
                 session_target,
             });

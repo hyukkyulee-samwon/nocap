@@ -23,7 +23,8 @@ pub const MAX_MAX_OUTPUT_BYTES: usize = 262_144;
 
 pub const DEFAULT_MAX_RUNS_PER_DAY: u32 = 6;
 pub const MIN_MAX_RUNS_PER_DAY: u32 = 1;
-pub const MAX_MAX_RUNS_PER_DAY: u32 = 48;
+/// Allow an explicit full day of quarter-hour checks. The default remains six.
+pub const MAX_MAX_RUNS_PER_DAY: u32 = 96;
 
 pub const DEFAULT_MAX_QUOTA_AGE_SECS: u64 = 900;
 pub const MIN_MAX_QUOTA_AGE_SECS: u64 = 60;
@@ -539,6 +540,7 @@ impl BotRuntimeState {
             next_run_at: self.next_run_at,
             last_run_at: self.last_run_at,
             last_outcome: self.last_outcome,
+            last_error: self.last_error.clone(),
             runs_today: self.runs_today,
             spend_today_usd: self.spend_today_usd,
             consecutive_failures: self.consecutive_failures,
@@ -698,6 +700,10 @@ impl Default for NeedsYouItem {
     }
 }
 
+fn default_template_timeout_secs() -> u64 {
+    600
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotTemplate {
     pub id: String,
@@ -708,6 +714,8 @@ pub struct BotTemplate {
     pub default_permission: BotPermissionMode,
     pub default_schedule: BotSchedule,
     pub default_gate: QuotaGatePolicy,
+    #[serde(default = "default_template_timeout_secs")]
+    pub default_timeout_secs: u64,
     pub prompt_en: String,
     pub prompt_ko: String,
 }
@@ -829,6 +837,8 @@ pub struct BotView {
     pub next_run_at: Option<DateTime<Utc>>,
     pub last_run_at: Option<DateTime<Utc>>,
     pub last_outcome: Option<BotRunOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     pub runs_today: u32,
     pub spend_today_usd: f64,
     pub consecutive_failures: u32,

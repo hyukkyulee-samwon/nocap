@@ -1,21 +1,18 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   Clock,
   Inbox,
-  Layers,
   Loader2,
-  Plus,
   Presentation,
   RefreshCw,
   Search,
-  Shield,
   Undo2,
   X,
 } from 'lucide-react';
 import type { Lang } from '../../i18n';
-import { HttpError } from '../../api';
-import type { ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../../types';
+import { api, HttpError } from '../../api';
+import type { DiscoveredWorkspace, ProtectedCapacityPolicy, ProviderKind, PublicAccount } from '../../types';
 import { shortcutOf } from '../../shortcuts';
 import { resolveSession5hMode, providerAccent } from '../../utils';
 import { botOutcomeLabel, botPauseWarnings, BOTS_TEXT, botsTr, botStatusLabel, gateDenyLabel } from '../../botsI18n';
@@ -23,15 +20,13 @@ import { HardwareLed, SegmentedControl, ToneChip } from '../InstrumentPrimitives
 import { isModalOpen, ModalShell, Notice, useEscape, useLatest, useSearchEscape } from '../modalShared';
 import { BotCard, type BotCardAccount } from './BotCard';
 import { BotEditorModal, BotPauseDialog, canRestoreBotDraft, restoreBotDraft, type BotDraftSnapshot, type BotEditorSeed } from './BotEditorModal';
-import { BotRunsDrawer } from './BotRunsDrawer';
+import { BotRunsDrawer, type BotRunFixHandoff } from './BotRunsDrawer';
 import { botsApi } from './botsApi';
 import {
   botDeferredUntil,
-  FALLBACK_BOT_TEMPLATES,
   maskBotName,
   maskBotPath,
   type BotsNavigation,
-  type BotTemplate,
   type BotView,
   type CreateBotRequest,
   type DryRunResponse,
@@ -48,7 +43,6 @@ import {
   type NeedsYouHighlight,
   type NeedsYouInboxHandle,
 } from './NeedsYouInbox';
-import { TemplatePickerModal } from './TemplatePickerModal';
 
 export interface BotsViewProps {
   active?: boolean;
@@ -62,6 +56,7 @@ export interface BotsViewProps {
   navigation?: BotsNavigation | null;
   onNavigated?: (nav: BotsNavigation) => void;
   onCountsChange?: (counts: { activeRuns: number; pendingNeedsYou: number }) => void;
+  onFixInSessions?: (handoff: BotRunFixHandoff) => void;
   onToast: (msg: string) => void;
 }
 
@@ -196,6 +191,7 @@ export function BotsView({
   navigation,
   onNavigated,
   onCountsChange,
+  onFixInSessions,
   onToast,
 }: BotsViewProps) {
   const txt = BOTS_TEXT[lang];
@@ -212,7 +208,7 @@ export function BotsView({
   const [bots, setBots] = useState<BotView[]>([]);
   const [activeRunCount, setActiveRunCount] = useState(0);
   const [pendingNeedsYouCount, setPendingNeedsYouCount] = useState(0);
-  const [templates, setTemplates] = useState<readonly BotTemplate[]>(FALLBACK_BOT_TEMPLATES);
+  const [workspaces, setWorkspaces] = useState<readonly DiscoveredWorkspace[]>([]);
 
   const [needsYouFilter, setNeedsYouFilter] = useState<'pending' | 'all'>('pending');
   const currentFilter = useLatest(needsYouFilter);
@@ -229,14 +225,11 @@ export function BotsView({
   const [cardBusy, setCardBusy] = useState<Record<string, 'run' | 'dry_run' | 'toggle' | 'delete'>>({});
   const [needsYouBusyKeys, setNeedsYouBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
 
-  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
   const [editorSeed, setEditorSeed] = useState<BotEditorSeed | null>(null);
   const [runsTargetId, setRunsTargetId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ bot: BotView; index: number } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [pauseTargetId, setPauseTargetId] = useState<string | null>(null);
-  const [cliInfoOpen, setCliInfoOpen] = useState(false);
-  const cliInfoId = useId();
 
   const privacyRef = useRef(privacy);
   privacyRef.current = privacy;
@@ -295,15 +288,15 @@ export function BotsView({
     if (!loading && !loadError) decisionNotes.prune(needsYouItems);
   }, [loading, loadError, needsYouItems]);
 
-  // Initial templates fetch (best-effort; falls back cleanly to FALLBACK_BOT_TEMPLATES)
   useEffect(() => {
-    botsApi
-      .getTemplates()
+    if (privacy || presentationMode) return;
+    api
+      .getHarnessWorkspaces()
       .then(list => {
-        if (list.length > 0) setTemplates(list);
+        setWorkspaces(list);
       })
       .catch(() => {});
-  }, []);
+  }, [privacy, presentationMode]);
 
   // Poll fleet while active & visible (faster 4s cadence while runs are in flight)
   const hasActiveRuns = activeRunCount > 0;
@@ -343,7 +336,6 @@ export function BotsView({
   useLayoutEffect(() => {
     if (!navigation) return;
     const { runs, decision } = botLinkTargets(navigation);
-    setTemplatePickerOpen(false);
     setEditorSeed(null);
     setDeleteTarget(null);
     setPauseTargetId(null);
@@ -548,10 +540,10 @@ export function BotsView({
       const created = await botsApi.createBot(req);
       setBots(prev => [created, ...prev]);
       const label = maskBotName(created.spec.name, 0, presentationMode);
-      onToast(t(`"${label}" 봇을 생성했습니다.`, `Created bot "${label}".`));
+      onToast(privacy ? t('봇을 등록했습니다.', 'Bot registered.') : t(`"${label}" 봇을 등록했습니다.`, `Registered bot "${label}".`));
       void loadFleet(true);
     },
-    [loadFleet, onToast, presentationMode, t],
+    [loadFleet, onToast, presentationMode, privacy, t],
   );
 
   const handleSaveUpdate = useCallback(
@@ -790,7 +782,6 @@ export function BotsView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [active, handleKeyRef]);
 
-  const defaultCwd = useMemo(() => bots[0]?.spec.cwd ?? '', [bots]);
   const runsTargetIdx = useMemo(
     () => (runsTargetId ? (botIndexById.get(runsTargetId) ?? 0) : 0),
     [botIndexById, runsTargetId],
@@ -798,53 +789,9 @@ export function BotsView({
 
   return (
     <div ref={rootRef} className="space-y-4">
-      {/* Top Field Instrument Control Deck */}
-      <section className="bento-hero space-y-4 p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <HardwareLed
-                tone={summary.running > 0 || summary.needsYou > 0 ? 'signal' : 'ok'}
-                size="sm"
-              />
-              <span className="te-label">{txt.deckTag}</span>
-              <button
-                type="button"
-                data-tone="muted"
-                aria-expanded={cliInfoOpen}
-                aria-controls={cliInfoId}
-                onClick={() => setCliInfoOpen(open => !open)}
-                className="te-chip inline-flex cursor-pointer items-center gap-1 rounded-[4px] border px-1.5 py-px font-mono-num text-[11px] font-semibold"
-              >
-                <Shield className="h-3 w-3" aria-hidden />
-                <span>{t('순정 CLI · 하네스 무주입', 'Pure Native CLI · Zero-Injection')}</span>
-                <span aria-hidden>{cliInfoOpen ? '▾' : '▸'}</span>
-              </button>
-              {summary.queued > 0 && (
-                <ToneChip tone="signal">
-                  <Clock className="h-3 w-3" aria-hidden />
-                  <span>{t(`쿼터 리셋 대기열 ${summary.queued}`, `${summary.queued} queued for quota reset`)}</span>
-                </ToneChip>
-              )}
-            </div>
-            <div
-              id={cliInfoId}
-              hidden={!cliInfoOpen}
-              className="te-well max-w-3xl px-3 py-2 text-xs leading-relaxed text-[var(--ink-secondary)]"
-            >
-              {t(
-                '설치된 CLI를 작성한 프롬프트로 실행하며 시스템 프롬프트·스킬·MCP 서버를 추가하지 않습니다. CLI 기본 설정 파일은 그대로 적용되지만 API 키·엔드포인트 같은 환경 변수 재정의는 제거합니다. 샌드박스·권한 플래그는 nocap이 지정하고 Claude 원격 제어는 끕니다. API 크레딧을 쓰는 봇은 nocap 로컬 프록시를 거칩니다. 예약 실행과 즉시 실행 전에는 마지막으로 동기화된 쿼터가 보호 용량 + 안전 마진 + 최소 잉여 이상인지 확인합니다.',
-                "nocap runs your installed CLI with your prompt and adds no system prompt, skills or MCP servers. Your CLI's default config files still apply, but environment overrides such as API keys and endpoints are removed. nocap does set sandbox/permission flags, and turns off Claude remote control. Bots that use API credit go through nocap's local proxy. Before scheduled runs and runs you start here, the gate checks that the last synced quota is at least Protected Capacity + safety margin + minimum surplus.",
-              )}
-            </div>
-            <h1 className="text-base font-bold tracking-tight text-[var(--ink)] sm:text-lg">
-              {txt.deckTitle}
-            </h1>
-            <p className="max-w-3xl text-xs leading-relaxed text-[var(--ink-secondary)]">
-              {txt.deckSubtitle}
-            </p>
-          </div>
-
+      <section className="bento-card space-y-3 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-lg font-semibold tracking-tight text-[var(--ink)]">{txt.deckTitle}</h1>
           {/* Primary Deck Controls */}
           <div className="flex flex-wrap items-center gap-2">
             <SegmentedControl
@@ -893,27 +840,6 @@ export function BotsView({
               <span className="hidden sm:inline">{txt.btnRefresh}</span>
             </button>
 
-            <button
-              type="button"
-              disabled={presentationMode}
-              title={presentationMode ? txt.demoReadOnlyBanner : txt.btnFromTemplate}
-              onClick={() => setTemplatePickerOpen(true)}
-              className="te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <Layers className="h-3.5 w-3.5" aria-hidden />
-              <span>+ {txt.btnFromTemplate}</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={presentationMode}
-              title={presentationMode ? txt.demoReadOnlyBanner : txt.btnNewBot}
-              onClick={() => setEditorSeed({ mode: 'create', defaultCwd })}
-              className="te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden />
-              <span>{txt.btnNewBot}</span>
-            </button>
           </div>
         </div>
 
@@ -924,49 +850,11 @@ export function BotsView({
           </div>
         )}
 
-        {/* 4-Channel Summary Telemetry Strip */}
-        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-          <div className="te-well flex items-center justify-between px-3 py-2.5">
-            <div>
-              <div className="te-label">{txt.metricArmed}</div>
-              <div className="te-readout mt-1 text-[20px]">{summary.armed}</div>
-            </div>
-            <HardwareLed tone={summary.armed > 0 ? 'ok' : 'idle'} size="sm" />
-          </div>
-
-          <div className="te-well flex items-center justify-between px-3 py-2.5">
-            <div>
-              <div className="te-label">{txt.metricRunning}</div>
-              <div className="te-readout mt-1 text-[20px]">{summary.running}</div>
-            </div>
-            <HardwareLed tone={summary.running > 0 ? 'signal' : 'idle'} size="sm" />
-          </div>
-
-          <div className="te-well flex items-center justify-between px-3 py-2.5">
-            <div>
-              <div className="te-label">{txt.metricGated}</div>
-              <div className="te-readout mt-1 text-[20px]">{summary.gated}</div>
-            </div>
-            <HardwareLed tone={summary.gated > 0 ? 'warn' : 'idle'} size="sm" />
-          </div>
-
-          <button
-            type="button"
-            onClick={() => switchTab('needs_you')}
-            className="te-well flex cursor-pointer items-center justify-between px-3 py-2.5 text-left transition-colors hover:bg-[var(--surface-hover)]"
-          >
-            <div>
-              <div className="te-label">{txt.metricNeedsYou}</div>
-              <div
-                className="te-readout mt-1 text-[20px]"
-                style={summary.needsYou > 0 ? { color: 'var(--signal)' } : undefined}
-              >
-                {summary.needsYou}
-              </div>
-            </div>
-            <HardwareLed tone={summary.needsYou > 0 ? 'signal' : 'idle'} size="sm" />
-          </button>
-        </div>
+        {bots.length > 0 && <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-[var(--border)] pt-3 text-xs text-[var(--ink-secondary)]">
+          {[[txt.metricArmed, summary.armed], [txt.metricRunning, summary.running], [txt.metricGated, summary.gated]].map(([name, value]) =>
+            <span key={name}>{name} <strong className="ml-1 font-mono-num text-[var(--ink)]">{value}</strong></span>)}
+          {summary.queued > 0 && <ToneChip tone="signal"><Clock size={12}/>{t(`쿼터 리셋 대기 ${summary.queued}`, `${summary.queued} waiting for quota reset`)}</ToneChip>}
+        </div>}
       </section>
 
       {loadError && <Notice tone="warn">{loadError}</Notice>}
@@ -1125,26 +1013,6 @@ export function BotsView({
                   {txt.emptyFleetBody}
                 </p>
               </div>
-              {!presentationMode && (
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setTemplatePickerOpen(true)}
-                    className="te-key-primary inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold"
-                  >
-                    <Layers className="h-3.5 w-3.5" aria-hidden />
-                    <span>+ {txt.btnFromTemplate}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditorSeed({ mode: 'create', defaultCwd })}
-                    className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-xs font-semibold"
-                  >
-                    <Plus className="h-3.5 w-3.5" aria-hidden />
-                    <span>{txt.btnNewBot}</span>
-                  </button>
-                </div>
-              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
@@ -1192,19 +1060,6 @@ export function BotsView({
       )}
 
       {/* Modals & Drawers */}
-      {!presentationMode && (
-        <TemplatePickerModal
-          open={templatePickerOpen}
-          lang={lang}
-          templates={templates}
-          onClose={() => setTemplatePickerOpen(false)}
-          onSelect={tpl => {
-            setTemplatePickerOpen(false);
-            setEditorSeed({ mode: 'create', template: tpl, defaultCwd });
-          }}
-        />
-      )}
-
       {!presentationMode && editorSeed && (
         <BotEditorModal
           open
@@ -1214,6 +1069,7 @@ export function BotsView({
           privacy={privacy}
           presentationMode={presentationMode}
           accounts={accounts}
+          workspaces={workspaces}
           onClose={() => setEditorSeed(current => current === editorSeed ? null : current)}
           onSaveCreate={handleSaveCreate}
           onSaveUpdate={handleSaveUpdate}
@@ -1258,6 +1114,7 @@ export function BotsView({
         presentationMode={presentationMode}
         onClose={() => setRunsTargetId(null)}
         onOpenNeedsYouItem={revealNeedsYou}
+        onFixInSessions={onFixInSessions}
         onToast={onToast}
       />
 

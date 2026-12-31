@@ -412,14 +412,25 @@ export interface WorkspaceFileEntry { path: string; is_dir: boolean; }
 export interface AttachmentUploadResponse { id?: string; path: string; name: string; mime?: string; size: number; kind?: AttachmentKind; }
 export interface ApiCreditRouteInfo { turn_id: string; account_id: string; account_label: string; failovers: number; }
 /** The session one CLI keeps in a chat that several CLIs take turns on. */
-export interface CliSession { provider: ProviderKind; native_resume_id?: string; settings: ProviderSettings; model?: string; seen_item_id?: string; }
+export interface CliSession {
+  provider: ProviderKind; native_resume_id?: string; settings: ProviderSettings; model?: string; seen_item_id?: string;
+  last_seen_at?: string; last_seen_message_count?: number; detached?: boolean;
+}
 export interface HarnessThreadSummary {
   thread_id: string; native_resume_id?: string; provider: ProviderKind; title: string; cwd?: string; status: ThreadRunStatus;
   active_turn_id?: string; settings: ProviderSettings; pending_approval_count: number; epoch: string; last_seq: number;
   last_completed_seq?: number; updated_at: string; model?: string; last_error?: string; remote_shared: boolean; api_credit_route?: ApiCreditRouteInfo;
   parent_thread_id?: string | null;
   interrupted_reason?: 'interrupted_by_restart' | 'transport_closed' | string | null;
+  native_synced_at?: string;
+  native_synced_message_count?: number;
+  detached_from_native?: boolean;
   cli_sessions?: CliSession[];
+}
+export interface DetachHarnessSessionResponse {
+  thread: HarnessThreadSummary;
+  detached_provider?: ProviderKind;
+  detached_session_id?: string;
 }
 export interface PlanStep { step: string; status: string; }
 export interface ChatItem {
@@ -519,16 +530,37 @@ export interface GitStatusInfo {
   is_git_repo: boolean; repo_root?: string | null; branch?: string | null; is_worktree: boolean;
   dirty_files: number; dirty_files_known?: boolean; has_commits?: boolean; worktrees: GitWorktreeInfo[];
 }
+export interface DiscoveredWorkspace {
+  cwd: string;
+  display_path: string;
+  name: string;
+  is_git_repo: boolean;
+  branch?: string | null;
+  sources: string[];
+}
+export interface WorkspaceCwdCheck {
+  valid_for_bot: boolean;
+  canonical_cwd?: string | null;
+  display_path?: string | null;
+  error_code?: 'empty' | 'not_absolute' | 'not_found' | 'not_directory' | 'tcc_top_level' | 'forbidden' | string | null;
+  is_git_repo: boolean;
+  has_commits?: boolean | null;
+  branch?: string | null;
+}
+export interface PickFolderResponse {
+  picked: string | null;
+  cancelled: boolean;
+}
 export interface CreateHarnessThreadRequest {
   provider: ProviderKind; cwd?: string; resume_id?: string; continue_from?: ContinueFrom;
-  create_worktree?: boolean; settings?: ProviderSettings; initial_prompt?: string; wait_for_prompt?: boolean;
+  create_worktree?: boolean; settings?: ProviderSettings; initial_prompt?: string; wait_for_prompt?: boolean; fork?: boolean;
 }
 export type WsClientMsg =
   | { op: 'subscribe'; targets: SubscribeTarget[] } | { op: 'unsubscribe'; thread_ids: string[] }
   | { op: 'watch_session'; provider: ProviderKind; session_id: string; supports_delta?: boolean } | { op: 'unwatch_session'; provider: ProviderKind; session_id: string }
   | ({ op: 'create_thread'; command_id: string } & CreateHarnessThreadRequest) | { op: 'close_thread'; command_id: string; thread_id: string }
   | { op: 'send_turn'; command_id: string; thread_id: string; prompt: string; settings?: ProviderSettings; attachments?: AttachmentRef[] }
-  | { op: 'steer_turn'; command_id: string; thread_id: string; expected_turn_id: string; prompt: string }
+  | { op: 'steer_turn'; command_id: string; thread_id: string; expected_turn_id: string; prompt: string; attachments?: AttachmentRef[] }
   | { op: 'interrupt_turn'; command_id: string; thread_id: string; turn_id?: string }
   | { op: 'resolve_approval'; command_id: string; approval_id: string; resolution: ApprovalResolution }
   | { op: 'update_settings'; command_id: string; thread_id: string; settings: ProviderSettings } | { op: 'ping'; ts: number };
@@ -739,4 +771,49 @@ export interface VaultExportResult {
   turns_exported: number;
   file_bytes: number;
   export_ms: number;
+}
+
+export interface SwarmGoalView { title: string; line: string }
+export interface SwarmThreadGroupView { id: string; title: string; goal: string; tasks: string[] }
+export interface SwarmPlanView { goal?: SwarmGoalView | null; tasks: Record<string, string>; threads: SwarmThreadGroupView[] }
+export interface SwarmMemberView {
+  name: string;
+  conversation_id?: string | null;
+  role: string;
+  model?: string | null;
+  workspace_mode?: string | null;
+  state: 'working' | 'waiting' | 'stopped' | 'killed' | string;
+  killed: boolean;
+  last_read_seq: number;
+  wait_since?: number | null;
+  last_post_seq?: number | null;
+  last_post_time?: string | null;
+  task?: string | null;
+}
+export interface SwarmBoardPostView {
+  seq: number;
+  agent: string;
+  text: string;
+  time?: string | null;
+  kind?: string | null;
+  mentions: string[];
+}
+export interface SwarmScreenshotView {
+  seq: number;
+  agent: string;
+  time?: string | null;
+  caption: string;
+  url: string;
+}
+export interface SwarmSnapshot {
+  available: boolean;
+  swarm_id?: string | null;
+  title?: string | null;
+  backend?: string | null;
+  created_at?: string | null;
+  head: number;
+  plan?: SwarmPlanView | null;
+  members: SwarmMemberView[];
+  board: SwarmBoardPostView[];
+  screenshots: SwarmScreenshotView[];
 }

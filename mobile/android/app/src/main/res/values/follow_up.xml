@@ -1,0 +1,12 @@
+<resources>
+    <string name="follow_up_queue">Queue for next turn</string>
+    <string name="follow_up_title">Approval pending</string>
+    <string name="follow_up_note">Your message will be sent when this task finishes successfully.</string>
+    <string name="follow_up_keep">Keep approval pending and queue</string>
+    <string name="follow_up_decline">Decline and queue</string>
+    <string name="follow_up_changed">Could not confirm the current request. Your message is still in drafts.</string>
+    <string name="follow_up_saved">Queue cancelled. Your draft is still here.</string>
+    <string name="follow_up_cancel">Cancel queue</string>
+    <string name="follow_up_wait">Queued on this phone · Edit to cancel</string>
+    <string name="follow_up_check">Waiting for decline confirmation</string>
+</resources>

@@ -20,7 +20,7 @@ let_underscore_lock = "deny"
 
 [package]
 name = "nocap"
-version = "1.9.32"
+version = "1.9.33"
 edition.workspace = true
 rust-version.workspace = true
 description = "Local-first multi-account AI quota, Banked Reset expiry, and burn-priority advisor"
@@ -42,6 +42,7 @@ sha2 = "0.10"
 subtle = "2"
 rand = "0.8"
 url = "2"
+percent-encoding = "2"
 dirs = "7"
 futures-util = "0.3"
 tracing = "0.1"
@@ -49,6 +50,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 icu_normalizer = "2.4"
 ruzstd = "0.9"
 chat-protocol = { path = "crates/chat-protocol" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 proptest = "1"

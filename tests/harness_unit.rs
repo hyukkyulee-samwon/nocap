@@ -26,6 +26,10 @@ mod sessions {
     pub struct Summary {
         pub title: String,
         pub cwd: Option<String>,
+        pub updated_at: chrono::DateTime<chrono::Utc>,
+        pub message_count: usize,
+        pub status: String,
+        pub turn_completed: bool,
     }
     #[derive(Clone)]
     pub struct Message {
@@ -49,6 +53,9 @@ mod sessions {
         let entry = (provider, id.into(), title.into(), messages.collect());
         ARCHIVE.lock().unwrap().push(entry);
     }
+    pub fn get_session_summary(_provider: Provider, _id: &str) -> Option<Summary> {
+        None
+    }
     pub fn get_session_for_continuation(provider: Provider, id: &str) -> Option<Detail> {
         let archive = ARCHIVE.lock().unwrap();
         let (_, _, title, said) = archive.iter().find(|e| e.0 == provider && e.1 == id)?;
@@ -56,6 +63,10 @@ mod sessions {
             summary: Summary {
                 title: title.clone(),
                 cwd: Some("/past/project".into()),
+                updated_at: chrono::DateTime::UNIX_EPOCH,
+                message_count: said.len(),
+                status: "recent".into(),
+                turn_completed: true,
             },
             messages: said.clone(),
         })
@@ -245,6 +256,8 @@ for r in frames():
             dict(name='deploy',description='Ship it\nwith care',path='/skills/deploy/SKILL.md',enabled=True),
             dict(name='deploy-prod',description='Ship to prod',path='/skills/deploy-prod/SKILL.md',enabled=True),
             dict(name='retired',description='Old',path='/skills/retired/SKILL.md',enabled=False)])])))
+    elif method == 'thread/name/set':
+        emit(dict(id=r['id'],result={}))
     elif method is None:
         result=r['result']
         if r['id']==turn: continue
@@ -3098,8 +3111,23 @@ async fn codex_missing_rollout_replays_the_whole_pending_chat_only_once() {
     m.shutdown().await;
     fs::remove_file(f.0.join("rollouts").join(&native)).unwrap();
     let m = f.manager().with_persistence(&path);
-    assert_eq!(m.send_turn(&id, "again", None, "again").await.unwrap_err(), format!("no rollout found for thread id {native}"));
-    assert_eq!(told(&f, Provider::Codex), sent);
+    // A completed turn can also lose its rollout. Rebuild on a new native ID
+    // while retaining the branch name and delivering only the new request.
+    let recovered = say(&m, &id, "again").await.thread;
+    let replacement = recovered.native_resume_id.unwrap();
+    assert_ne!(replacement, native);
+    assert_eq!(recovered.title, "[브랜치] fixture");
+    let all = told(&f, Provider::Codex);
+    assert_eq!(all.len(), sent.len() + 1);
+    assert_eq!(&all[..sent.len()], sent.as_slice());
+    let prompt = all.last().unwrap();
+    assert_eq!(prompt.matches("[User]\nnext").count(), 1);
+    assert!(prompt.ends_with("\n\nagain"));
+    let names: Vec<_> = log(&f, "codex").into_iter().filter(|r| r["method"] == "thread/name/set").map(|r| r["params"].clone()).collect();
+    assert_eq!(names, [
+        json!({"threadId":native,"name":recovered.title}),
+        json!({"threadId":replacement,"name":recovered.title}),
+    ]);
     m.shutdown().await;
 }
 
@@ -3269,9 +3297,11 @@ async fn phone_forks_wait_for_a_message_but_side_questions_start_immediately() {
         let id = ack["thread_id"].as_str().unwrap();
         let words = if let Some(question) = initial.filter(|s| !s.trim().is_empty()) {
             assert!(ack["turn_id"].is_string());
+            assert_eq!(m.get_snapshot(id).unwrap().thread.title, "fixture");
             question
         } else {
             let snap = m.get_snapshot(id).unwrap();
+            assert_eq!(snap.thread.title, "[브랜치] fixture");
             assert!(ack["turn_id"].is_null() && snap.thread.active_turn_id.is_none());
             assert_eq!(snap.thread.status, ThreadRunStatus::Idle);
             let users: Vec<_> = snap.items.iter().filter(|i| i.role == ChatRole::User).map(|i| (i.text.as_str(), i.turn_id.as_deref())).collect();
@@ -3292,6 +3322,31 @@ async fn phone_forks_wait_for_a_message_but_side_questions_start_immediately() {
 }
 
 #[tokio::test]
+async fn only_an_explicit_desktop_fork_marks_a_waiting_copy() {
+    let f = Fixture::new();
+    fs::create_dir(f.0.join("rollouts")).unwrap();
+    let m = switching(&f);
+    let past = Uuid::new_v4().to_string();
+    let title = "한글".repeat(50);
+    sessions::archive(Provider::Codex, &past, &title, &[("user", "question")]);
+    let mut req = json!({
+        "provider": "codex", "cwd": f.cwd(), "wait_for_prompt": true,
+        "continue_from": { "provider": "codex", "session_id": past },
+        "command_id": "attachment"
+    });
+    let create = async |body: &Value| m.create_thread_from(serde_json::from_value(body.clone()).unwrap()).await;
+    let continued = create(&req).await.unwrap();
+    assert!(!continued.title.starts_with("[브랜치]"));
+    req["fork"] = json!(true);
+    assert_eq!(create(&req).await.unwrap_err(), "command_id_conflict");
+    req["command_id"] = json!("fork");
+    let child = create(&req).await.unwrap();
+    assert_eq!(child.title, format!("[브랜치] {title}").chars().take(80).collect::<String>());
+    assert!(told(&f, Provider::Codex).is_empty());
+    m.shutdown().await;
+}
+
+#[tokio::test]
 async fn continue_from_waits_for_the_first_message_even_across_restart() {
     for reconnect in ["live", "restart", "reset"] {
         let f = Fixture::new();
@@ -3301,14 +3356,15 @@ async fn continue_from_waits_for_the_first_message_even_across_restart() {
         let past = Uuid::new_v4().to_string();
         sessions::archive(Provider::Claude, &past, "지난 대화", &[("user", "first ask"), ("assistant", "마지막 답변")]);
         let req = serde_json::from_value(json!({
-            "provider": "codex", "cwd": f.cwd(), "wait_for_prompt": true,
+            "provider": "codex", "cwd": f.cwd(), "wait_for_prompt": true, "fork": true,
             "continue_from": { "provider": "claude", "session_id": past }
         })).unwrap();
         let t = m.create_thread_from(req).await.unwrap();
         let id = &t.thread_id;
         let check_idle = |m: &HarnessManager| {
             let snap = m.get_snapshot(id).unwrap();
-            assert_eq!(snap.thread.title, "지난 대화");
+            assert_eq!(snap.thread.title, "[브랜치] 지난 대화");
+            assert!(!log(&f, "codex").iter().any(|r| r["method"] == "thread/name/set"));
             assert_eq!(snap.thread.status, ThreadRunStatus::Idle);
             assert!(snap.thread.active_turn_id.is_none());
             assert!(told(&f, Provider::Codex).is_empty());
@@ -3337,6 +3393,8 @@ async fn continue_from_waits_for_the_first_message_even_across_restart() {
         let frames = log(&f, "codex");
         let resumed: Vec<_> = frames.iter().filter(|r| r["method"] == "thread/resume").map(|r| &r["params"]["threadId"]).collect();
         assert_eq!(resumed, [&json!(native)]);
+        let names: Vec<_> = frames.iter().filter(|r| r["method"] == "thread/name/set").map(|r| &r["params"]).collect();
+        assert_eq!(names, [&json!({"threadId":native,"name":"[브랜치] 지난 대화"})]);
         let sent = told(&f, Provider::Codex);
         assert_eq!(sent.len(), 2);
         assert!(sent[0].starts_with("This chat continues an earlier Claude Code conversation."), "{sent:?}");
@@ -3352,7 +3410,7 @@ async fn waiting_fork(m: &HarnessManager, f: &Fixture, provider: Provider) -> St
     let past = format!("past-{}", Uuid::new_v4());
     sessions::archive(Provider::Codex, &past, "fixture", &[("user", "first ask"), ("assistant", "earlier reply")]);
     m.create_thread_from(serde_json::from_value(json!({
-        "provider": provider, "cwd": f.cwd(), "wait_for_prompt": true,
+        "provider": provider, "cwd": f.cwd(), "wait_for_prompt": true, "fork": true,
         "continue_from": { "provider": "codex", "session_id": past }
     })).unwrap()).await.unwrap().thread_id
 }
@@ -3526,6 +3584,7 @@ async fn waiting_fork_can_open_an_idle_codex_side_chat_or_another_fork() {
         let side = command == "side";
         assert_eq!(response.kind, if side { "side_forked" } else { "forked" });
         let child = response.thread.unwrap();
+        assert_eq!(child.title, "[브랜치] fixture");
         assert_eq!((&child.settings, &child.cwd, child.remote_shared), (&parent.settings, &parent.cwd, !side && shared));
         assert_eq!(child.status, ThreadRunStatus::Idle);
         assert!(child.active_turn_id.is_none());
@@ -3557,7 +3616,7 @@ async fn waiting_fork_keeps_archive_and_live_times_across_another_fork() {
     ]);
     let fork = async |provider: Provider, source: &str, target: Provider| {
         m.create_thread_from(serde_json::from_value(json!({
-            "provider": target, "cwd": f.cwd(), "wait_for_prompt": true,
+            "provider": target, "cwd": f.cwd(), "wait_for_prompt": true, "fork": true,
             "continue_from": { "provider": provider, "session_id": source }
         })).unwrap()).await.unwrap().thread_id
     };
@@ -3574,6 +3633,8 @@ async fn waiting_fork_keeps_archive_and_live_times_across_another_fork() {
     let copy = m.get_snapshot(&child).unwrap();
     let messages = |s: &ThreadSnapshot| s.items.iter().filter(|i| i.kind == ChatItemKind::Message)
         .map(|i| (i.text.clone(), i.timestamp.clone())).collect::<Vec<_>>();
+    assert_eq!(live.thread.title, "[브랜치] history");
+    assert_eq!(copy.thread.title, live.thread.title);
     assert_eq!(messages(&copy), messages(&live));
     assert!(chrono::DateTime::parse_from_rfc3339(&copy.thread.updated_at).unwrap() >= before);
     let sent = told(&f, Provider::Antigravity);
@@ -3598,6 +3659,10 @@ async fn codex_fork_retry_returns_the_original_child() {
     let remote = m.with_remote_scope(true, true);
     assert_eq!(remote.run_thread_command_once(&id, "fork", None, "fork-request").await.unwrap_err(), "thread_not_found");
     assert_eq!(log(&f, "codex").iter().filter(|r| r["method"] == "thread/fork").count(), 1);
+    let names: Vec<_> = log(&f, "codex").into_iter().filter(|r| r["method"] == "thread/name/set").map(|r| r["params"].clone()).collect();
+    assert_eq!(first.title, "[브랜치] first");
+    assert_eq!(m.get_snapshot(&id).unwrap().thread.title, "first");
+    assert_eq!(names, [json!({"threadId":first.thread_id,"name":first.title})]);
     assert_eq!(m.list_threads().len(), 2);
     assert_eq!(m.run_thread_command_once(&id, "compact", None, "fork-request").await.unwrap_err(), "command_id_conflict");
     m.shutdown().await;
@@ -4263,6 +4328,8 @@ async fn codex_runs_compact_review_fork_and_info_commands_natively() {
     let child = side.thread.unwrap();
     let parent = m.get_snapshot(&id).unwrap().thread;
     assert_eq!(parent.active_turn_id.as_ref(), Some(&turn.turn_id));
+    assert_eq!(child.title, parent.title);
+    assert!(sent("thread/name/set").is_empty());
     assert_eq!(child.thread_id, "fork-1");
     assert_eq!(child.native_resume_id.as_deref(), Some("fork-1"));
     assert_eq!(
@@ -5148,6 +5215,7 @@ for r in frames():
     elif method == 'thread/start' and params.get('ephemeral') and not rollouts.exists():
         emit(dict(id=r['id'],result=dict(thread=dict(id='defaults'),model='default-model')))
     elif method == 'thread/unsubscribe': emit(dict(id=r['id'],result={}))
+    elif method == 'thread/name/set': emit(dict(id=r['id'],result={}))
     elif method in ('skills/list','mcpServerStatus/list'): emit(dict(id=r['id'],result=dict(data=[])))
     elif method in ('thread/start','thread/resume'):
         if rollouts.exists(): t = params['threadId'] if method == 'thread/resume' else f'cx-{os.getpid()}-{len(loaded)}'
@@ -5381,4 +5449,263 @@ async fn a_handover_survives_a_restart_and_a_deleted_session() {
     assert_eq!(snap.thread.native_resume_id.as_deref(), Some("cx-2"));
     assert!(told(&f, Provider::Codex).last().unwrap().contains("first ask"));
     m.shutdown().await;
+}
+
+#[tokio::test]
+async fn steer_turn_with_attachments_resolves_images_and_codex_skills() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let f = Fixture::new();
+    let codex_script = CODEX
+        .replace(
+            "prompt=params['input'][0]['text']",
+            "prompt=[i for i in params['input'] if i['type']=='text'][0]['text']",
+        )
+        .replace(
+            "    elif method == 'turn/steer':\n        assert params['expectedTurnId']==turn\n        if params['input'][0]['text']=='crash': os._exit(45)\n        delta(params['input'][0]['text'])\n        emit(dict(id=r['id'],result=dict(turnId=turn)))",
+            "    elif method == 'turn/steer':\n        assert params['expectedTurnId']==turn\n        text=[i for i in params['input'] if i['type']=='text'][0]['text']\n        note('item/completed',turnId=turn,item=dict(id=turn+'-steer',type='userMessage',content=params['input']))\n        delta(text)\n        emit(dict(id=r['id'],result=dict(turnId=turn)))",
+        );
+    f.install("codex", &codex_script);
+    f.install(
+        "claude",
+        &CLAUDE_NATIVE.replace(
+            "text=r['message']['content'][0]['text']",
+            "text=[b['text'] for b in r['message']['content'] if b['type']=='text'][-1]",
+        ),
+    );
+    let m = f.manager();
+    let png = Upload::new("steer.png", b"\x89PNG steer fixture");
+
+    // Codex steer resolves both localImage and $deploy skill, and attaches metadata to echoed steer item.
+    let cx = create(&m, &f, Provider::Codex).await;
+    let cx_turn = m.send_turn(&cx, "hold", None, "cx-hold").await.unwrap().turn_id;
+    assert_eq!(
+        m.steer_turn_with_attachments(&cx, &cx_turn, "/status", &[png.attachment()], "cx-slash-att")
+            .await
+            .unwrap_err(),
+        "slash_attachments_unsupported"
+    );
+    m.steer_turn_with_attachments(&cx, &cx_turn, "check $deploy, not $retired", &[png.attachment()], "cx-steer-att")
+        .await
+        .unwrap();
+    let steer_rpc = logged(&f, "codex", |r| r["method"] == "turn/steer").await;
+    assert_eq!(
+        steer_rpc["params"]["input"],
+        json!([
+            {"type":"localImage","path":png.canonical()},
+            {"type":"text","text":"check $deploy, not $retired"},
+            {"type":"skill","name":"deploy","path":"/skills/deploy/SKILL.md"},
+        ])
+    );
+    let cx_snap = until(&m, &cx, |s| s.items.iter().any(|i| i.id == format!("{cx_turn}-steer"))).await;
+    let cx_user = cx_snap.items.iter().find(|i| i.id == format!("{cx_turn}-steer")).unwrap();
+    assert_eq!(cx_user.metadata["attachments"][0]["name"], "steer.png");
+
+    // Claude steer sends base64 image block and records attachment metadata on the steer user item.
+    let cl = m.create_thread(Provider::Claude, f.cwd(), None, None, None, "create-cl").await.unwrap().thread_id;
+    let cl_turn = m.send_turn(&cl, "hold", None, "cl-hold").await.unwrap().turn_id;
+    m.steer_turn_with_attachments(&cl, &cl_turn, "also inspect this", &[png.attachment()], "cl-steer-att")
+        .await
+        .unwrap();
+    let steered = logged(&f, "claude", |v| {
+        v["type"] == "user" && v["message"]["content"].as_array().is_some_and(|a| a.len() == 2)
+    })
+    .await;
+    assert_eq!(
+        steered["message"]["content"],
+        json!([
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":STANDARD.encode(b"\x89PNG steer fixture")}},
+            {"type":"text","text":"also inspect this"},
+        ])
+    );
+    let cl_snap = m.get_snapshot(&cl).unwrap();
+    let cl_steered_item = cl_snap.items.iter().rfind(|i| i.role == ChatRole::User).unwrap();
+    assert_eq!(cl_steered_item.text, "also inspect this");
+    assert_eq!(cl_steered_item.metadata["attachments"][0]["name"], "steer.png");
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_second_interrupt_force_stops_stuck_turn_without_killing_shared_app_server() {
+    let f = Fixture::new();
+    let stuck_codex = CODEX_ECHO.replace(
+        "    elif method == 'turn/interrupt':\n        emit(dict(id=r['id'],result={}))\n        note('turn/completed',turn=dict(id=turn,status='interrupted'))",
+        "    elif method == 'turn/interrupt':\n        emit(dict(id=r['id'],result={}))",
+    );
+    fs::create_dir(f.0.join("rollouts")).unwrap();
+    f.install("codex", &stuck_codex);
+    let m = f.manager();
+
+    let stuck_id = m.create_thread(Provider::Codex, f.cwd(), None, None, None, "cx-a").await.unwrap().thread_id;
+    let sibling_id = m.create_thread(Provider::Codex, f.cwd(), None, None, None, "cx-b").await.unwrap().thread_id;
+
+    let stuck_turn = m.send_turn(&stuck_id, "hold", None, "a-hold").await.unwrap().turn_id;
+    let sibling_turn = m.send_turn(&sibling_id, "hold", None, "b-hold").await.unwrap().turn_id;
+
+    // 1st interrupt puts stuck_id into Stopping.
+    m.interrupt_turn(&stuck_id, Some(&stuck_turn), "stop-1").await.unwrap();
+    assert_eq!(m.get_snapshot(&stuck_id).unwrap().thread.status, ThreadRunStatus::Stopping);
+
+    // 2nd interrupt force-stops stuck_id immediately without killing the shared app-server.
+    m.interrupt_turn(&stuck_id, Some(&stuck_turn), "stop-2").await.unwrap();
+    let stuck_snap = m.get_snapshot(&stuck_id).unwrap();
+    assert_eq!(stuck_snap.thread.status, ThreadRunStatus::Idle);
+    assert_eq!(stuck_snap.thread.active_turn_id, None);
+
+    // Sibling Codex thread on the same app-server remains active and healthy.
+    let sibling_snap = m.get_snapshot(&sibling_id).unwrap();
+    assert_eq!(sibling_snap.thread.active_turn_id.as_deref(), Some(sibling_turn.as_str()));
+    assert_eq!(sibling_snap.thread.status, ThreadRunStatus::Running);
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn slash_rename_plan_claude_model_effort_agy_fork_and_codex_settings_sync() {
+    let f = Fixture::new();
+    f.install(
+        "claude",
+        &CLAUDE_NATIVE.replace(
+            "text=r['message']['content'][0]['text']",
+            "text=[b['text'] for b in r['message']['content'] if b['type']=='text'][-1]",
+        ),
+    );
+    f.install("codex", CODEX);
+    f.install("agy", &AGY_LOOSE.replace("'agy-authoritative'", "f'agy-{os.getpid()}'"));
+    let m = f.manager();
+
+    let cl = create(&m, &f, Provider::Claude).await;
+    let cx = m.create_thread(Provider::Codex, f.cwd(), None, None, None, "cx-open").await.unwrap().thread_id;
+    let agy = m.create_thread(Provider::Antigravity, f.cwd(), None, None, None, "agy-open").await.unwrap().thread_id;
+
+    // /rename across all 3 providers (+ /name alias on Claude + thread/name/set on Codex).
+    for (tid, cmd, expected_title) in [
+        (&cl, "/rename Auth Refactor", "Auth Refactor"),
+        (&cl, "/name Claude Renamed", "Claude Renamed"),
+        (&cx, "/rename Codex Sprint", "Codex Sprint"),
+        (&agy, "/rename Agy Workspace", "Agy Workspace"),
+    ] {
+        let r = m.send_turn(tid, cmd, None, cmd).await.unwrap();
+        assert!(r.turn_id.starts_with("local:"));
+        assert_eq!(m.get_snapshot(tid).unwrap().thread.title, expected_title);
+    }
+    assert!(log(&f, "codex").iter().any(|r| {
+        r["method"] == "thread/name/set" && r["params"]["name"] == "Codex Sprint"
+    }));
+    let empty_rename = m.send_turn(&cl, "/rename   ", None, "empty-rename").await.unwrap();
+    assert!(empty_rename.turn_id.starts_with("local:"));
+    assert!(m.get_snapshot(&cl).unwrap().items.last().unwrap().text.contains("Usage: `/rename <title>`"));
+
+    // Claude /model <name> & /effort [level], while bare /model keeps its existing reply.
+    m.send_turn(&cl, "/model", None, "bare-model").await.unwrap();
+    assert!(m.get_snapshot(&cl).unwrap().items.last().unwrap().text.contains("Use the **Model** selector"));
+    m.send_turn(&cl, "/model Opus 5.6", None, "set-model").await.unwrap();
+    assert_eq!(m.get_snapshot(&cl).unwrap().thread.settings.model(), Some("claude-opus-5-6"));
+    m.send_turn(&cl, "/model default", None, "reset-model").await.unwrap();
+    assert_eq!(m.get_snapshot(&cl).unwrap().thread.settings.model(), None);
+
+    m.send_turn(&cl, "/effort", None, "bare-effort").await.unwrap();
+    assert!(m.get_snapshot(&cl).unwrap().items.last().unwrap().text.contains("Valid levels:"));
+    m.send_turn(&cl, "/effort max", None, "set-effort").await.unwrap();
+    if let ProviderSettings::Claude(cs) = m.get_snapshot(&cl).unwrap().thread.settings {
+        assert_eq!(cs.effort.as_deref(), Some("max"));
+    } else {
+        panic!("expected Claude settings");
+    }
+    m.send_turn(&cl, "/effort reset", None, "reset-effort").await.unwrap();
+    if let ProviderSettings::Claude(cs) = m.get_snapshot(&cl).unwrap().thread.settings {
+        assert_eq!(cs.effort, None);
+    }
+
+    // /plan switches mode inline when bare, and strips /plan to run the prompt + attachments when non-empty.
+    let plan_only = m.send_turn(&cl, "/plan", None, "cl-plan-only").await.unwrap();
+    assert!(plan_only.turn_id.starts_with("local:"));
+    if let ProviderSettings::Claude(cs) = m.get_snapshot(&cl).unwrap().thread.settings {
+        assert_eq!(cs.permission_mode.as_deref(), Some("plan"));
+    }
+    m.update_settings(
+        &cl,
+        ProviderSettings::Claude(ClaudeSettings {
+            permission_mode: Some("default".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let png = Upload::new("plan.png", b"\x89PNG plan");
+    let plan_turn = m
+        .send_turn_with_attachments(&cl, "/plan sketch architecture", None, &[png.attachment()], "cl-plan-turn")
+        .await
+        .unwrap();
+    assert!(!plan_turn.turn_id.starts_with("local:"));
+    if let ProviderSettings::Claude(cs) = m.get_snapshot(&cl).unwrap().thread.settings {
+        assert_eq!(cs.permission_mode.as_deref(), Some("plan"));
+    }
+    let cl_user = m.get_snapshot(&cl).unwrap().items.into_iter().rfind(|i| i.role == ChatRole::User).unwrap();
+    assert_eq!(cl_user.text, "sketch architecture");
+    assert_eq!(cl_user.metadata["attachments"][0]["name"], "plan.png");
+    m.interrupt_turn(&cl, Some(&plan_turn.turn_id), "cl-plan-stop").await.unwrap();
+
+    // Antigravity /fork and /side return "use_thread_command" inline, and fork falls back to ContinueFrom when stream-json.
+    for cmd in ["/fork", "/side"] {
+        assert_eq!(m.send_turn(&agy, cmd, None, cmd).await.unwrap_err(), "use_thread_command");
+    }
+    let agy_fork = m.run_thread_command(&agy, "fork", None).await.unwrap();
+    assert_eq!(agy_fork.kind, "forked");
+    let agy_child = agy_fork.thread.unwrap();
+    assert_eq!(agy_child.provider, Provider::Antigravity);
+    assert_eq!(agy_child.title, format!("[브랜치] {}", m.get_snapshot(&agy).unwrap().thread.title));
+
+    // Codex /compact syncs pending settings via thread/resume only when settings changed after a turn.
+    let cx_turn = m.send_turn(&cx, "hold", None, "cx-turn-1").await.unwrap().turn_id;
+    m.interrupt_turn(&cx, Some(&cx_turn), "cx-stop-1").await.unwrap();
+    until(&m, &cx, |s| s.thread.active_turn_id.is_none()).await;
+    let resumes_before = log(&f, "codex").iter().filter(|r| r["method"] == "thread/resume").count();
+    m.run_thread_command(&cx, "compact", None).await.unwrap();
+    until(&m, &cx, |s| s.thread.active_turn_id.is_none()).await;
+    assert_eq!(
+        log(&f, "codex").iter().filter(|r| r["method"] == "thread/resume").count(),
+        resumes_before,
+        "zero extra thread/resume RPCs when settings have not changed"
+    );
+    m.update_settings(
+        &cx,
+        ProviderSettings::Codex(CodexSettings {
+            model: Some("gpt-5.4".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    m.run_thread_command(&cx, "compact", None).await.unwrap();
+    until(&m, &cx, |s| s.thread.active_turn_id.is_none()).await;
+    assert_eq!(
+        log(&f, "codex").iter().filter(|r| r["method"] == "thread/resume").count(),
+        resumes_before + 1,
+        "pending settings sync before compact"
+    );
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn restarting_nocap_checkpoints_a_running_codex_turn_before_closing_its_pipe() {
+    let f = Fixture::new();
+    f.install("codex", CODEX);
+    let path = f.0.join("harness-threads.json");
+    let m = f.manager().with_persistence(path.clone());
+    let id = create(&m, &f, Provider::Codex).await;
+    m.send_turn(&id, "hold", None, "first").await.unwrap();
+    m.shutdown().await;
+    // A late write after the pipe reported transport_closed must not replace the shutdown checkpoint.
+    m.flush_persistence().await.unwrap();
+    let next = f.manager().with_persistence(path);
+    let restored = next.get_snapshot(&id).unwrap();
+    assert_eq!(restored.thread.interrupted_reason.as_deref(), Some("interrupted_by_restart"));
+    assert!(next.remote_only().take_restart_candidates().await.is_err());
+    assert_eq!(next.take_restart_candidates().await.unwrap(), vec![(id.clone(), restored.epoch.clone())]);
+    assert!(next.take_restart_candidates().await.unwrap().is_empty());
+    next.resume_restart_turn(&id, restored.epoch, "hold").await.unwrap();
+    assert!(next.get_snapshot(&id).unwrap().thread.active_turn_id.is_some());
+    let calls = log(&f, "codex");
+    assert_eq!(calls.iter().filter(|c| c["method"] == "thread/resume" && c["params"]["threadId"] == "thread-x").count(), 1);
+    assert_eq!(calls.iter().filter(|c| c["method"] == "turn/start").count(), 2);
+    next.shutdown().await;
 }

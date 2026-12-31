@@ -377,7 +377,11 @@ fn base_snapshot(id: &str, provider: Provider, shared: bool, cwd: Option<String>
         remote_shared: shared,
         api_credit_route: None,
         parent_thread_id: None,
-        interrupted_reason: None, cli_sessions: vec![],
+        interrupted_reason: None,
+        native_synced_at: None,
+        native_synced_message_count: None,
+        detached_from_native: false,
+        cli_sessions: vec![],
     };
     ThreadSnapshot {
         epoch: thread.epoch.clone(),
@@ -1799,9 +1803,17 @@ fn p2_runner_zero_injection_cli_argv_all_providers_and_modes() {
                     );
                 }
             }
-            // Prompt MUST appear after `--` separator so leading dashes can never be parsed as flags
-            let sep_idx = argv.iter().position(|a| a == "--").expect("`--` separator required");
-            assert_eq!(argv.get(sep_idx + 1).map(String::as_str), Some("Run unit tests only"));
+            // Prompt MUST either follow `--` (Codex/Claude) or immediately follow trailing `-p` (Antigravity Go flags)
+            // so leading dashes in prompts can never be parsed as CLI flags and no flags follow `-p`.
+            if provider == ProviderKind::Antigravity {
+                assert_eq!(
+                    argv.get(argv.len().saturating_sub(2)..),
+                    Some(["-p".to_owned(), "Run unit tests only".to_owned()].as_slice()),
+                );
+            } else {
+                let sep_idx = argv.iter().position(|a| a == "--").expect("`--` separator required");
+                assert_eq!(argv.get(sep_idx + 1).map(String::as_str), Some("Run unit tests only"));
+            }
 
             match (provider, mode) {
                 (ProviderKind::Codex, BotPermissionMode::ReadOnly) => {
@@ -1824,13 +1836,16 @@ fn p2_runner_zero_injection_cli_argv_all_providers_and_modes() {
                     assert!(argv.contains(&"acceptEdits".to_owned()));
                 }
                 (ProviderKind::Antigravity, BotPermissionMode::ReadOnly) => {
-                    assert!(argv.contains(&"-p".to_owned()));
-                    assert!(argv.contains(&"plan".to_owned()));
+                    assert!(argv.contains(&"stream-json".to_owned()));
+                    assert!(argv.contains(&"auto".to_owned()));
                     assert!(argv.contains(&"--sandbox".to_owned()));
+                    assert!(argv.iter().any(|a| a.contains("write_file(*)")));
                 }
                 (ProviderKind::Antigravity, BotPermissionMode::WorktreeWrite) => {
-                    assert!(argv.contains(&"-p".to_owned()));
-                    assert!(argv.contains(&"accept-edits".to_owned()));
+                    assert!(argv.contains(&"stream-json".to_owned()));
+                    assert!(argv.contains(&"auto".to_owned()));
+                    assert!(argv.contains(&"--sandbox".to_owned()));
+                    assert!(argv.iter().any(|a| a.contains("showHeadlessSessions") && !a.contains("write_file(*)")));
                 }
             }
         }

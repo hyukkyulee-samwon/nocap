@@ -569,6 +569,7 @@ fn main() {
                  nocap                       Start local server (http://127.0.0.1:4747)\n  \
                  nocap cook [--task T] [--model M] [--duration MINS] [--fallback] [--bar] [--lang ko|en] [--ko] [--refresh]\n  nocap status [--lang ko|en] [--ko]\n  \
                  nocap sessions [--active] [--provider P] [--limit N] [--json] [--lang ko|en]\n  \
+                 nocap bots create [--dry-run] [--json] < bot.json\n  \
                  nocap bots [list|templates|dry-run <id>|run <id>|runs <id> [--limit 1..50]|needs-you [--all]|respond <item_id> <action_id> [--note <text>]] [--json] [--lang ko|en|--ko]\n  \
                  nocap perks [--country CODE] [--json] [--lang ko|en]\n  nocap refresh [--lang ko|en] [--ko]\n  \
                  nocap run [--task T] [--model M] [--duration MINS] [--fallback] [--dry-run] [--lang ko|en] [--ko] [--] [prompt]\n  nocap switch [<provider>:][email|label|id] [--lang ko|en] [--ko]   List or switch local accounts\n  \
@@ -839,6 +840,8 @@ fn switch_scope(provider: ProviderKind, model: &str) -> Option<&'static str> {
     match provider {
         ProviderKind::Codex if model.contains("spark") => Some("spark"),
         ProviderKind::Claude => ["sonnet", "opus", "haiku", "fable"].into_iter().find(|tag| model.contains(tag)),
+        ProviderKind::Antigravity if model.contains("gemini") => Some("gemini"),
+        ProviderKind::Antigravity if is_antigravity_3p(&model) || model.contains("gpt") => Some("claude"),
         _ => None,
     }
 }
@@ -876,8 +879,8 @@ fn wire_login_limit_refresh(state: &Arc<AppState>) {
 fn report_login_meter(state: &AppState, provider: ProviderKind, id: &str, meter: Option<f64>, model: Option<&str>, reset: Option<DateTime<Utc>>) {
     let s = state.store.read_arc();
     let model = switch_scope(provider, model.unwrap_or(""));
-    // Antigravity's limits are independent, and the chat does not say which one it was.
-    if meter.is_none() && provider != ProviderKind::Antigravity {
+    // Antigravity's limits are independent; mark only when the active model names its pool.
+    if meter.is_none() && (provider != ProviderKind::Antigravity || model.is_some()) {
         mark_limit(&mut state.limit_marks.lock().unwrap_or_else(|e| e.into_inner()), provider, id, model, reset, Utc::now());
     }
     let Some(login) = login_account_id(provider, &s.accounts) else { return };
@@ -1059,6 +1062,7 @@ async fn run_server() {
         state.updater.set_busy_check(Arc::new(move || has_active_work(&st)));
     }
 
+    tokio::spawn(recovery::resume_after_restart(state.harness.clone()));
     let remote_supervisor = chat_api::spawn_remote_supervisor(&state);
     let bots_scheduler = bots::spawn_scheduler(Arc::clone(&state.bots));
     spawn_background_tasks(&state);
@@ -1454,6 +1458,8 @@ fn build_api_router(bots_mgr: Arc<bots::BotManager>) -> Router<Arc<AppState>> {
         .route("/sessions/{provider}/recovery", get(chat_api::get_harness_thread_recovery))
         .route("/sessions/{provider}/recover", post(chat_api::post_harness_thread_recover))
         .route("/sessions/{provider}/{id}", get(get_session_detail))
+        .route("/sessions/{provider}/{id}/swarm", get(chat_api::get_session_swarm))
+        .route("/sessions/{provider}/{id}/swarm/screenshot", get(chat_api::get_session_swarm_screenshot))
         .route("/sessions/open", post(post_open_native_app))
         .route("/sessions/send", post(post_send_session_prompt))
         .route("/sessions/stop", post(post_stop_session_run))
@@ -1466,10 +1472,15 @@ fn build_api_router(bots_mgr: Arc<bots::BotManager>) -> Router<Arc<AppState>> {
             post(chat_api::desktop_harness::attachments)
                 .layer(axum::extract::DefaultBodyLimit::max(chat_api::desktop_harness::REQUEST_LIMIT)),
         )
+        .route("/harness/preview-image", post(chat_api::preview_image).layer(axum::extract::DefaultBodyLimit::max(16384)))
         .route("/harness/attachments/{id}", get(chat_api::desktop_harness::get_attachment))
         .route("/harness/threads", get(chat_api::get_harness_threads).post(chat_api::post_harness_thread))
         .route("/harness/threads/{id}", get(chat_api::get_harness_thread_snapshot).delete(chat_api::delete_harness_thread))
         .route("/harness/git-status", get(chat_api::get_harness_git_status))
+        .route("/harness/git-diff", get(chat_api::get_harness_git_diff))
+        .route("/harness/workspaces", get(chat_api::get_harness_workspaces))
+        .route("/harness/cwd-check", get(chat_api::get_harness_cwd_check))
+        .route("/harness/pick-folder", post(chat_api::post_harness_pick_folder))
         .route("/harness/worktrees", get(chat_api::get_harness_worktrees).post(chat_api::post_harness_worktree).delete(chat_api::delete_harness_worktree))
         .route("/harness/worktrees/merge", post(chat_api::post_harness_worktree_merge))
         .route("/harness/worktrees/prune", post(chat_api::post_harness_worktrees_prune))
@@ -1484,6 +1495,7 @@ fn build_api_router(bots_mgr: Arc<bots::BotManager>) -> Router<Arc<AppState>> {
         .route("/harness/threads/{id}/recovery/dismiss", post(chat_api::post_harness_thread_recovery_dismiss))
         .route("/harness/threads/{id}/settings", patch(chat_api::patch_harness_settings))
         .route("/harness/threads/{id}/switch", post(chat_api::post_harness_switch))
+        .route("/harness/threads/{id}/detach", post(chat_api::post_harness_detach))
         .route("/harness/approvals/{approval_id}", post(chat_api::post_harness_approval))
         .route("/remote/status", get(chat_api::get_remote_status))
         .route("/remote/isolation", get(get_local_isolation))
@@ -1807,7 +1819,7 @@ fn provider_auto_start_enabled(cfg: &AutoStart5hSettings, p: ProviderKind) -> bo
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let ui_ok = match state.web_dist.as_ref() { Some(d) => tokio::fs::try_exists(d.join("index.html")).await.unwrap_or(false), None => false };
-    Json(serde_json::json!({ "ok": true, "ui_ok": ui_ok, "app": "nocap", "version": updater::CURRENT_VERSION, "commit": updater::CURRENT_COMMIT, "pid": std::process::id() }))
+    Json(serde_json::json!({ "ok": true, "ui_ok": ui_ok, "active_work": has_active_work(&state), "app": "nocap", "version": updater::CURRENT_VERSION, "commit": updater::CURRENT_COMMIT, "pid": std::process::id() }))
 }
 
 #[derive(Deserialize)] struct IsolationActionReq { provider: String }
@@ -2913,6 +2925,7 @@ async fn get_google_callback(State(state): State<Arc<AppState>>, Query(params): 
 
 #[derive(Deserialize, Default)] struct SessionsQuery { limit: Option<usize>, include_agents: Option<bool> }
 #[derive(Deserialize, Default)] struct SessionsSearchQuery {
+    #[serde(default)] scope: sessions::SessionSearchScope,
     #[serde(default)] q: String,
     #[serde(default)] provider: Option<String>,
     #[serde(default)] limit: Option<usize>,
@@ -2922,9 +2935,14 @@ async fn get_google_callback(State(state): State<Arc<AppState>>, Query(params): 
 #[derive(Deserialize)] struct PrefsPatchReq { menu_bar_mode: Option<String>, sync_interval_mins: Option<u32>, auto_failover_codex: Option<bool>, auto_failover: Option<AutoFailoverPatch> }
 #[derive(Deserialize, Default)] struct AnalyticsQuery { range: Option<String>, format: Option<String> }
 
-async fn get_sessions(Query(q): Query<SessionsQuery>) -> impl IntoResponse {
+async fn get_sessions(State(state): State<Arc<AppState>>, Query(q): Query<SessionsQuery>) -> impl IntoResponse {
     let (limit, inc) = (q.limit.unwrap_or(120).clamp(1, 200), q.include_agents.unwrap_or(false));
-    Json(tokio::task::spawn_blocking(move || sessions::list_unified_sessions_with_options(limit, inc)).await.unwrap_or_default())
+    let list = tokio::task::spawn_blocking(move || sessions::list_unified_sessions_with_options(limit, inc)).await.unwrap_or_default();
+    let observed = chat_api::observed_from_summaries(&list);
+    if !observed.is_empty() {
+        state.harness.reconcile_external_sessions(&observed).await;
+    }
+    Json(list)
 }
 async fn get_sessions_search(State(state): State<Arc<AppState>>, Query(q): Query<SessionsSearchQuery>) -> impl IntoResponse {
     let provider = q.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()).and_then(|s| match s.to_ascii_lowercase().as_str() {
@@ -2934,6 +2952,7 @@ async fn get_sessions_search(State(state): State<Arc<AppState>>, Query(q): Query
         _ => None,
     });
     let req = chat_protocol::RemoteSessionSearchQuery {
+        scope: q.scope,
         q: q.q,
         provider,
         limit: Some(q.limit.unwrap_or(40).clamp(1, 50)),
@@ -7469,6 +7488,54 @@ mod account_switch_tests {
         s.auto_failover.enabled = false;
         s.accounts[1].last_synced_at = None;
         assert_eq!(left(&s, Some("fable"), at), Some(40.), "manual mode only knows readings");
+    }
+
+    #[test]
+    fn antigravity_3p_and_gemini_switch_scopes_mark_independent_pools() {
+        for (raw, expected) in [
+            ("gemini-4-neon-high", Some("gemini")),
+            ("Gemini 4 Carbon (High)", Some("gemini")),
+            ("claude-opus-5-5-high", Some("claude")),
+            ("claude-sonnet-4-6", Some("claude")),
+            ("haiku-4", Some("claude")),
+            ("fable-5", Some("claude")),
+            ("gpt-oss-120b-medium", Some("claude")),
+            ("GPT-5", Some("claude")),
+            ("agy-3p-pool", Some("claude")),
+            ("", None),
+            ("mystery-v1", None),
+        ] {
+            assert_eq!(switch_scope(ProviderKind::Antigravity, raw), expected, "{raw}");
+        }
+
+        let (p, at) = (ProviderKind::Antigravity, Utc::now());
+        let second = chrono::Duration::seconds(1);
+        let mut s = switching_store(p, 5, 80.0);
+        for acc in &mut s.accounts {
+            acc.last_synced_at = Some(at - second);
+            acc.windows = vec![
+                qwin("agy-0-gemini-session", "Gemini Session (5h)", Some(18_000), 85.0, None),
+                qwin("agy-0-gemini-weekly", "Gemini Weekly (7d)", Some(604_800), 80.0, None),
+                qwin("agy-1-3p-session", "Claude (3P) Session (5h)", Some(18_000), 90.0, None),
+                qwin("agy-1-3p-weekly", "Claude (3P) Weekly (7d)", Some(604_800), 75.0, None),
+            ];
+        }
+        let mut marks = vec![];
+        mark_limit(&mut marks, p, "active", switch_scope(p, "claude-opus-5-5-high"), None, at);
+        let marked = with_marks(Arc::new(s.clone()), &marks, at);
+        assert_eq!(model_limit(&marked, "active", at, Some("claude")).map(|m| (m.percent, m.window.id.as_str())), Some((0, "cli-claude")));
+        assert!(model_limit(&marked, "active", at, Some("gemini")).is_none());
+
+        let dash = advisor::build_dashboard_at(&marked, NewsSnapshot::default(), "en", at);
+        let cur = dash.accounts.iter().find(|a| a.id == "active").unwrap();
+        let mut rule = BackupRule::new(5, 0);
+        rule.model = Some("claude");
+        assert_eq!(select_failover_backup(rule, &dash.accounts, cur, &dash.protected_capacity, at).map(|a| a.id.as_str()), Some("spare"));
+
+        // A later sync showing remaining 3P quota clears the temporary CLI mark.
+        s.accounts[0].last_synced_at = Some(at + second);
+        let cleared = with_marks(Arc::new(s), &marks, at + second);
+        assert!(model_limit(&cleared, "active", at + second, Some("claude")).is_none());
     }
 
     #[tokio::test]

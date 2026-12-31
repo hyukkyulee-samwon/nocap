@@ -235,6 +235,43 @@ class DraftStoreTest {
         }
     }
 
+    @Test fun writerForkTransfersRefusedDraftAndAttachmentsOnce() {
+        val store = open()
+        val parent = store["a"]
+        val photo = attachment("photo")
+        val message = turn("수정해줘", photo)
+        parent.send(message)
+        parent.moveToFork(store["b"])
+        assertEquals("", store["b"].text)
+        parent.refused("already has an active writer", emptyList(), "retry")
+        assertTrue(parent.canFork)
+        parent.moveToFork(store["b"])
+        parent.moveToFork(store["b"])
+        store.stop()
+        val next = open()
+        assertEquals("", next["a"].text)
+        assertTrue(next["a"].attachments.isEmpty())
+        assertEquals("수정해줘", next["b"].text)
+        assertEquals(listOf(photo), next["b"].attachments)
+        assertNull(next["b"].sent)
+    }
+
+    @Test fun forkDoesNotResendOrStealAnUnconfirmedQueueAttempt() {
+        val store = open()
+        val parent = store["preview:codex:1"]
+        parent.text = "verify first"
+        parent.beginQueue(parent.text) { "cmd" }
+        assertFalse(parent.canFork)
+        parent.endQueue(unconfirmed = true)
+        parent.moveToFork(store["b"])
+        assertEquals("", store["b"].text)
+        assertEquals("cmd", parent.unconfirmedQueue?.commandId)
+        parent.reviewQueue(parent.unconfirmedQueue!!, parent, restore = true)
+        parent.moveToFork(store["b"])
+        assertEquals("verify first", store["b"].text)
+        assertNull(store["b"].sent)
+    }
+
     @Test fun takingOverMovesOnlyPreviewTextAndKeepsExistingDraftFirst() {
         val store = open()
         val preview = "preview:codex:1"

@@ -193,7 +193,14 @@ SWIFT
 }
 
 if [ "${NOCAP_SKIP_QUIT:-0}" != "1" ] && [ "${NOCAP_SKIP_APPLICATIONS_SYNC:-0}" != "1" ]; then
-  osascript -e 'if application id "local.nocap.app" is running then tell application id "local.nocap.app" to quit' 2>/dev/null || true
+  # Never interrupt a live turn to install a build. Older servers lack this signal,
+  # so leave them running as well and let the next launch pick up the new binary.
+  if [[ "$(curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:4747/api/health 2>/dev/null \
+      | plutil -extract active_work raw -o - - 2>/dev/null || true)" == "false" ]]; then
+    osascript -e 'if application id "local.nocap.app" is running then tell application id "local.nocap.app" to quit' 2>/dev/null || true
+  else
+    echo "Keeping the current process running. The new binary will load on next launch."
+  fi
 fi
 install_bundle "$STAGED_APP" "$APP"
 

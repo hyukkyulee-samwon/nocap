@@ -56,9 +56,16 @@ function factsOf(item: ChatItem) {
   return facts;
 }
 
-const TapeCell = memo(function TapeCell({ id, phase, label, active, cell, onSelect }: { id: string; phase: string; label: string; active: boolean; cell: string; onSelect: (id: string) => void }) {
+const TapeCell = memo(function TapeCell({ id, phase, label, active, compact, cell, onSelect }: { id: string; phase: string; label: string; active: boolean; compact?: boolean; cell: string; onSelect: (id: string) => void }) {
+  const tone = compact
+    ? active
+      ? ' border-[var(--ink)] bg-[var(--ink)] text-[var(--surface)]'
+      : ' border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:border-[var(--ink-muted)]'
+    : active
+      ? ' border-[color-mix(in_srgb,var(--chat-accent)_32%,var(--border))] bg-[var(--chat-accent-soft)] font-semibold text-[var(--chat-accent-ink)]'
+      : ' border-transparent bg-transparent text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]';
   return <button type="button" title={label} aria-label={label} aria-current={active ? 'step' : undefined}
-    className={cell + (active ? ' border-[var(--ink)] bg-[var(--ink)] text-[var(--surface)]' : ' border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)]')}
+    className={cell + tone}
     onClick={() => onSelect(id)}>{phase}</button>;
 });
 
@@ -119,28 +126,36 @@ export default memo(function PunchedTapeStrip({ items, approvals = [], status, p
   if (!events.length && !approvals.length) return null;
   const summary = ko ? `${events.length}단계` + (fileCount ? ` · 파일 ${fileCount}개` : '')
     : `${events.length} STEP${events.length === 1 ? '' : 'S'}` + (fileCount ? ` · ${fileCount} FILE${fileCount === 1 ? '' : 'S'}` : '');
-  const cell = 'shrink-0 cursor-pointer rounded-[3px] border font-semibold tracking-[0.04em] hover:border-[var(--ink-muted)] focus-visible:outline-1 focus-visible:-outline-offset-2 ' +
-    (compact ? 'px-1 py-0.5 text-[9px]' : 'px-2 py-0.5 text-[10px]');
+  const summaryLabel = ko ? summary : summary.toLowerCase();
+  const cell = compact
+    ? 'shrink-0 cursor-pointer rounded-[3px] border px-1 py-0.5 text-[9px] font-semibold tracking-[0.04em] focus-visible:outline-1 focus-visible:-outline-offset-2'
+    : 'shrink-0 cursor-pointer rounded-[4px] border px-1.5 py-0.5 text-[9.5px] font-medium tracking-[0.02em] transition-colors focus-visible:outline-1 focus-visible:-outline-offset-2';
+  const approveCell = compact
+    ? cell + ' inline-flex items-center gap-1 border-[var(--signal)] bg-[var(--surface)] text-[var(--ink)] hover:border-[var(--ink-muted)]'
+    : 'shrink-0 cursor-pointer inline-flex items-center gap-1 rounded-[4px] border border-[var(--signal)] bg-[color-mix(in_srgb,var(--signal)_10%,var(--surface))] px-2 py-0.5 font-mono text-[10px] font-semibold tracking-[0.03em] text-[var(--ink)] transition-colors hover:bg-[color-mix(in_srgb,var(--signal)_18%,var(--surface))] focus-visible:outline-1 focus-visible:-outline-offset-2';
   return <div role="group" aria-label={`${ko ? '실행 테이프' : 'Execution tape'} · ${summary}`}
-    className={'@container flex min-w-0 shrink-0 items-center gap-2 bg-[var(--surface-subtle)] font-mono ' + (compact ? 'rounded-[5px] px-1' : 'border-b border-[var(--border)] px-3')}>
-    {!compact && <span className="hidden shrink-0 text-[10px] tabular-nums text-[var(--ink-muted)] @[390px]:inline">{summary}</span>}
+    className={'@container flex min-w-0 shrink-0 items-center ' + (compact ? 'gap-2 rounded-[5px] bg-[var(--surface-subtle)] px-1 font-mono' : 'gap-2.5 border-b border-[var(--border)]/60 bg-[var(--chat-canvas)] px-4 py-0.5')}>
+    {!compact && <>
+      <span className="hidden shrink-0 text-[10.5px] font-medium tabular-nums text-[var(--ink-muted)] @[390px]:inline">{summaryLabel}</span>
+      {events.length > 0 && <span aria-hidden="true" className="hidden h-2.5 w-px shrink-0 bg-[var(--border)]/70 @[390px]:inline"/>}
+    </>}
     <div className="relative min-w-0 flex-1">
-      <div aria-hidden="true" style={perforations} className="absolute inset-x-0 top-0 h-[5px]"/>
-      <div ref={rail} onScroll={earlier} className="flex gap-1 overflow-x-auto overscroll-x-contain py-1.5 [scrollbar-width:thin]">
+      {compact && <div aria-hidden="true" style={perforations} className="absolute inset-x-0 top-0 h-[5px]"/>}
+      <div ref={rail} onScroll={earlier} className={'flex overflow-x-auto overscroll-x-contain ' + (compact ? 'gap-1 py-1.5 [scrollbar-width:thin]' : 'items-center gap-0.5 py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden')}>
         {events.slice(start).map((item, i) => {
           const { id } = item, phase = factsOf(item).phase!, title = presentationMode ? undefined : item.title || item.tool_name;
           const active = status === 'running' && id === items.at(-1)?.id;
           const name = ko ? phaseKo[phase] : phase;
           const label = `${start + i + 1} · ${name}` + (title ? ' · ' + title : '');
-          return <TapeCell key={id} id={id} phase={name} label={label} active={active} cell={cell} onSelect={onSelectItem}/>;
+          return <TapeCell key={id} id={id} phase={name} label={label} active={active} compact={compact} cell={cell} onSelect={onSelectItem}/>;
         })}
       </div>
-      <div aria-hidden="true" style={perforations} className="absolute inset-x-0 bottom-0 h-[5px]"/>
+      {compact && <div aria-hidden="true" style={perforations} className="absolute inset-x-0 bottom-0 h-[5px]"/>}
     </div>
-    {approvals.length > 0 && <div className="flex max-w-[55%] gap-1 overflow-x-auto">
+    {approvals.length > 0 && <div className="flex max-w-[55%] shrink-0 gap-1 overflow-x-auto">
       {approvals.map((a, i) => <button key={a.approval_id} type="button" onClick={() => onSelectItem(a.approval_id)}
         title={presentationMode ? undefined : approvalTitle(a, ko)} aria-label={`${ko ? '승인' : 'Approval'} ${i + 1}`}
-        className={cell + ' inline-flex items-center gap-1 border-[var(--signal)] text-[var(--ink)]'}>
+        className={approveCell}>
         <span aria-hidden="true" className="text-[var(--signal,#ef641f)]">◆</span>{ko ? '승인' : 'APPROVE'}
       </button>)}
     </div>}

@@ -609,7 +609,7 @@ mod dec25 {
             ProviderKind::Antigravity => ".gemini/antigravity/brain/s/.system_generated/logs/transcript.jsonl",
         }, jsonl(rows));
         fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
-        let options = sessions::SessionSearchOptions { provider: Some(provider), limit: 5, include_background: true, visible: &|_| true };
+        let options = sessions::SessionSearchOptions { scope: sessions::SessionSearchScope::All, provider: Some(provider), limit: 5, include_background: true, visible: &|_| true };
         sessions::search_fixture_sessions(&t.0, "Review changes", options).pop().expect("session found").summary
     }
     fn state(s: &sessions::SessionSummary) -> (&str, bool, Option<&str>) { (&s.status, s.turn_completed, s.live_activity.as_deref()) }

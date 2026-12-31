@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   Check,
   Copy,
   FileDiff,
@@ -10,8 +11,10 @@ import {
   RefreshCw,
   ShieldCheck,
   Terminal,
+  Wrench,
 } from 'lucide-react';
 import type { Lang } from '../../i18n';
+import type { ProviderKind } from '../../types';
 import { formatShortDate, maskIdentity, providerMeta, RelativeTime } from '../../utils';
 import { botOutcomeLabel, BOTS_TEXT, botsTr, botTriggerLabel } from '../../botsI18n';
 import { HardwareLed, SegmentedControl, ToneChip, type Tone } from '../InstrumentPrimitives';
@@ -27,6 +30,47 @@ import {
 } from './botsTypes';
 import { UnifiedDiffView } from './NeedsYouInbox';
 
+export interface BotRunFixHandoff {
+  cwd: string;
+  prompt: string;
+  provider?: ProviderKind;
+  isolate: boolean;
+}
+
+export function buildBotRunFixPrompt(botName: string, output: string, lang: Lang): string {
+  const MAX_REPORT_CHARS = 24_000;
+  const trimmed = output.trim();
+  const clipped =
+    trimmed.length > MAX_REPORT_CHARS
+      ? `${trimmed.slice(0, MAX_REPORT_CHARS)}\n\n[…truncated]`
+      : trimmed;
+  return lang === 'ko'
+    ? `아래 [${botName}] 실행 결과에서 발견된 문제를 실제 코드에서 재확인하고 안전하게 수정한 뒤 관련 테스트·빌드를 검증해 주세요.\n\n---\n${clipped}`
+    : `Review the findings from [${botName}] below against the actual code, implement safe fixes, and verify relevant tests/builds.\n\n---\n${clipped}`;
+}
+
+export function formatBotRunCostBadge(
+  estCostUsd: number,
+  usesApiCredit: boolean,
+  lang: Lang,
+): { label: string; title: string } {
+  const amount = estCostUsd.toFixed(3);
+  if (usesApiCredit) {
+    return lang === 'ko'
+      ? { label: `크레딧 $${amount}`, title: '월간 API 크레딧 추정 소진액' }
+      : { label: `Credit $${amount}`, title: 'Estimated monthly API credit used' };
+  }
+  return lang === 'ko'
+    ? {
+        label: `API 환산 ~$${amount}`,
+        title: '구독 쿼터로 실행됨 (실제 추가 과금 $0) · 같은 분량을 종량제 API로 실행했을 때의 환산 참고치',
+      }
+    : {
+        label: `API equiv. ~$${amount}`,
+        title: 'Ran on subscription quota ($0 extra charge) · Pay-as-you-go API equivalent reference',
+      };
+}
+
 export interface BotRunsDrawerProps {
   bot: BotView | null;
   botIndex?: number;
@@ -35,6 +79,7 @@ export interface BotRunsDrawerProps {
   presentationMode: boolean;
   onClose: () => void;
   onOpenNeedsYouItem?: (needsYouId: string) => void;
+  onFixInSessions?: (handoff: BotRunFixHandoff) => void;
   onToast?: (msg: string) => void;
 }
 
@@ -76,6 +121,7 @@ export function BotRunsDrawer({
   presentationMode,
   onClose,
   onOpenNeedsYouItem,
+  onFixInSessions,
   onToast,
 }: BotRunsDrawerProps) {
   const txt = BOTS_TEXT[lang];
@@ -141,6 +187,7 @@ export function BotRunsDrawer({
 
   const selected = runs.find(r => r.id === selectedId) ?? runs[0] ?? null;
   const displayBotName = maskBotName(bot.spec.name, botIndex, presentationMode);
+  const usesApiCredit = bot.spec.gate.trigger.kind === 'expiring_api_credit';
 
   const handleCopy = async (text: string) => {
     try {
@@ -282,9 +329,14 @@ export function BotRunsDrawer({
                           : txt.runsVaultClean}
                       </span>
                     </ToneChip>
-                    {selected.est_cost_usd != null && (
-                      <ToneChip tone="muted">${selected.est_cost_usd.toFixed(3)}</ToneChip>
-                    )}
+                    {selected.est_cost_usd != null && (() => {
+                      const costBadge = formatBotRunCostBadge(selected.est_cost_usd, usesApiCredit, lang);
+                      return (
+                        <span title={costBadge.title}>
+                          <ToneChip tone="muted">{costBadge.label}</ToneChip>
+                        </span>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -358,20 +410,46 @@ export function BotRunsDrawer({
                   />
 
                   {!privacy && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void handleCopy(
-                          paneTab === 'diff'
-                            ? selected.diff_redacted ?? ''
-                            : selected.output_redacted ?? '',
-                        )
-                      }
-                      className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11px] font-semibold"
-                    >
-                      {copied ? <Check className="h-3 w-3 text-[var(--ok-ink)]" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
-                      <span>{copied ? txt.btnCopied : txt.btnCopy}</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {!presentationMode && onFixInSessions && Boolean(selected.output_redacted?.trim()) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const prompt = buildBotRunFixPrompt(
+                              bot.spec.name,
+                              selected.output_redacted,
+                              lang,
+                            );
+                            onClose();
+                            onFixInSessions({
+                              cwd: bot.spec.cwd,
+                              prompt,
+                              provider: selected.provider ?? bot.spec.provider ?? undefined,
+                              isolate: true,
+                            });
+                          }}
+                          className="te-key-signal inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1 text-[11px] font-bold"
+                        >
+                          <Wrench className="h-3 w-3 shrink-0" aria-hidden />
+                          <span>{t('세션에서 에이전트로 수정', 'Fix with Agent in Sessions')}</span>
+                          <ArrowUpRight className="h-3 w-3 shrink-0" aria-hidden />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopy(
+                            paneTab === 'diff'
+                              ? selected.diff_redacted ?? ''
+                              : selected.output_redacted ?? '',
+                          )
+                        }
+                        className="te-key inline-flex cursor-pointer items-center gap-1 rounded-[5px] px-2.5 py-1 text-[11px] font-semibold"
+                      >
+                        {copied ? <Check className="h-3 w-3 text-[var(--ok-ink)]" aria-hidden /> : <Copy className="h-3 w-3" aria-hidden />}
+                        <span>{copied ? txt.btnCopied : txt.btnCopy}</span>
+                      </button>
+                    </div>
                   )}
                 </div>
 

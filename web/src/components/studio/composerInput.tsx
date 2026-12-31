@@ -1,5 +1,24 @@
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore, type RefObject } from 'react';
 import { isMac } from '../../shortcuts';
+
+/** A drawer can reflow the same draft without firing an input event. */
+export function useComposerHeight(field: RefObject<HTMLTextAreaElement | null>, draft: string, limit: number, visible = true) {
+  useLayoutEffect(() => {
+    const el = field.current;
+    if (!el || !visible) return;
+    const fit = () => {
+      el.style.height = 'auto';
+      el.style.height = Math.min(limit, el.scrollHeight) + 'px';
+    };
+    fit();
+    let width = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth !== width) { width = el.clientWidth; fit(); }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [field, draft, limit, visible]);
+}
 
 export type ComposerSendKey = 'enter' | 'mod_enter';
 

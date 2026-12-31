@@ -138,8 +138,8 @@ data class SessionUi(
     val homeVisible: Boolean = true,
     val newChatDraft: NewChatDraft? = null,
 ) {
-    internal fun visibleThreadId(foreground: Boolean, selected: String?): String? =
-        selected?.takeIf { foreground && !openPairing && needsLiveSelection && it.isNotEmpty() }
+    internal fun visibleThreadId(foreground: Boolean, selected: String?, focused: Boolean = true): String? =
+        selected?.takeIf { foreground && focused && !openPairing && needsLiveSelection && it.isNotEmpty() }
 
     internal val desiredWatch: MacSessionWatch?
         get() = when {
@@ -336,6 +336,13 @@ internal fun HarnessThreadSummary.branchMessage(id: String, allowApprovals: Bool
         settings = SettingsRules.forApprovalScope(settings.withoutApiCredits(), allowApprovals),
         initialPrompt = question, continueFrom = ContinueFrom(provider, threadId))
 
+internal fun RemoteRecentSession.writerBranch(id: String, allowApprovals: Boolean): WsClientMsg.CreateThread {
+    require(providerKind == Provider.Codex)
+    return WsClientMsg.CreateThread(id, Provider.Codex, cwd,
+        settings = SettingsRules.forApprovalScope(Provider.Codex.defaultSettings(), allowApprovals),
+        continueFrom = ContinueFrom(Provider.Codex, this.id))
+}
+
 /** The live thread already running [recent], if any: reopening it would be refused as `thread_already_open`. */
 internal fun List<HarnessThreadSummary>.liveThreadFor(recent: RemoteRecentSession): HarnessThreadSummary? {
     val provider = recent.providerKind ?: return null
@@ -368,6 +375,7 @@ data class SessionSearchUiState(
     val scopedHits: List<RemoteSessionSearchHit> = emptyList(),
     val scopedLoading: Boolean = false,
     val scopedError: String? = null,
+    val field: SearchFieldScope = SearchFieldScope.All,
 ) {
     // A legacy provider-only result must never become an unfiltered result.
     constructor(
@@ -640,8 +648,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private val createNavigation = CreateNavigation()
+    private var writerDraftKey: String? = null
     private var readPositions: SharedPreferences? = null
     private var foreground = false
+    private var windowFocused = false
 
     init {
         // Before anything below restores from the saved state. This only decides what is on screen; drafts are kept.
@@ -722,6 +732,18 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private var quotasFetchJob: Job? = null
     private var quotasAutoRefreshJob: Job? = null
 
+    private val searchPrefs = application.getSharedPreferences("nocap_session_list", Context.MODE_PRIVATE)
+    internal var searchField by mutableStateOf(SearchFieldScope.restore(searchPrefs.getString("scope", null)))
+        private set
+
+    internal fun chooseSearchField(field: SearchFieldScope) {
+        if (field == searchField) return
+        sessionSearch.reset()
+        switcherSearch.reset()
+        searchField = field
+        searchPrefs.edit().putString("scope", field.wire).apply()
+    }
+
     private val sessionSearch = SessionSearch()
     val sessionSearchUi = sessionSearch.ui
     private val switcherSearch = SessionSearch()
@@ -737,6 +759,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     // retain its result for the originating form across navigation and rotation.
     private val commands = mutableStateMapOf<String, TrackedCommand>()
     private val drafts = nocapApp.drafts
+    private val followUps = mutableStateMapOf<String, NextTurnRequest>()
+    internal var decliningFor by mutableStateOf<String?>(null)
+        private set
     private val uploadJobs = HashMap<String, Job>()
     /** Set by a new pairing, which may be with another Mac: drafts for chats it does not list are dropped. */
     private var draftsFromOldPairing = false
@@ -888,10 +913,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     if (message is WsClientMsg.CreateThread && navigate) {
                         if (ack.ok && ack.threadId != null) {
                             pendingResumeSession = null
+                            writerDraftKey?.let { key -> drafts.all[key]?.moveToFork(drafts[ack.threadId]) }
                             selectThread(ack.threadId)
                             return@collect
                         }
-                        // Codex Desktop or another CLI owns the thread's writer lock: fall back to live transcript + queue mode.
+                        // Codex Desktop or another CLI owns the thread's writer lock: fall back to a read-only preview with a fork action.
                         if (message.provider == Provider.Codex && message.resumeId != null && isCodexActiveWriterError(ack.error)) {
                             val matched = pendingResumeSession?.takeIf {
                                 it.providerKind == Provider.Codex && (it.resumeId == message.resumeId || it.id == message.resumeId)
@@ -943,6 +969,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     return@collect
                 }
                 settleSentTurns(next)
+                advanceFollowUps(next)
                 // Land on a chat once per connection: the one the user left, else the first. After that the
                 // selection is the user's, so the start screen stays reachable while chats exist.
                 val hello = connected && (prior.connection.status != "connected" || prior.epoch != next.epoch)
@@ -1100,6 +1127,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     internal fun leaveCreate() {
+        writerDraftKey = null
         createNavigation.commandId = null
         saved.remove<String>(KEY_CREATE)
     }
@@ -1215,6 +1243,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun clearPairingUi() {
+        followUps.clear()
+        decliningFor = null
         tapes.clear()
         sessionTapes.clear()
         rememberedSearchSessions.clear()
@@ -1292,7 +1322,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             }
             val query = SearchQueryRules.normalized(rawQuery)
             val current = state.value
-            val sameQuery = query == current.query
+            val field = searchField
+            val sameQuery = query == current.query && current.field == field
             val sameScope = providerFilter == current.scopedProvider
             val now = System.currentTimeMillis()
             val stale = sameQuery && !current.loading && !current.scopedLoading &&
@@ -1307,14 +1338,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     scopedLoading = providerFilter != null, scopedError = null,
                 )
                 if (providerFilter != null) {
-                    scopedJob = viewModelScope.launch { fetch(query, providerFilter, epoch) }
+                    scopedJob = viewModelScope.launch { fetch(query, providerFilter, epoch, field) }
                 }
                 return
             }
 
             queryJob?.cancel()
             state.value = SessionSearchUiState(
-                query = query, loading = true,
+                query = query, field = field, loading = true,
                 allHits = if (sameQuery) current.allHits else emptyList(),
                 truncated = sameQuery && current.truncated,
                 scopedProvider = providerFilter, scopedLoading = providerFilter != null,
@@ -1324,18 +1355,18 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 if (!immediate && !stale) delay(220)
                 // A tap during the debounce may already have started a different scoped request.
                 if (providerFilter != null && state.value.scopedProvider == providerFilter && scopedJob == null) {
-                    scopedJob = launch { fetch(query, providerFilter, epoch) }
+                    scopedJob = launch { fetch(query, providerFilter, epoch, field) }
                 }
-                fetch(query, null, epoch)
+                fetch(query, null, epoch, field)
             }
         }
 
-        private suspend fun CoroutineScope.fetch(query: String, provider: Provider?, epoch: String?) {
+        private suspend fun CoroutineScope.fetch(query: String, provider: Provider?, epoch: String?, field: SearchFieldScope) {
             val paired = restPairing() ?: return
             val reply = try {
                 withContext(Dispatchers.IO) {
                     WireJson.decodeFromString<SessionSearchEnvelope>(
-                        NativeCore.nativeSearchSessions(paired.endpoint, paired.bearerToken, query, provider?.wireName.orEmpty(), "50")
+                        NativeCore.nativeSearchSessions(paired.endpoint, paired.bearerToken, query, provider?.wireName.orEmpty(), "50", field.wire)
                     )
                 }
             } catch (cancel: CancellationException) {
@@ -1345,8 +1376,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             } catch (_: Exception) {
                 SessionSearchEnvelope()
             }
-            if (!isActive) return
-            val search = reply.search?.takeIf { reply.ok }
+            if (!isActive || field != searchField || state.value.query != query) return
+            val search = reply.search?.takeIf { reply.ok }?.let { result ->
+                // Older Macs may ignore the scope parameter.
+                result.copy(hits = result.hits.filter { field.accepts(it.matchRole) })
+            }
             val error = if (search != null) null else reply.error?.takeIf(String::isNotBlank) ?: text(R.string.vm_state_unreadable)
             if (search != null && provider == null) {
                 fetchedEpoch = epoch
@@ -1564,9 +1598,17 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         return reconnected
     }
 
+    // Split-screen activities can stay started while the other app receives input.
+    // Keep the stream alive, but do not mute its completion notifications.
+    fun setWindowFocused(focused: Boolean) {
+        if (windowFocused == focused) return
+        windowFocused = focused
+        if (foreground) syncActiveForegroundThread()
+    }
+
     private fun syncActiveForegroundThread(ui: MobileUiState = state.value) {
         if (!foreground && runtime.appForeground) return // Another nocap screen is in front and reports its own chat.
-        val openId = session.value.visibleThreadId(foreground, ui.selectedThreadId)
+        val openId = session.value.visibleThreadId(foreground, ui.selectedThreadId, windowFocused)
         val epoch = openId?.let { id ->
             ui.threads.find { it.threadId == id }?.epoch ?: ui.activeSnapshot?.takeIf { it.thread.threadId == id }?.epoch
         }
@@ -1609,6 +1651,17 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             activeOwner = null
         }
         commands[owner] = result
+        // This decision has its own command owner. Closing the general approval sheet,
+        // or an unrelated approval's ACK, must not release a reserved message.
+        if (owner == "followUp") {
+            val id = decliningFor
+            decliningFor = null
+            commands.remove(owner)
+            if (id != null && result.ack?.ok != true) {
+                followUps.remove(id)
+                report(text(R.string.follow_up_changed))
+            }
+        }
         if (owner == CREATE && result.ack?.ok == true) resumeTarget = null
     }
 
@@ -1706,7 +1759,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         dismissedProblem = null
         commands[owner] = tracked
         activeOwner = owner
-        if (owner == CREATE) createNavigation.commandId = id
+        if (owner == CREATE) {
+            writerDraftKey = null
+            createNavigation.commandId = id
+        }
         ackTimeout = viewModelScope.launch {
             delay(60_000)
             if (commands[owner]?.id == id && activeOwner == owner) {
@@ -1723,8 +1779,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         attemptId: String? = null,
     ): String? {
         if (commandPending) return null
+        if (createWorktree && cwd.isNullOrBlank()) {
+            report(text(R.string.error_cwd_required))
+            return null
+        }
         val sent = submit(CREATE, pendingCreate(attemptId, saved[KEY_CREATE])) {
-            WsClientMsg.CreateThread(it, provider, cwd, createWorktree = createWorktree && !cwd.isNullOrBlank(),
+            WsClientMsg.CreateThread(it, provider, cwd, createWorktree = createWorktree,
                 settings = settings, initialPrompt = initialPrompt)
         }
         val attempt = commands.getValue(CREATE)
@@ -1739,7 +1799,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      * Opens a Mac session directly in the same conversation (`resumeInCli`) whenever
      * `cliResumable` is true (never splitting into a `continue_from` copy!).
      * Active Codex sessions running on the Mac hold an exclusive writer lock, so open them
-     * immediately in live-watch + queue mode instead of failing on `thread/resume`.
+     * immediately in a preview with a fork action instead of failing on `thread/resume`.
      */
     fun resumeSession(recent: RemoteRecentSession): Boolean {
         if (recent.providerKind == null) return false
@@ -1944,6 +2004,22 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             )
         }
         applyDesiredWatch()
+    }
+
+    // Only a confirmed create that still owns navigation may take the unsent draft.
+    internal fun forkLocked(parent: HarnessThreadSummary): Boolean {
+        if (parent.provider != Provider.Codex || parent.threadId != state.value.selectedThreadId) return false
+        if (!drafts[parent.threadId].canFork || !forkThread(parent)) return false
+        writerDraftKey = parent.threadId
+        return true
+    }
+
+    internal fun forkLocked(source: RemoteRecentSession): Boolean {
+        if (source.providerKind != Provider.Codex || session.value.previewSource?.rowKey != source.rowKey ||
+            !session.value.previewActiveWriter || !queueDraft(source).canFork) return false
+        if (!submit(CREATE) { source.writerBranch(it, session.value.effectiveAllowApprovals(state.value)) }) return false
+        writerDraftKey = queueKey(source)
+        return true
     }
 
     internal fun forkThread(parent: HarnessThreadSummary) = submit(CREATE) {
@@ -2338,9 +2414,75 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         return if (reply.ok) cachedAttachment(attachmentId) else null
     }
 
+    internal fun followUpFor(threadId: String) = followUps[threadId]
+
+    internal fun cancelFollowUp(threadId: String) {
+        followUps.remove(threadId)
+    }
+
+    internal fun reserveFollowUp(request: NextTurnRequest, decline: Boolean) {
+        val ui = state.value
+        val id = request.source.threadId
+        val live = ui.findLiveThread(id)
+        val snapshot = SentTurnRules.currentSnapshot(ui, id)
+        val pairing = session.value
+        val approvals = request.approvals
+        if (commandPending || followUps.containsKey(id) || ui.connection.status != "connected" ||
+            !pairing.effectiveAllowWrite(ui) || !request.unchanged(drafts[id]) ||
+            !RibbonPermissions(pairing.effectiveAllowApprovals(ui), request.source.settings).allowsNextTurn ||
+            !request.matches(live, ui.activeSnapshot?.takeIf { it.thread.threadId == id }?.pendingApprovals.orEmpty()) ||
+            (approvals.isNotEmpty() && (snapshot == null || !approvalNavigation.upToDate(ui, id)))) {
+            report(text(R.string.follow_up_changed))
+            return
+        }
+        if (decline) {
+            val approval = approvals.singleOrNull()
+            val decision = request.decline
+            if (approval == null || decision == null || !approvalNavigation.canResolve(ui, approval) ||
+                !pairing.effectiveAllowApprovals(ui)) {
+                report(text(R.string.follow_up_changed))
+                return
+            }
+            if (!submit("followUp", prior = null) {
+                    WsClientMsg.ResolveApproval(it, approval.approvalId, ApprovalResolution(decision, revision = approval.revision))
+                }) return
+            decliningFor = id
+        }
+        followUps[id] = request
+        drafts.save()
+    }
+
+    /** Only release once. Failed sends and interrupted connections leave a draft, never a retry loop. */
+    private fun advanceFollowUps(ui: MobileUiState) {
+        if (followUps.isEmpty()) return
+        val pairing = session.value
+        for ((id, request) in followUps.toMap()) {
+            val current = ui.findLiveThread(id)
+            val step = request.step(current)
+            if (ui.connection.status != "connected" || !pairing.effectiveAllowWrite(ui) ||
+                !RibbonPermissions(pairing.effectiveAllowApprovals(ui), request.source.settings).allowsNextTurn ||
+                step == FollowUpStep.KeepDraft || !request.unchanged(drafts[id])) {
+                followUps.remove(id)
+                report(text(R.string.follow_up_saved))
+                continue
+            }
+            if (step != FollowUpStep.Send || decliningFor == id || commandPending || runtime.screens.commandPending) continue
+            followUps.remove(id)
+            if (sendTurn(id, ComposerRules.promptForSend(request.text), request.settings)) {
+                draftSent(id, request.text, emptyList())
+            } else report(text(R.string.follow_up_saved))
+        }
+    }
+
     fun steerTurn(threadId: String, expectedTurnId: String, prompt: String): Boolean {
         val currentState = state.value
-        val thread = currentState.threads.find { it.threadId == threadId } ?: return false
+        val thread = currentState.findLiveThread(threadId) ?: return false
+        if (thread.awaitingApproval || currentState.activeSnapshot?.let {
+                it.thread.threadId == threadId && it.pendingApprovals.isNotEmpty()
+            } == true) {
+            report(text(R.string.follow_up_changed))
+            return false
+        }
         val supportsSteer = currentState.capabilities.find { it.provider == thread.provider }?.supportsSteer == true
         if (thread.activeTurnId != expectedTurnId || !ComposerRules.canSteer(thread.provider, thread.status, thread.activeTurnId, supportsSteer)) return false
         return submit("composer:$threadId") { WsClientMsg.SteerTurn(it, threadId, expectedTurnId, prompt) }
@@ -2470,6 +2612,30 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private fun encodedPathSegment(raw: String): String =
         URLEncoder.encode(raw, Charsets.UTF_8.name()).replace("+", "%20")
+
+    internal suspend fun fetchSwarmSnapshot(provider: Provider, sessionId: String): Result<SwarmBoardSnapshot> {
+        val paired = platformPairing() ?: return Result.failure(IllegalStateException("not_paired"))
+        val cleanId = sessionId.trim()
+        if (cleanId.isEmpty()) return Result.failure(IllegalArgumentException("empty_session_id"))
+        return try {
+            val reply = requestPairedHttpsJson(
+                paired = paired,
+                method = "GET",
+                path = "/api/remote/sessions/${provider.wireName}/${encodedPathSegment(cleanId)}/swarm",
+                connectTimeoutMs = 15_000,
+                readTimeoutMs = 25_000,
+            )
+            if (reply.error != null || reply.json == null) {
+                Result.failure(IllegalStateException(reply.error ?: "http_${reply.status}"))
+            } else {
+                Result.success(WireJson.decodeFromJsonElement<SwarmBoardSnapshot>(reply.json))
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
     internal fun recoveryStateFor(
         thread: HarnessThreadSummary,

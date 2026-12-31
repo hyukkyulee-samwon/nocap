@@ -1,6 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import patches from '../../tests/codex_archive_patches.json';
+import { panelSize } from './components/studio/RightPanelResize';
 import { turnDiff } from './components/SessionsView';
 import { DiffPanel, diffStat } from './components/studio/DiffDrawer';
 import type { ChatItem } from './types';
@@ -64,4 +65,23 @@ test('archive diff keeps the next file and its comment rows separate after a one
   expect(files.map(s => s.match(/aria-label="Comment on this line"/g)?.length)).toEqual([1, 2]);
   expect(files[1].includes('+new')).toBe(true);
   expect(html.includes('data-line=')).toBe(false);
+});
+
+test('right panels can grow past 440px and reserve space for the main composer', () => {
+  expect(panelSize('diff', 1600, 1296, 900)).toEqual({ width: 900, min: 280, max: 976, overlay: false });
+  expect(panelSize('side', 1600, 1296, 1400).width).toBe(976);
+  expect(panelSize('side', 1600, 1296, 10).width).toBe(300);
+  expect(panelSize('diff', 1600, 1296, null).width).toBe(376);
+  expect(panelSize('split', 1200, 1200, null).width).toBe(600);
+  expect(panelSize('split', 640, 640, 700).width).toBe(320);
+});
+
+test('narrow right panels overlay the chat without overwriting the saved width', () => {
+  for (const panel of ['diff', 'side'] as const) {
+    const saved = 840;
+    const narrow = panelSize(panel, 780, 476, saved);
+    expect([narrow.overlay, narrow.width]).toEqual([true, 756]);
+    expect(panelSize(panel, 1600, 1296, saved).width).toBe(saved);
+    expect(panelSize(panel, 1280, 960, Number.NaN)).toEqual(panelSize(panel, 1280, 960, null));
+  }
 });

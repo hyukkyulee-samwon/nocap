@@ -1052,7 +1052,11 @@ fn source_snapshot() -> ThreadSnapshot {
         remote_shared: false,
         api_credit_route: None,
         parent_thread_id: None,
-        interrupted_reason: None, cli_sessions: vec![],
+        interrupted_reason: None,
+        native_synced_at: None,
+        native_synced_message_count: None,
+        detached_from_native: false,
+        cli_sessions: vec![],
     };
     let message = ChatItem {
         id: "u1".into(),
@@ -1443,4 +1447,47 @@ async fn bot_model_rejects_flags_and_control_characters_on_create_and_update() {
         assert!(matches!(mgr.update_bot(&id, update).await, Err(BotError::Validation(_))), "{model:?}");
     }
     assert_eq!(mgr.get_bot(&id).await.unwrap().spec.model.as_deref(), Some("gpt-5.6"));
+}
+
+#[tokio::test]
+async fn agent_cli_previews_and_registers_the_same_schedule_through_the_local_router() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let ws = TempWorkspace::new("agent-registration");
+    let mgr = Arc::new(BotManager::load(ws.path().join("data"), healthy_host()));
+    let app = axum::Router::new().nest("/api/bots", bots::api::router(mgr.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let draft = serde_json::json!({
+        "name": "Memo review", "cwd": ws.dir("work"), "prompt": "새 메모만 요약해줘.",
+        "schedule": {"schedule": {"kind":"interval", "every_mins":15}, "catch_up_missed":false},
+        "gate": {"max_runs_per_day":96}
+    });
+    for preview in [true, false] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_nocap"));
+        command.env("NOCAP_BOTS_API_URL", &base).args(["bots", "create", "--json"]);
+        if preview { command.arg("--dry-run"); }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(draft.to_string().as_bytes()).await.unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!reply.to_string().contains("새 메모만"));
+        let list = mgr.list_bots().await;
+        if preview {
+            assert!(reply["admitted"].is_boolean());
+            assert!(list.bots.is_empty());
+        } else {
+            assert_eq!(list.bots.len(), 1);
+            let spec = &list.bots[0].spec;
+            assert_eq!(reply["id"], spec.id);
+            assert_eq!(spec.prompt, "새 메모만 요약해줘.");
+            assert_eq!(spec.gate.max_runs_per_day, 96);
+            assert_eq!(serde_json::json!(spec.schedule.schedule), draft["schedule"]["schedule"]);
+            assert_eq!(spec.permission_mode, BotPermissionMode::ReadOnly);
+        }
+        assert_eq!(list.active_run_count, 0);
+    }
+    server.abort();
 }

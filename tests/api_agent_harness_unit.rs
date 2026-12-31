@@ -646,6 +646,55 @@ async fn live_api_settings_apply_before_each_write_and_model_request() {
 }
 
 #[tokio::test]
+async fn steer_redirects_inflight_api_request_without_ending_the_turn() {
+    for provider in [Provider::Codex, Provider::Antigravity] {
+        let mut f = Fixture::new();
+        let id = f.create(provider, if provider == Provider::Codex { "on-request" } else { "auto" }).await;
+        let turn = f.send(&id, "first").await;
+        let old = f.next().await;
+        old.stream.send(NativeApiStreamChunk::TextDelta("partial".into())).unwrap();
+        f.snapshot(&id, |s| s.items.iter().any(|i| i.text == "partial")).await;
+        assert_eq!(f.manager.steer_turn(&id, "stale", "wrong", "stale").await.unwrap_err(), "turn_mismatch");
+        for _ in 0..2 {
+            f.manager.steer_turn(&id, &turn, "방향 변경", "redirect").await.unwrap();
+        }
+        let next = f.next().await;
+        assert!(old.reply.send(Ok(response())).is_err());
+        assert_eq!(next.request.turn_id, turn);
+        let payload = &next.request.payload;
+        if provider == Provider::Codex {
+            assert_eq!(payload["input"], json!([{"role":"user","content":"first"},{"role":"assistant","content":"partial"},{"role":"user","content":"방향 변경"}]));
+        } else {
+            assert_eq!(payload["contents"], json!([{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"text":"partial"}]},{"role":"user","parts":[{"text":"방향 변경"}]}]));
+        }
+        next.reply.send(Ok(response())).unwrap();
+        let snap = f.finished(&id, &turn, "completed").await;
+        assert_eq!(snap.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["first", "partial", "방향 변경", "done"]);
+    }
+}
+
+#[tokio::test]
+async fn steer_withdraws_api_approval_and_skips_remaining_calls() {
+    let mut f = Fixture::new();
+    let id = f.create(Provider::Codex, "on-request").await;
+    let turn = f.send(&id, "write").await;
+    f.next().await.reply.send(Ok(tool_response(vec![
+        call("one", "write_file", json!({"path":"first","content":"example"})),
+        call("two", "write_file", json!({"path":"second","content":"example"})),
+    ]))).unwrap();
+    let pending = f.snapshot(&id, |s| !s.pending_approvals.is_empty()).await;
+    f.manager.steer_turn(&id, &turn, "explain only", "redirect").await.unwrap();
+    let next = f.next().await;
+    assert_eq!(next.request.turn_id, turn);
+    assert_eq!(outputs(&next).len(), 2);
+    assert_eq!(next.request.payload["input"].as_array().unwrap().last().unwrap()["content"], "explain only");
+    assert!(resolve(&f.manager, &pending.pending_approvals[0], "accept").is_err());
+    assert!(!f.dir.join("work/first").exists() && !f.dir.join("work/second").exists());
+    next.reply.send(Ok(response())).unwrap();
+    f.finished(&id, &turn, "completed").await;
+}
+
+#[tokio::test]
 async fn interrupt_drops_inflight_runner_and_blocks_late_output() {
     let mut f = Fixture::new();
     let id = f.create(Provider::Antigravity, "auto").await;
@@ -657,13 +706,6 @@ async fn interrupt_drops_inflight_runner_and_blocks_late_output() {
         .unwrap();
     f.snapshot(&id, |s| s.items.iter().any(|i| i.text == "partial"))
         .await;
-    assert_eq!(
-        f.manager
-            .steer_turn(&id, &turn, "change", "steer")
-            .await
-            .unwrap_err(),
-        "unsupported_in_api_mode"
-    );
     assert_eq!(
         f.manager
             .run_thread_command(&id, "skills", None)

@@ -14,6 +14,7 @@ struct TRNotificationSessionTarget: Decodable { let provider, session_id: String
 struct TRPendingNotification: Decodable {
     struct ResetNotice: Decodable { let id: String; let outcome: Bool }
     let id, title, body, action: String
+    let created_at_ms: Int64?
     let session_target: TRNotificationSessionTarget?
     let reset: ResetNotice?
 
@@ -21,6 +22,16 @@ struct TRPendingNotification: Decodable {
         action == "open_bots"
             || action == "bot_needs_you" || action.hasPrefix("bot_needs_you:")
             || action == "bot_run_done" || action.hasPrefix("bot_run_done:")
+    }
+
+    var completionKeys: [String] {
+        guard title.hasPrefix("✅") else { return [] }
+        if action.hasPrefix("open_thread:") { return ["live:" + action.dropFirst("open_thread:".count)] }
+        guard action == "open_session_chat", let target = session_target else { return [] }
+        return [target.session_id, target.resume_id].compactMap { id in
+            guard let id, !id.isEmpty else { return nil }
+            return target.provider + ":" + id
+        }
     }
 
     var isChatAction: Bool { action == "open_session_chat" || action == "open_sessions" || action.hasPrefix("open_thread:") }
@@ -2793,12 +2804,32 @@ private struct ExportDestination {
 
 enum BackendHealth: Equatable { case ready, down, portConflict, stale(pid: pid_t?) }
 
-final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+// A replaced sheet can still complete after the next picker opens. Each WebKit
+// request owns its reply, and cancellation settles it even if AppKit never calls back.
+private final class FolderPickerReply {
+    private var handler: ((Any?, String?) -> Void)?
+
+    init(_ handler: @escaping (Any?, String?) -> Void) { self.handler = handler }
+
+    func finish(_ url: URL?) {
+        guard let handler else { return }
+        self.handler = nil
+        if let url { handler(["picked": url.path, "cancelled": false], nil) }
+        else { handler(["picked": NSNull(), "cancelled": true], nil) }
+    }
+}
+
+final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply, WKDownloadDelegate {
     private let voiceProxy = LazyVoiceMessageProxy()
     var voiceMessageHandler: WKScriptMessageHandler { voiceProxy }
     func stopVoice() { voiceProxy.stopAll() }
 
     private var retryCount = 0, retryPending = false, loadGeneration = 0, retryGeneration = 0, healAttempts = 0, backendProblem: String?
+    var onViewedSessionsChanged: (() -> Void)?
+    private(set) var visibleSessionKeys = Set<String>() {
+        didSet { if oldValue != visibleSessionKeys { onViewedSessionsChanged?() } }
+    }
+    private var folderPicker: (panel: NSOpenPanel, reply: FolderPickerReply)?
     private var activeDownloads: [WKDownload] = [], exportDestinations: [ObjectIdentifier: ExportDestination] = [:], cancelledDownloads = Set<ObjectIdentifier>()
 
     var checkBackend: ((@escaping (BackendHealth) -> Void) -> Void)?
@@ -2824,7 +2855,9 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, let originURL = message.frameInfo.request.url, NocapEndpoint.isLocalURL(originURL) else { return }
         let body = message.body as? [String: Any], interactive = body?["interactive"] as? Bool ?? true, email = body?["email"] as? String
-        if message.name == "nocapClaudeBilling" || (message.name == "nocapSync" && body?["action"] as? String == "syncClaudeBilling") {
+        if message.name == "nocapSync", body?["action"] as? String == "visibleSessions" {
+            visibleSessionKeys = Set((body?["keys"] as? [String] ?? []).prefix(16))
+        } else if message.name == "nocapClaudeBilling" || (message.name == "nocapSync" && body?["action"] as? String == "syncClaudeBilling") {
             guard let id = body?["accountId"] as? String, !id.isEmpty else { return }
             let org = body?["expectedOrgUuid"] as? String
             DispatchQueue.main.async { [weak self] in self?.onBillingRequested?(.claude(expectedOrgUuid: org), id, email, interactive) }
@@ -2844,6 +2877,72 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         } else if message.name == "nocapApiCreditBalance" {
             guard let id = body?["accountId"] as? String, !id.isEmpty, let prov = body?["provider"] as? String, !prov.isEmpty else { return }
             DispatchQueue.main.async { [weak self] in self?.onBillingRequested?(.apiCredit(provider: prov), id, email, interactive) }
+        }
+    }
+
+    private static func initialFolderURL(from raw: String?) -> URL {
+        let fm = FileManager.default
+        if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            if expanded.hasPrefix("/") {
+                var candidate = URL(fileURLWithPath: expanded, isDirectory: true)
+                while candidate.path.count > 1 {
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+                        return candidate
+                    }
+                    let parent = candidate.deletingLastPathComponent()
+                    if parent.path == candidate.path { break }
+                    candidate = parent
+                }
+            }
+        }
+        return fm.homeDirectoryForCurrentUser
+    }
+
+    func cancelFolderPicker() {
+        guard let current = folderPicker else { return }
+        folderPicker = nil
+        current.reply.finish(nil)
+        current.panel.cancel(nil)
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
+        guard message.name == "nocapPickFolder",
+              message.frameInfo.isMainFrame,
+              let originURL = message.frameInfo.request.url,
+              NocapEndpoint.isLocalURL(originURL) else {
+            replyHandler(nil, "not_allowed")
+            return
+        }
+        let body = message.body as? [String: Any]
+        let initialCwd = body?["initialCwd"] as? String
+        let customPrompt = (body?["prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        DispatchQueue.main.async { [weak self, weak webView = message.webView] in
+            guard let self else { replyHandler(nil, "unavailable"); return }
+            guard let window = webView?.window, window.isVisible else {
+                FolderPickerReply(replyHandler).finish(nil)
+                return
+            }
+            self.cancelFolderPicker()
+            let reply = FolderPickerReply(replyHandler)
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.allowsMultipleSelection = false
+            panel.canCreateDirectories = true
+            panel.resolvesAliases = true
+            panel.prompt = t("폴더 선택", "Choose Folder")
+            let msg = (customPrompt?.isEmpty == false) ? customPrompt! : t("작업할 프로젝트 폴더를 선택하세요.", "Choose a project folder.")
+            panel.message = msg
+            panel.title = msg
+            panel.directoryURL = Self.initialFolderURL(from: initialCwd)
+            self.folderPicker = (panel, reply)
+            panel.beginSheetModal(for: window) { [weak self, weak panel] response in
+                let url = response == .OK ? panel?.url : nil
+                if self?.folderPicker?.reply === reply { self?.folderPicker = nil }
+                reply.finish(url)
+            }
         }
     }
 
@@ -2942,8 +3041,8 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
         retryCount = 0; healAttempts = 0; loadGeneration &+= 1
         if let url = webView.url, NocapEndpoint.isLocalURL(url) { onDashboardFinished?() }
     }
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { voiceProxy.stopAll() }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { voiceProxy.stopAll(); retryCount = 0; loadGeneration &+= 1; loadDashboard(in: webView) }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { visibleSessionKeys.removeAll(); cancelFolderPicker(); voiceProxy.stopAll() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { visibleSessionKeys.removeAll(); cancelFolderPicker(); voiceProxy.stopAll(); retryCount = 0; loadGeneration &+= 1; loadDashboard(in: webView) }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { track(download) }
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { track(download) }
@@ -3042,6 +3141,23 @@ private struct WebActionQueue {
     mutating func retryReady() { inFlight = false }
 }
 
+// The queue is polled every few seconds. Focus may change several times
+// between a completion and delivery, including a quick switch back to nocap.
+struct ViewedSessionHistory {
+    private var changes: [(time: Int64, keys: Set<String>)] = []
+    mutating func record(_ keys: Set<String>, at time: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        guard changes.last?.keys != keys else { return }
+        changes.append((time, keys))
+        if changes.count > 64 { changes.removeFirst() }
+    }
+    func shouldDeliver(_ item: TRPendingNotification) -> Bool {
+        let keys = item.completionKeys
+        guard !keys.isEmpty else { return true }
+        let time = item.created_at_ms ?? Int64.max
+        return changes.last(where: { $0.time <= time })?.keys.isDisjoint(with: keys) ?? true
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private struct SilentSyncJob { let kind: BillingSyncController.Kind; let accountId: String; let email: String? }
 
@@ -3063,6 +3179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isDrainingNotifications = false, isSystemAsleep = false, isScreenAsleep = false, isSessionLocked = false
     private var deferredNotifications: [TRPendingNotification] = []
+    private var viewing = ViewedSessionHistory()
     private var activeSyncs: [String: BillingSyncController] = [:], lastSilentSync: [String: Date] = [:]
     private var silentSyncQueue: [SilentSyncJob] = [], activeSilentSyncKey: String?
     private var suppressReopenUntil = Date.distantPast, pendingActions = WebActionQueue()
@@ -3176,6 +3293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func refreshAdaptivePolling(immediateIfStale: Bool = false) {
+        viewing.record(viewedSessions)
         store.setPollingCadence(desiredPollCadence(), immediateIfStale: immediateIfStale)
         let target = resolvedNotificationDrainInterval(isSystemAsleep: isSystemAsleep, isScreenAsleep: isScreenAsleep,
                                                        isSessionLocked: isSessionLocked, isUIVisible: isUIVisible)
@@ -3358,13 +3476,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             let action = item.isAutomaticSwitch ? "open_account_switching" : item.action
             // The page strips the account line again in privacy mode.
             let liveBody = privacyMode && item.isAutomaticSwitch ? "\n" + body : body
-            live.append(["id": item.id, "title": title, "body": liveBody, "action": action])
+            var entry = ["id": item.id, "title": title, "body": liveBody, "action": action]
+            if let time = item.created_at_ms, !item.completionKeys.isEmpty { entry["created_at_ms"] = String(time) }
+            live.append(entry)
             guard item.action != "open_sessions" || item.id == latestOpenSessions else { continue }
 
             let c = UNMutableNotificationContent()
             c.title = title; c.body = body; c.sound = .default
             c.threadIdentifier = item.threadIdentifier
             var info: [AnyHashable: Any] = ["action": action]
+            // Only older servers need the presentation-time fallback.
+            if item.created_at_ms == nil && !item.completionKeys.isEmpty { info["completionKeys"] = item.completionKeys }
             if item.action == "open_session_chat", let t = item.session_target {
                 info["provider"] = t.provider; info["session_id"] = t.session_id
                 for (k, v) in [("resume_id", t.resume_id), ("cwd", t.cwd), ("bundle_id", t.bundle_id), ("deep_link_url", t.deep_link_url), ("claude_profile_dir", t.claude_profile_dir)] {
@@ -3382,11 +3504,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return (requests, live)
     }
 
+    private var viewedSessions: Set<String> {
+        guard !isSuspended, NSApp.isActive, let window = mainWindow, window.isKeyWindow, !window.isMiniaturized,
+              window.isVisible, window.occlusionState.contains(.visible) else { return [] }
+        return webDelegate.visibleSessionKeys
+    }
+
     private func notificationBatch(_ items: [TRPendingNotification]) -> (requests: [UNNotificationRequest], live: [[String: String]]) {
         Self.notificationBatch(items, privacyMode: UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true, accounts: store.dashboard?.accounts)
     }
 
-    private func deliverNotifications(_ items: [TRPendingNotification]) {
+    private func deliverNotifications(_ incoming: [TRPendingNotification]) {
+        viewing.record(viewedSessions)
+        let items = incoming.filter(viewing.shouldDeliver)
+        guard !items.isEmpty else { return }
         let batch = notificationBatch(items)
         let center = UNUserNotificationCenter.current()
         let replaced = Set(items.filter(\.isAutomaticSwitch).compactMap(\.switchProvider))
@@ -3426,7 +3557,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }.resume()
     }
 
-    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification, withCompletionHandler h: @escaping (UNNotificationPresentationOptions) -> Void) { h([.banner, .list, .sound]) }
+    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification, withCompletionHandler h: @escaping (UNNotificationPresentationOptions) -> Void) {
+        let keys = n.request.content.userInfo["completionKeys"] as? [String] ?? []
+        DispatchQueue.main.async { h(self.viewedSessions.isDisjoint(with: keys) ? [.banner, .list, .sound] : []) }
+    }
 
     func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
@@ -3586,7 +3720,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     // MARK: App Lifecycle, Menus & Windows
 
+    func applicationDidResignActive(_ n: Notification) { viewing.record([]) }
     func applicationDidBecomeActive(_ n: Notification) {
+        viewing.record(viewedSessions)
         refreshNotificationAuthStatus()
         syncAccessibilityStatus()
         if Date() < suppressReopenUntil {
@@ -3616,10 +3752,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         store.stopPolling()
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }; workspaceObservers.removeAll()
         updateSleepAssertion(keepAwake: false)
+        webDelegate.cancelFolderPicker()
         webDelegate.stopVoice()
         ["nocapVoice", "nocapSync", "nocapGoogleBilling", "nocapClaudeBilling", "nocapApiCreditBalance"].forEach {
             webView?.configuration.userContentController.removeScriptMessageHandler(forName: $0)
         }
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapPickFolder", contentWorld: .page)
         silentSyncQueue.removeAll(); activeSilentSyncKey = nil
         activeSyncs.values.forEach { $0.onFinished = nil; $0.cancel() }; activeSyncs.removeAll()
         if let proc, proc.isRunning { proc.terminate() }
@@ -3764,16 +3902,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         let cfg = WKWebViewConfiguration()
         cfg.userContentController.addUserScript(WKUserScript(
-            source: "window.__nocapNativeGoogleBilling=true;window.__nocapNativeClaudeBilling=true;window.__nocapNativeApiCreditBalance=true;window.__NOCAP_NATIVE_VOICE__=true;",
+            source: "window.__nocapNativeGoogleBilling=true;window.__nocapNativeClaudeBilling=true;window.__nocapNativeApiCreditBalance=true;window.__NOCAP_NATIVE_VOICE__=true;window.__nocapNativePickFolder=true;",
             injectionTime: .atDocumentStart, forMainFrameOnly: true
         ))
         cfg.userContentController.add(webDelegate.voiceMessageHandler, name: "nocapVoice")
         ["nocapSync", "nocapGoogleBilling", "nocapClaudeBilling", "nocapApiCreditBalance"].forEach { cfg.userContentController.add(webDelegate, name: $0) }
+        cfg.userContentController.addScriptMessageHandler(webDelegate, contentWorld: .page, name: "nocapPickFolder")
         webDelegate.checkBackend = { [weak self] done in
             guard let self else { done(.down); return }
             self.backendQueue.async { let h = self.probeBackendHealth(); DispatchQueue.main.async { done(h) } }
         }
         webDelegate.onDashboardFinished = { [weak self] in self?.runWebHook() }
+        webDelegate.onViewedSessionsChanged = { [weak self] in
+            guard let self else { return }
+            self.viewing.record(self.viewedSessions)
+        }
         webDelegate.onSyncRequested = { [weak self] in self?.store.refresh(forceBackend: false); self?.store.refreshKeepAwakeSignals(); self?.drainPendingNotifications() }
         webDelegate.onLanguageChanged = { [weak self] in
             self?.setupMainMenu()
@@ -3801,7 +3944,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         win.makeKeyAndOrderFront(nil); mainWindow = win; NSApp.activate(ignoringOtherApps: true); refreshAdaptivePolling()
     }
 
-    func windowDidBecomeKey(_ n: Notification) { refreshNotificationAuthStatus() }
+    func windowDidBecomeKey(_ n: Notification) { viewing.record(viewedSessions); refreshNotificationAuthStatus() }
+    func windowDidResignKey(_ n: Notification) { viewing.record([]) }
     func windowDidMiniaturize(_ n: Notification) { refreshAdaptivePolling() }
     func windowDidDeminiaturize(_ n: Notification) { refreshAdaptivePolling(immediateIfStale: true) }
     func windowDidChangeOcclusionState(_ n: Notification) {
@@ -3810,6 +3954,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         refreshAdaptivePolling(immediateIfStale: true); drainPendingNotifications()
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        webDelegate.cancelFolderPicker()
         activeSyncs.values.forEach { $0.cancel() }; webDelegate.stopVoice(); sender.orderOut(nil); refreshAdaptivePolling(); return false
     }
 
@@ -4263,6 +4408,20 @@ private func testNativeShell() throws {
     let env = AppDelegate.backendEnvironment(["NOCAP_PORT": "5555", "PATH": "fixture"], parentPID: 42, axTrusted: true)
     precondition(env["NOCAP_PORT"] == NocapEndpoint.base.port.map(String.init))
     precondition(env["NOCAP_PARENT_PID"] == "42" && env["NOCAP_PARENT_AX"] == "1" && env["PATH"] == "fixture")
+    var folderResults: [String] = []
+    let cancelled = FolderPickerReply { result, _ in
+        let value = result as? [String: Any]
+        precondition(value?["cancelled"] as? Bool == true)
+        folderResults.append("cancelled")
+    }
+    cancelled.finish(nil)
+    let replacement = FolderPickerReply { result, _ in
+        folderResults.append((result as? [String: Any])?["picked"] as? String ?? "")
+    }
+    cancelled.finish(URL(fileURLWithPath: "/tmp/stale"))
+    replacement.finish(URL(fileURLWithPath: "/tmp/new"))
+    replacement.finish(nil)
+    precondition(folderResults == ["cancelled", "/tmp/new"])
     try testMixer()
     testLoginAndBilling()
     testUpdateResponses()
@@ -4454,6 +4613,37 @@ private func testNativeShell() throws {
         {"id":"p5","title":"Codex · orion.Atlas@example.org","body":"","action":"open_dashboard"}
     ]
     """#.utf8))
+    let approvals = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
+    [
+        {"id":"waiting","title":"🔐 Claude Code 승인 필요","body":"Review","action":"open_thread:a"},
+        {"id":"other","title":"✅ Claude Code 응답 완료","body":"Other","action":"open_thread:b"}
+    ]
+    """#.utf8))
+    let mixedNotices = Array(privateNotices.prefix(2)) + approvals
+    var viewing = ViewedSessionHistory()
+    viewing.record(["live:a", "claude:s"], at: 10)
+    let foregroundBatch = AppDelegate.notificationBatch(mixedNotices.filter(viewing.shouldDeliver), privacyMode: true)
+    precondition(foregroundBatch.requests.map(\.identifier) == ["waiting", "other"])
+    precondition(foregroundBatch.live.compactMap { $0["id"] } == ["waiting", "other"])
+    precondition(AppDelegate.notificationBatch(mixedNotices, privacyMode: false).requests.count == 4)
+    viewing.record(["codex:s"], at: 12)
+    precondition(mixedNotices.filter(viewing.shouldDeliver).count == 4)
+    viewing.record(["live:a"], at: 20)
+    viewing.record([], at: 30)
+    viewing.record(["live:a"], at: 40)
+    let delayed = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
+    [
+        {"id":"before","created_at_ms":25,"title":"✅ Claude Code 응답 완료","body":"Test","action":"open_thread:a"},
+        {"id":"away","created_at_ms":35,"title":"✅ Claude Code 응답 완료","body":"Test","action":"open_thread:a"},
+        {"id":"back","created_at_ms":45,"title":"✅ Claude Code 응답 완료","body":"Test","action":"open_thread:a"}
+    ]
+    """#.utf8))
+    let delayedBatch = AppDelegate.notificationBatch(delayed.filter(viewing.shouldDeliver), privacyMode: true)
+    precondition(delayedBatch.requests.map(\.identifier) == ["away"])
+    precondition(delayedBatch.requests[0].content.userInfo["completionKeys"] == nil)
+    precondition(delayedBatch.live.first?["created_at_ms"] == "35")
+    viewing.record([], at: 50)
+    precondition(delayed.filter(viewing.shouldDeliver).map(\.id) == ["away"])
     let atlas = try ["Atlas", "Client Atlas", "Codex"].map { label in
         try JSONDecoder().decode(TRAccount.self, from: Data(#"{"id":"\#(label)","provider":"codex","label":"\#(label)","enabled":true,"token_estimate":{"tier_label":"Pro","weekly_capacity_tokens":1},"windows":[],"banked_resets":[]}"#.utf8))
     }
@@ -4477,7 +4667,7 @@ private func testNativeShell() throws {
     for note in ["Restart the Codex app and open terminals to use the new account.", "Codex가 백그라운드에서 다시 시작하고 있어요."] {
         let body = switches[1].body + "\n" + note
         let notice = TRPendingNotification(id: "private", title: switches[1].title, body: body,
-                                           action: "open_account_switching", session_target: nil, reset: nil)
+                                           action: "open_account_switching", created_at_ms: nil, session_target: nil, reset: nil)
         let batch = AppDelegate.notificationBatch([notice], privacyMode: true)
         precondition(batch.requests[0].content.body == note && batch.live[0]["body"] == "\n" + note)
         precondition(AppDelegate.notificationBatch([notice], privacyMode: false).live[0]["body"] == body)

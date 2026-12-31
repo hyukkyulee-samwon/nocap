@@ -108,6 +108,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        studio.setWindowFocused(hasFocus)
+    }
+
     override fun onStart() {
         super.onStart()
         // Returning to the foreground: the socket may have died while the app was in the background.
@@ -116,6 +121,7 @@ class MainActivity : ComponentActivity() {
         val available = networkWatcher.isAvailable
         val networkId = networkWatcher.activeNetworkId
         val sameNetwork = studio.syncNetworkAvailability(available, networkId)
+        studio.setWindowFocused(hasWindowFocus())
         val reconnected = studio.setForeground(true)
         if (!reconnected && available && studio.state.value.connection.status != "connecting") {
             studio.onNetworkChanged(true, networkId, sameNetworkResume = sameNetwork)

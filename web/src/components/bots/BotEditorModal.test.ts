@@ -1,5 +1,17 @@
+import { pickWorkspaceFolder } from '../workspaceFolder';
 import { botPauseWarnings, gateDenyDetail, gateDenyLabel } from '../../botsI18n';
-import { botDraftSnapshot, botEnabledPatch, canRestoreBotDraft, dryRunDraftRequest, editorPauseTarget, formFromSeed, offerBotUndo, restoreBotDraft } from './BotEditorModal';
+import {
+  botCwdDiagnostic,
+  botDraftSnapshot,
+  botEnabledPatch,
+  canRestoreBotDraft,
+  dryRunDraftRequest,
+  editorPauseTarget,
+  formFromSeed,
+  matchesWorkspacePath,
+  offerBotUndo,
+  restoreBotDraft,
+} from './BotEditorModal';
 import type { BotView } from './botsTypes';
 
 interface BunTestApi {
@@ -101,4 +113,89 @@ test('stale quota explains the automatic check during a real run in both languag
   expect(gateDenyDetail('stale_quota', 'ko')).toEqual('저장된 쿼터 정보가 허용 시간보다 오래되었습니다. 실제 실행 시에는 먼저 쿼터를 새로고침한 뒤 다시 확인합니다.');
   expect(gateDenyLabel('stale_quota', 'en')).toEqual('Stale Quota Data');
   expect(gateDenyDetail('stale_quota', 'en')).toEqual('Saved quota data is older than the allowed age. A real run refreshes quota first, then checks again.');
+});
+
+test('pickWorkspaceFolder uses native WKWebView bridge when present and HTTP fallback otherwise', async () => {
+  const nativeCalls: unknown[] = [];
+  const nativeHost = {
+    __nocapNativePickFolder: true,
+    webkit: {
+      messageHandlers: {
+        nocapPickFolder: {
+          postMessage: async (msg: { initialCwd?: string; prompt?: string }) => {
+            nativeCalls.push(msg);
+            return { picked: '  /Users/example/repo  ', cancelled: false };
+          },
+        },
+      },
+    },
+  };
+  const viaNative = await pickWorkspaceFolder({ initialCwd: '/Users/example', prompt: 'Pick' }, nativeHost, async () => {
+    throw new Error('fallback should not run');
+  });
+  expect(viaNative).toEqual({ picked: '/Users/example/repo', cancelled: false });
+  expect(nativeCalls).toEqual([{ initialCwd: '/Users/example', prompt: 'Pick' }]);
+
+  const viaHttp = await pickWorkspaceFolder({ initialCwd: '~/work' }, undefined, async body => ({
+    picked: body?.initial_cwd === '~/work' ? '/Users/example/work' : null,
+    cancelled: false,
+  }));
+  expect(viaHttp).toEqual({ picked: '/Users/example/work', cancelled: false });
+});
+
+test('a stuck legacy folder sheet falls back once, but cancellation and permission errors never reopen it', async () => {
+  const requests: unknown[] = [];
+  const pick = (error?: string) => pickWorkspaceFolder({ initialCwd: '/work', prompt: 'Pick' }, {
+    __nocapNativePickFolder: true,
+    webkit: { messageHandlers: { nocapPickFolder: { postMessage: async () => {
+      if (error) throw new Error(error);
+      return { picked: null, cancelled: true };
+    } } } },
+  }, async body => {
+    requests.push(body);
+    return { picked: '/work/chosen', cancelled: false };
+  });
+  expect(await pick('picker_busy')).toEqual({ picked: '/work/chosen', cancelled: false });
+  expect(await pick()).toEqual({ picked: null, cancelled: true });
+  expect(await pick('not_allowed').catch(err => err.message)).toEqual('not_allowed');
+  expect(requests).toEqual([{ initial_cwd: '/work', prompt: 'Pick' }]);
+});
+
+test('matchesWorkspacePath and botCwdDiagnostic cover Git, non-Git worktree warnings, and TCC folder guards', () => {
+  const ws = { cwd: '/Users/example/Documents/my-app', display_path: '~/Documents/my-app' };
+  expect(matchesWorkspacePath('/Users/example/Documents/my-app/', ws)).toEqual(true);
+  expect(matchesWorkspacePath('~/Documents/my-app', ws)).toEqual(true);
+  expect(matchesWorkspacePath('/Users/example/Documents/other', ws)).toEqual(false);
+
+  const gitOk = botCwdDiagnostic(
+    '/Users/example/Documents/my-app',
+    { valid_for_bot: true, is_git_repo: true, has_commits: true, branch: 'main', display_path: '~/Documents/my-app' },
+    'worktree_write',
+    'ko',
+  );
+  expect([gitOk?.tone, gitOk?.blocking, gitOk?.branch]).toEqual(['ok', false, 'main']);
+
+  const nonGitWorktree = botCwdDiagnostic(
+    '/Users/example/Documents/notes',
+    { valid_for_bot: true, is_git_repo: false, display_path: '~/Documents/notes' },
+    'worktree_write',
+    'ko',
+  );
+  expect([nonGitWorktree?.tone, nonGitWorktree?.blocking]).toEqual(['warn', true]);
+
+  const nonGitReadOnly = botCwdDiagnostic(
+    '/Users/example/Documents/notes',
+    { valid_for_bot: true, is_git_repo: false, display_path: '~/Documents/notes' },
+    'read_only',
+    'en',
+  );
+  expect([nonGitReadOnly?.tone, nonGitReadOnly?.blocking]).toEqual(['ok', false]);
+
+  const tccErr = botCwdDiagnostic(
+    '/Users/example/Documents',
+    { valid_for_bot: false, error_code: 'tcc_top_level', is_git_repo: false },
+    'read_only',
+    'ko',
+  );
+  expect([tccErr?.tone, tccErr?.blocking]).toEqual(['danger', true]);
 });

@@ -22,7 +22,7 @@ fn clip_end(text: &str, max_chars: usize) -> Option<usize> {
     text.char_indices().nth(max_chars).map(|(end, _)| end)
 }
 
-fn clip_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn clip_chars(text: &str, max_chars: usize) -> String {
     match clip_end(text, max_chars) {
         Some(end) => format!("{}…", &text[..end]),
         None => text.to_owned(),
@@ -114,6 +114,22 @@ fn ag_arg_content(args: &Value, key: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// The (old, new) pairs of an Antigravity edit call: its list of chunks, which can come as JSON text, or else the
+/// call's own fields. A chunk without a replacement deletes its target.
+fn ag_edits(args: &Value) -> Vec<(String, String)> {
+    let edit = |v: &Value| {
+        let text = |keys: &[&str]| keys.iter().find_map(|key| ag_arg_content(v, key)).unwrap_or_default();
+        (text(&["Target", "TargetContent"]), text(&["Replacement", "ReplacementContent", "Content", "CodeContent"]))
+    };
+    for key in ["ReplacementChunks", "Edits"] {
+        let list = args.get(key).map(parse_maybe_json_value);
+        if let Some(chunks) = list.as_deref().and_then(Value::as_array).filter(|c| !c.is_empty()) {
+            return chunks.iter().map(|c| edit(&parse_maybe_json_value(c))).collect();
+        }
+    }
+    vec![edit(args)]
+}
+
 fn ag_arg_num(args: &Value, key: &str) -> Option<u64> {
     match args.get(key)? {
         Value::Number(n) => n.as_u64(),
@@ -143,6 +159,27 @@ fn compact_params(obj: &Value, keys: &[&str]) -> Value {
         }
     }
     Value::Object(out)
+}
+
+fn compact_subagent_tool_use_result(tur: &Value) -> Option<Map<String, Value>> {
+    let map = tur.as_object()?;
+    let mut out = Map::new();
+    for key in ["totalToolUseCount", "totalTokens", "totalDurationMs"] {
+        if let Some(v) = map.get(key) {
+            if v.is_number() {
+                out.insert(key.to_owned(), v.clone());
+            } else if let Some(n) = v.as_str().and_then(|s| s.trim().parse::<u64>().ok()) {
+                out.insert(key.to_owned(), Value::Number(n.into()));
+            }
+        }
+    }
+    if let Some(status) = map.get("status").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        out.insert("status".into(), Value::String(clip_chars(status, 120)));
+    }
+    if !out.is_empty() && let Some(is_async) = map.get("isAsync").and_then(Value::as_bool) {
+        out.insert("isAsync".into(), Value::Bool(is_async));
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 #[optimize(speed)]
@@ -499,7 +536,8 @@ fn parse_plan_steps(val: &Value) -> Vec<PlanStep> {
 
 #[derive(Clone)]
 enum PendingAgCall {
-    Item(String),
+    /// The cards one call opened. Only a call that starts several subagents has more than one.
+    Items(Vec<String>),
     Ignored,
 }
 
@@ -603,10 +641,22 @@ impl RichItemAcc {
     }
 
     fn push_assistant_message(&mut self, text: String, ts: String, dedup: bool) {
-        if dedup && self.last_assistant_text.as_deref() == Some(text.as_str()) {
-            return;
+        self.push_assistant_message_with_parent(text, ts, dedup, None);
+    }
+
+    fn push_assistant_message_with_parent(
+        &mut self,
+        text: String,
+        ts: String,
+        dedup: bool,
+        parent_tool_use_id: Option<String>,
+    ) {
+        if parent_tool_use_id.is_none() {
+            if dedup && self.last_assistant_text.as_deref() == Some(text.as_str()) {
+                return;
+            }
+            self.last_assistant_text = Some(text.clone());
         }
-        self.last_assistant_text = Some(text.clone());
         let id = self.next_id();
         let turn_id = Some(self.current_turn_id());
         self.push_item(ChatItem {
@@ -616,6 +666,63 @@ impl RichItemAcc {
             kind: ChatItemKind::Message,
             text: if self.messages_only { text } else { clip_string(text, NATIVE_MESSAGE_MAX_CHARS) },
             title: None,
+            status: Some("completed".into()),
+            tool_name: None,
+            command: None,
+            cwd: None,
+            diff: None,
+            parent_tool_use_id,
+            plan_steps: Vec::new(),
+            metadata: Value::Null,
+            timestamp: ts,
+        });
+    }
+
+    fn push_error(
+        &mut self,
+        text: String,
+        title: Option<String>,
+        ts: String,
+        parent_tool_use_id: Option<String>,
+    ) {
+        if self.messages_only {
+            return;
+        }
+        let id = self.next_id();
+        let turn_id = Some(self.current_turn_id());
+        self.push_item(ChatItem {
+            id,
+            turn_id,
+            role: ChatRole::System,
+            kind: ChatItemKind::Error,
+            text: clip_string(text, NATIVE_TOOL_OUTPUT_MAX_CHARS),
+            title,
+            status: Some("failed".into()),
+            tool_name: None,
+            command: None,
+            cwd: None,
+            diff: None,
+            parent_tool_use_id,
+            plan_steps: Vec::new(),
+            metadata: Value::Null,
+            timestamp: ts,
+        });
+    }
+
+    /// Claude writes a boundary row and then the summary itself, so the second of the two adds nothing.
+    fn push_compact_boundary(&mut self, ts: String) {
+        if self.messages_only || self.items.last().is_some_and(|it| it.title.as_deref() == Some("compact_boundary")) {
+            return;
+        }
+        let id = self.next_id();
+        let turn_id = Some(self.current_turn_id());
+        self.push_item(ChatItem {
+            id,
+            turn_id,
+            role: ChatRole::System,
+            kind: ChatItemKind::Artifact,
+            text: "Conversation compacted".into(),
+            title: Some("compact_boundary".into()),
             status: Some("completed".into()),
             tool_name: None,
             command: None,
@@ -706,7 +813,12 @@ impl RichItemAcc {
                     });
                 }
 
-                // 2) Tool calls
+                // 2) Assistant visible prose, which announces the calls that follow it
+                if let Some(text) = obj.get("content").and_then(|c| extract_content_text(c, false)) {
+                    self.push_assistant_message(text, ts.clone(), true);
+                }
+
+                // 3) Tool calls
                 if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
                     const AG_PARAM_KEYS: &[&str] = &[
                         "CommandLine", "toolSummary", "Path", "TargetFile", "StartLine", "EndLine",
@@ -783,37 +895,14 @@ impl RichItemAcc {
                                     metadata: json!({ "tool_info": { "name": "run_command", "parameters": params } }),
                                     timestamp: ts.clone(),
                                 });
-                                self.pending_ag_calls.push_back(PendingAgCall::Item(pushed));
+                                self.pending_ag_calls.push_back(PendingAgCall::Items(vec![pushed]));
                             }
-                            "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
-                                let path = ag_arg_str(args, "Path").or_else(|| ag_arg_str(args, "TargetFile"));
-                                let diff = path.as_deref().and_then(|p| {
-                                    if name == "multi_replace_file_content" {
-                                        let chunks = args.get("ReplacementChunks").map(parse_maybe_json_value);
-                                        let edits = chunks
-                                            .as_deref()
-                                            .and_then(Value::as_array)
-                                            .into_iter()
-                                            .flatten()
-                                            .map(|c| {
-                                                (
-                                                    ag_arg_content(c, "TargetContent").unwrap_or_default(),
-                                                    ag_arg_content(c, "ReplacementContent").unwrap_or_default(),
-                                                )
-                                            });
-                                        build_unified_diff(p, edits)
-                                    } else {
-                                        let old = ag_arg_content(args, "Target")
-                                            .or_else(|| ag_arg_content(args, "TargetContent"))
-                                            .unwrap_or_default();
-                                        let new = ag_arg_content(args, "Replacement")
-                                            .or_else(|| ag_arg_content(args, "ReplacementContent"))
-                                            .or_else(|| ag_arg_content(args, "Content"))
-                                            .or_else(|| ag_arg_content(args, "CodeContent"))
-                                            .unwrap_or_default();
-                                        build_unified_diff(p, [(old, new)])
-                                    }
-                                });
+                            "edit_file" | "sed_file" | "notebook_edit" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" => {
+                                let path = ag_arg_str(args, "Path")
+                                    .or_else(|| ag_arg_str(args, "TargetFile"))
+                                    .or_else(|| ag_arg_str(args, "notebook_path"))
+                                    .or_else(|| ag_arg_str(args, "file_path"));
+                                let diff = path.as_deref().and_then(|p| build_unified_diff(p, ag_edits(args)));
                                 let params = compact_params(args, AG_PARAM_KEYS);
                                 let changes = path.as_deref().map(|p| vec![json!({ "path": p })]).unwrap_or_default();
                                 let id = self.next_id();
@@ -838,34 +927,59 @@ impl RichItemAcc {
                                     }),
                                     timestamp: ts.clone(),
                                 });
-                                self.pending_ag_calls.push_back(PendingAgCall::Item(pushed));
+                                self.pending_ag_calls.push_back(PendingAgCall::Items(vec![pushed]));
                             }
                             "invoke_subagent" | "browser_subagent" => {
-                                let role = ag_arg_str(args, "Role")
-                                    .or_else(|| ag_arg_str(args, "TaskName"))
-                                    .unwrap_or_else(|| name.to_owned());
-                                let prompt = ag_arg_str(args, "Prompt").or_else(|| ag_arg_str(args, "Task")).unwrap_or_default();
-                                let params = compact_params(args, AG_PARAM_KEYS);
-                                let id = self.next_id();
-                                let turn_id = Some(self.current_turn_id());
-                                let pushed = self.push_item(ChatItem {
-                                    id,
-                                    turn_id,
-                                    role: ChatRole::Assistant,
-                                    kind: ChatItemKind::Subagent,
-                                    text: clip_string(prompt, 1600),
-                                    title: Some(clip_string(role, 120)),
-                                    status: Some("in_progress".into()),
-                                    tool_name: Some(name.to_owned()),
-                                    command: None,
-                                    cwd: None,
-                                    diff: None,
-                                    parent_tool_use_id: None,
-                                    plan_steps: Vec::new(),
-                                    metadata: json!({ "tool_info": { "name": name, "parameters": params } }),
-                                    timestamp: ts.clone(),
-                                });
-                                self.pending_ag_calls.push_back(PendingAgCall::Item(pushed));
+                                // (title, tool name, prompt, metadata) of each card. A call that lists its subagents
+                                // gets one card for each, shaped like the ones of a live chat.
+                                let list = args.get("Subagents").or_else(|| args.get("subagents")).map(parse_maybe_json_value);
+                                let mut cards: Vec<_> = list
+                                    .as_deref()
+                                    .and_then(Value::as_array)
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|sub| {
+                                        let sub = parse_maybe_json_value(sub);
+                                        let field = |snake, pascal| ag_arg_str(&sub, snake).or_else(|| ag_arg_str(&sub, pascal));
+                                        let kind = field("type_name", "TypeName");
+                                        let title = field("role", "Role").or_else(|| kind.clone()).unwrap_or_else(|| name.to_owned());
+                                        let prompt = field("initial_prompt", "Prompt").unwrap_or_default();
+                                        let meta = compact_params(&sub, &["type_name", "TypeName", "role", "Role", "conversation_id"]);
+                                        (title, kind, prompt, meta)
+                                    })
+                                    .collect();
+                                if cards.is_empty() {
+                                    let title = ag_arg_str(args, "Role")
+                                        .or_else(|| ag_arg_str(args, "TaskName"))
+                                        .unwrap_or_else(|| name.to_owned());
+                                    let prompt = ag_arg_str(args, "Prompt").or_else(|| ag_arg_str(args, "Task")).unwrap_or_default();
+                                    let params = compact_params(args, AG_PARAM_KEYS);
+                                    let meta = json!({ "tool_info": { "name": name, "parameters": params } });
+                                    cards.push((title, Some(name.to_owned()), prompt, meta));
+                                }
+                                let mut pushed = Vec::with_capacity(cards.len());
+                                for (title, tool_name, prompt, metadata) in cards {
+                                    let id = self.next_id();
+                                    let turn_id = Some(self.current_turn_id());
+                                    pushed.push(self.push_item(ChatItem {
+                                        id,
+                                        turn_id,
+                                        role: ChatRole::Assistant,
+                                        kind: ChatItemKind::Subagent,
+                                        text: clip_string(prompt, 1600),
+                                        title: Some(clip_string(title, 120)),
+                                        status: Some("in_progress".into()),
+                                        tool_name,
+                                        command: None,
+                                        cwd: None,
+                                        diff: None,
+                                        parent_tool_use_id: None,
+                                        plan_steps: Vec::new(),
+                                        metadata,
+                                        timestamp: ts.clone(),
+                                    }));
+                                }
+                                self.pending_ag_calls.push_back(PendingAgCall::Items(pushed));
                             }
                             _ => {
                                 let mut params = compact_params(args, AG_PARAM_KEYS);
@@ -892,15 +1006,10 @@ impl RichItemAcc {
                                     metadata: json!({ "tool_info": { "name": name, "parameters": params } }),
                                     timestamp: ts.clone(),
                                 });
-                                self.pending_ag_calls.push_back(PendingAgCall::Item(pushed));
+                                self.pending_ag_calls.push_back(PendingAgCall::Items(vec![pushed]));
                             }
                         }
                     }
-                }
-
-                // 3) Assistant visible prose content
-                if let Some(text) = obj.get("content").and_then(|c| extract_content_text(c, false)) {
-                    self.push_assistant_message(text, ts, true);
                 }
             }
             "GENERIC" => {
@@ -917,13 +1026,15 @@ impl RichItemAcc {
                 } else {
                     self.pending_ag_calls.pop_front()
                 };
-                if let Some(PendingAgCall::Item(item_id)) = call
-                    && let Some(item) = self.find_item_mut(&item_id)
-                {
+                let Some(PendingAgCall::Items(ids)) = call else { return };
+                for (at, item_id) in ids.iter().enumerate() {
+                    let Some(item) = self.find_item_mut(item_id) else { continue };
                     item.status = Some(status.to_owned());
                     // Keep unified diff clean without cluttering with boilerplate "Edited file" text.
                     let diff_only = item.kind == ChatItemKind::FileChange && item.diff.is_some() && status != "failed";
-                    if !diff_only
+                    // Subagents started together share one result. Their last card shows it.
+                    if at + 1 == ids.len()
+                        && !diff_only
                         && let Some(out) = obj
                             .get("content")
                             .and_then(value_to_output_text)
@@ -978,28 +1089,35 @@ impl RichItemAcc {
             if let Some(text) = crate::sessions::queued_prompt(&obj) { self.push_user_message(text, ts); }
             return;
         }
+        let parent_tool_use_id = ["parent_tool_use_id", "parentToolUseID", "parentToolUseId"]
+            .into_iter()
+            .find_map(|k| obj.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_owned);
         if kind == "system" {
-            if self.messages_only { return; }
-            if obj.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
-                let id = self.next_id();
-                self.push_item(ChatItem {
-                    id,
-                    turn_id: Some(self.current_turn_id()),
-                    role: ChatRole::System,
-                    kind: ChatItemKind::Artifact,
-                    text: String::new(),
-                    title: Some("compact_boundary".into()),
-                    status: None,
-                    tool_name: None,
-                    command: None,
-                    cwd: None,
-                    diff: None,
-                    parent_tool_use_id: None,
-                    plan_steps: Vec::new(),
-                    metadata: Value::Null,
-                    timestamp: ts,
-                });
+            let subtype = obj.get("subtype").and_then(Value::as_str);
+            if subtype == Some("compact_boundary") {
+                self.push_compact_boundary(ts);
+            } else if !self.messages_only
+                && obj.get("isSidechain").and_then(Value::as_bool) != Some(true)
+                && crate::sessions::is_terminal_claude_error_json(&obj)
+            {
+                let text = ["content", "error", "message", "cause", "reason"]
+                    .into_iter()
+                    .find_map(|k| obj.get(k).and_then(value_to_output_text))
+                    .or_else(|| subtype.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                    .unwrap_or_else(|| "Error".into());
+                let title = subtype
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| Some("Error".into()));
+                self.push_error(text, title, ts, parent_tool_use_id);
             }
+            return;
+        }
+        // The summary is written for the model in the user's place. The user never sent it.
+        if kind == "user" && obj.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+            self.push_compact_boundary(ts);
             return;
         }
 
@@ -1009,11 +1127,11 @@ impl RichItemAcc {
         let Some(msg) = obj.get("message") else { return };
         let role = msg.get("role").and_then(Value::as_str).unwrap_or(kind);
         let content = msg.get("content").unwrap_or(&Value::Null);
-        let parent_tool_use_id = obj.get("parent_tool_use_id").and_then(Value::as_str).map(str::to_owned);
 
         if role == "user" {
             if !self.messages_only && let Some(arr) = content.as_array() {
-                let tool_use_result = obj.get("toolUseResult");
+                let tool_use_result = obj.get("toolUseResult").or_else(|| obj.get("tool_use_result"));
+                let subagent_summary = tool_use_result.and_then(compact_subagent_tool_use_result);
                 for block in arr {
                     if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                         continue;
@@ -1028,6 +1146,24 @@ impl RichItemAcc {
                             && let Some(patch) = build_claude_structured_patch(tur)
                         {
                             item.diff = Some(patch);
+                        }
+                        if let Some(ref summary) = subagent_summary {
+                            if !item.metadata.is_object() {
+                                item.metadata = Value::Object(Map::new());
+                            }
+                            if let Some(meta_obj) = item.metadata.as_object_mut() {
+                                let slot = meta_obj
+                                    .entry("tool_use_result".to_owned())
+                                    .or_insert_with(|| Value::Object(Map::new()));
+                                if !slot.is_object() {
+                                    *slot = Value::Object(Map::new());
+                                }
+                                if let Some(dst) = slot.as_object_mut() {
+                                    for (k, v) in summary {
+                                        dst.insert(k.clone(), v.clone());
+                                    }
+                                }
+                            }
                         }
                         if (item.kind != ChatItemKind::FileChange || item.diff.is_none() || is_err)
                             && let Some(out) = block
@@ -1047,17 +1183,36 @@ impl RichItemAcc {
         }
 
         // Assistant turn
+        let is_api_error = obj.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
+            || (msg.get("model").and_then(Value::as_str) == Some("<synthetic>")
+                && !obj["error"].is_null());
+        if is_api_error && self.messages_only {
+            return;
+        }
+        let error_title = obj.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
         const CLAUDE_INPUT_KEYS: &[&str] = &[
             "file_path", "notebook_path", "path", "command", "pattern", "query", "url",
             "description", "skill", "prompt", "subagent_type",
         ];
         if let Some(s) = content.as_str() {
             if let Some(text) = clean_content_piece(s, false) {
-                self.push_assistant_message(text, ts, false);
+                if is_api_error {
+                    self.push_error(text, error_title, ts, parent_tool_use_id);
+                } else {
+                    self.push_assistant_message_with_parent(text, ts, false, parent_tool_use_id);
+                }
+            } else if is_api_error && let Some(text) = obj.get("error").and_then(value_to_output_text) {
+                self.push_error(text, error_title, ts, parent_tool_use_id);
             }
             return;
         }
-        let Some(arr) = content.as_array() else { return };
+        let Some(arr) = content.as_array() else {
+            if is_api_error && let Some(text) = obj.get("error").and_then(value_to_output_text) {
+                self.push_error(text, error_title, ts, parent_tool_use_id);
+            }
+            return;
+        };
+        let mut emitted_error = false;
         for block in arr {
             let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
             if self.messages_only && btype != "text" { continue; }
@@ -1097,10 +1252,14 @@ impl RichItemAcc {
                     }
                     let tool_use_id = block.get("id").and_then(Value::as_str).map(str::to_owned);
                     let input = block.get("input").unwrap_or(&Value::Null);
-                    if name == "TodoWrite" {
-                        if let Some(todos) = input.get("todos") {
-                            let steps = parse_plan_steps(todos);
-                            self.push_plan(steps, ts.clone());
+                    let plan_key = match name {
+                        "TodoWrite" => Some("todos"),
+                        "mcp__ccd_turn__update_plan" => Some("items"),
+                        _ => None,
+                    };
+                    if let Some(key) = plan_key {
+                        if let Some(steps) = input.get(key) {
+                            self.push_plan(parse_plan_steps(steps), ts.clone());
                         }
                         continue;
                     }
@@ -1220,11 +1379,19 @@ impl RichItemAcc {
                 }
                 "text" => {
                     if let Some(text) = block.get("text").and_then(Value::as_str).and_then(|s| clean_content_piece(s, false)) {
-                        self.push_assistant_message(text, ts.clone(), false);
+                        if is_api_error {
+                            self.push_error(text, error_title.clone(), ts.clone(), parent_tool_use_id.clone());
+                            emitted_error = true;
+                        } else {
+                            self.push_assistant_message_with_parent(text, ts.clone(), false, parent_tool_use_id.clone());
+                        }
                     }
                 }
                 _ => {}
             }
+        }
+        if is_api_error && !emitted_error && let Some(text) = obj.get("error").and_then(value_to_output_text) {
+            self.push_error(text, error_title, ts, parent_tool_use_id);
         }
     }
 
@@ -1246,7 +1413,7 @@ impl RichItemAcc {
 
         const CODEX_ARG_KEYS: &[&str] = &[
             "cmd", "command", "workdir", "cwd", "path", "file_path", "query", "pattern",
-            "description", "toolSummary", "prompt", "url",
+            "description", "toolSummary", "prompt", "message", "agent_type", "url",
         ];
 
         match (kind, ptype) {
@@ -1630,6 +1797,92 @@ mod tests {
         assert_eq!(acc.finish().0[0].metadata, json!({"tool_use_id":"t","input":{"file_path":"/a"},"tool_input":{"file_path":"/a"},"changes":[{"path":"/a"}]}));
     }
 
+    fn antigravity(rows: &[Value]) -> Vec<ChatItem> {
+        let mut acc = RichItemAcc::new("s".into(), "now".into());
+        for row in rows { acc.observe_antigravity_line(&row.to_string()); }
+        acc.finish().0
+    }
+
+    fn claude(rows: &[Value], messages_only: bool) -> (Vec<ChatItem>, Vec<PlanStep>) {
+        let mut acc = RichItemAcc::new("s".into(), "now".into()).messages_only(messages_only);
+        for row in rows { acc.observe_claude_line(&row.to_string()); }
+        acc.finish()
+    }
+
+    #[test]
+    fn antigravity_edit_lists_show_every_hunk() {
+        let diff = |name: &str, args: Value| antigravity(&[json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":name,"args":args}]})])[0].diff.clone();
+        let edits = json!([{"Target":"a","Replacement":"b"}, {"Target":"gone","Replacement":""}, {"TargetContent":"cut"}]);
+        let expected = "--- /f\n+++ /f\n@@ -1,1 +1,1 @@\n-a\n+b\n@@ -1,1 +0,0 @@\n-gone\n@@ -1,1 +0,0 @@\n-cut";
+        for name in ["edit_file", "sed_file", "notebook_edit", "replace_file_content", "multi_replace_file_content"] {
+            for key in ["Edits", "ReplacementChunks"] {
+                for list in [edits.clone(), json!(edits.to_string())] {
+                    assert_eq!(diff(name, json!({"Path":"/f", key:list})).as_deref(), Some(expected), "{name} {key}");
+                }
+            }
+            // Without a list, the call's own fields are the edit.
+            assert_eq!(diff(name, json!({"TargetFile":"/f","Edits":[],"TargetContent":"a","ReplacementContent":"b"})).as_deref(),
+                Some("--- /f\n+++ /f\n@@ -1,1 +1,1 @@\n-a\n+b"));
+        }
+    }
+
+    #[test]
+    fn antigravity_prose_comes_before_the_calls_it_announces() {
+        let items = antigravity(&[json!({"type":"PLANNER_RESPONSE","thinking":"Hmm","content":"Running tests","tool_calls":[
+            {"name":"run_command","args":{"CommandLine":"cargo test"}},
+            {"name":"notify_user","args":{"Message":"Running tests"}},
+        ]})]);
+        assert_eq!(items.iter().map(|i| i.kind).collect::<Vec<_>>(), [ChatItemKind::Reasoning, ChatItemKind::Message, ChatItemKind::Command]);
+    }
+
+    #[test]
+    fn antigravity_listed_subagents_get_a_card_each_and_share_one_result() {
+        let subs = json!([{"type_name":"research","role":"Researcher","initial_prompt":"Find it"}, {"TypeName":"coder","Prompt":"Patch it"}]);
+        for list in [subs.clone(), json!(subs.to_string())] {
+            let items = antigravity(&[
+                json!({"type":"PLANNER_RESPONSE","tool_calls":[
+                    {"name":"invoke_subagent","args":{"subagents":list}}, {"name":"run_command","args":{"CommandLine":"ls"}}]}),
+                json!({"type":"GENERIC","status":"DONE","content":"started"}),
+                json!({"type":"GENERIC","status":"FAILED","content":"no such file"}),
+            ]);
+            let seen: Vec<_> = items.iter().map(|i| (i.title.as_deref(), i.tool_name.as_deref(), i.text.as_str(), i.status.as_deref())).collect();
+            assert_eq!(seen, [
+                (Some("Researcher"), Some("research"), "Find it", Some("completed")),
+                (Some("coder"), Some("coder"), "Patch it\n\n---\nstarted", Some("completed")),
+                (Some("run_command"), Some("run_command"), "no such file", Some("failed")),
+            ]);
+        }
+    }
+
+    #[test]
+    fn claude_compaction_summary_is_one_notice_and_never_a_user_message() {
+        let boundary = json!({"type":"system","subtype":"compact_boundary"});
+        let summary = json!({"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued"}});
+        let prompt = json!({"type":"user","message":{"role":"user","content":"Go on"}});
+        for rows in [vec![summary.clone(), prompt.clone()], vec![boundary, summary, prompt]] {
+            let (items, _) = claude(&rows, false);
+            assert_eq!(items.len(), 2);
+            assert_eq!((items[0].role, items[0].kind, items[0].title.as_deref(), items[0].text.as_str()),
+                (ChatRole::System, ChatItemKind::Artifact, Some("compact_boundary"), "Conversation compacted"));
+            assert_eq!((items[1].role, items[1].text.as_str()), (ChatRole::User, "Go on"));
+            let (messages, _) = claude(&rows, true);
+            assert_eq!(messages.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["Go on"]);
+        }
+    }
+
+    #[test]
+    fn claude_desktop_plan_updates_one_plan_card() {
+        let update = |items: Value| json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"p","name":"mcp__ccd_turn__update_plan","input":{"items":items}}]}});
+        let (items, plan) = claude(&[
+            update(json!([{"step":"Read","status":"in_progress"}, {"content":"Fix","status":"pending"}])),
+            update(json!([{"step":"Read","status":"completed"}, {"content":"Fix","status":"in_progress"}])),
+        ], false);
+        assert_eq!((items.len(), items[0].kind), (1, ChatItemKind::Plan));
+        assert_eq!(items[0].plan_steps, plan);
+        assert_eq!(plan.iter().map(|s| (s.step.as_str(), s.status.as_str())).collect::<Vec<_>>(), [("Read", "completed"), ("Fix", "in_progress")]);
+    }
+
     #[test]
     fn codex_patch_keeps_unknown_hunk_ranges_out_of_file_boundaries() {
         let cases: [Value; 2] = serde_json::from_str(include_str!("../tests/codex_archive_patches.json")).unwrap();
@@ -1653,5 +1906,67 @@ mod tests {
         ] {
             assert_eq!(build_unified_diff("f", [(old, new)]).unwrap(), format!("--- f\n+++ f\n{hunk}"));
         }
+    }
+
+    #[test]
+    fn claude_synthetic_api_errors_and_terminal_system_errors_emit_error_items() {
+        let rows = vec![
+            json!({"type":"user","message":{"role":"user","content":"Deploy"}}),
+            json!({"type":"assistant","error":"rate_limit","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"You've hit your limit · resets 5pm"}]}}),
+            json!({"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","model":"claude-sonnet-5-6","content":"API Error: 529 Overloaded"}}),
+            json!({"type":"system","subtype":"api_error","level":"error","retryInMs":1000,"retryAttempt":1,"maxRetries":3,"error":"Transient 529"}),
+            json!({"type":"system","subtype":"stop_hook_summary","level":"info"}),
+            json!({"type":"system","subtype":"api_error","level":"error","retryInMs":1000,"retryAttempt":3,"maxRetries":3,"error":{"error":{"message":"Final 529 Overloaded"}}}),
+            json!({"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":"Local CLI note"}}),
+        ];
+        let (items, _) = claude(&rows, false);
+        let summary: Vec<_> = items.iter().map(|i| (i.role, i.kind, i.title.as_deref(), i.status.as_deref(), i.text.as_str())).collect();
+        assert_eq!(summary, [
+            (ChatRole::User, ChatItemKind::Message, None, None, "Deploy"),
+            (ChatRole::System, ChatItemKind::Error, Some("rate_limit"), Some("failed"), "You've hit your limit · resets 5pm"),
+            (ChatRole::System, ChatItemKind::Error, None, Some("failed"), "API Error: 529 Overloaded"),
+            (ChatRole::System, ChatItemKind::Error, Some("api_error"), Some("failed"), "Final 529 Overloaded"),
+            (ChatRole::Assistant, ChatItemKind::Message, None, Some("completed"), "Local CLI note"),
+        ]);
+        let (messages_only, _) = claude(&rows, true);
+        assert_eq!(messages_only.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["Deploy", "Local CLI note"]);
+    }
+
+    #[test]
+    fn claude_parent_tool_use_aliases_and_subagent_stats_merge_into_tool_use_result() {
+        let rows = vec![
+            json!({"type":"user","message":{"role":"user","content":"Audit codebase"}}),
+            json!({"type":"assistant","message":{"role":"assistant","content":[
+                {"type":"tool_use","id":"ag-1","name":"Agent","input":{"description":"Explore","prompt":"Check auth"}}
+            ]}}),
+            json!({"type":"assistant","parentToolUseID":"ag-1","message":{"role":"assistant","content":[
+                {"type":"thinking","thinking":"Inspecting auth"},
+                {"type":"tool_use","id":"b-1","name":"Bash","input":{"command":"ls src"}}
+            ]}}),
+            json!({"type":"assistant","parentToolUseId":"ag-1","message":{"role":"assistant","content":"Auth looks clean"}}),
+            json!({"type":"user","toolUseResult":{
+                "status":"completed",
+                "agentId":"sub-1",
+                "prompt":"huge duplicated prompt",
+                "content":[{"type":"text","text":"huge duplicated output"}],
+                "totalToolUseCount":7,
+                "totalTokens":28450,
+                "totalDurationMs":14200
+            },"message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"ag-1","content":"Summary report"}
+            ]}}),
+        ];
+        let (items, _) = claude(&rows, false);
+        let agent = items.iter().find(|i| i.kind == ChatItemKind::Subagent).unwrap();
+        assert_eq!(agent.status.as_deref(), Some("completed"));
+        assert_eq!(agent.metadata["tool_use_result"], json!({
+            "status": "completed",
+            "totalToolUseCount": 7,
+            "totalTokens": 28450,
+            "totalDurationMs": 14200,
+        }));
+        let nested: Vec<_> = items.iter().filter(|i| i.parent_tool_use_id.as_deref() == Some("ag-1"))
+            .map(|i| i.kind).collect();
+        assert_eq!(nested, [ChatItemKind::Reasoning, ChatItemKind::Command, ChatItemKind::Message]);
     }
 }

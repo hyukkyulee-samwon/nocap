@@ -4,7 +4,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.ApprovalChoices
 import com.nocap.mobile.ui.CreateDialogState
@@ -34,6 +37,7 @@ import com.nocap.mobile.ui.SlashSuggestion
 import com.nocap.mobile.ui.SideChatSession
 import com.nocap.mobile.ui.TokenRules
 import com.nocap.mobile.ui.branchMessage
+import com.nocap.mobile.ui.writerBranch
 import com.nocap.mobile.ui.DeviceNames
 import com.nocap.mobile.ui.DiffLine
 import com.nocap.mobile.ui.DiffRules
@@ -869,6 +873,17 @@ class CoreModelsTest {
         assertEquals("a < b & c\nd", Markdown.inline("a &lt; b &amp; c<br>d").plainText())
     }
 
+    @Test fun markdownKeepsKoreanParticlesOutsideQuotedBoldLabels() {
+        val label = "\"연결됨\" → \"백그라운드 절전 해제\""
+        val expected = listOf(text("nocap에서 "), MdInline.Bold(listOf(text(label))), text("를 눌러 주세요."))
+        for (stars in listOf("**", "\\*\\*")) {
+            assertEquals(expected, Markdown.inline("nocap에서 $stars$label${stars}를 눌러 주세요."))
+        }
+        assertEquals(listOf(text("**literal**")), Markdown.inline("\\*\\*literal\\*\\*"))
+        assertEquals(listOf(text("**“진행 중”")), Markdown.inline("\\*\\*“진행 중”"))
+        assertEquals(listOf(MdInline.Code("**“설정”**을")), Markdown.inline("`**“설정”**을`"))
+    }
+
     @Test fun markdownParsesLinksAndBareUrls() {
         assertEquals(listOf(text("See "), MdInline.Link(listOf(MdInline.Bold(listOf(text("docs")))), "https://example.com/a_(b)"), text(".")),
             Markdown.inline("See [**docs**](https://example.com/a_(b) \"title\")."))
@@ -1038,13 +1053,13 @@ class CoreModelsTest {
             val themed = skins.filter { it.dark == dark }
             assertEquals(3, themed.size)
             for (shared in listOf<(com.nocap.mobile.ui.ProviderChatSkin) -> Any?>({ it.canvas }, { it.card },
+                { it.userBubble }, { it.userBubbleBorder },
                 { it.composer }, { it.composerBorder }, { it.divider }, { it.ink }, { it.userShape }, { it.composerShape }, { it.sendShape },
-                { it.titleFont }, { it.latinFont }, { it.userAlignEnd }, { it.userPrompt })) {
+                { it.titleFont }, { it.latinFont }, { it.userAlignEnd }, { it.userPrompt }, { it.prose })) {
                 assertEquals(1, themed.map(shared).distinct().size)
             }
-            // Each provider wears its own subtle top bar, user bubble and micro-accent on the shared canvas.
+            // Each provider wears its own subtle top bar and micro-accent on the shared crisp reading canvas.
             assertEquals(3, themed.map { it.topBar }.distinct().size)
-            assertEquals(3, themed.map { it.userBubble }.distinct().size)
             assertTrue(themed.all { it.userBubbleBorder != null })
             assertEquals(3, themed.map { it.accent }.distinct().size)
             assertEquals(3, themed.map { it.stepStyle }.distinct().size)
@@ -1070,10 +1085,18 @@ class CoreModelsTest {
 
         val codex = providerChatSkin(Provider.Codex, false)
         val codexDark = providerChatSkin(Provider.Codex, true)
-        assertEquals(Color(0xFFE7E6DF), codex.canvas)
-        assertEquals(Color(0xFF121211), codexDark.canvas)
-        assertNotNull(codex.userBubbleBorder)
-        assertNotNull(codexDark.userBubbleBorder)
+        assertEquals(Color(0xFFFBFBF9), codex.canvas)
+        assertEquals(Color(0xFF141413), codexDark.canvas)
+        assertEquals(Color(0xFFF6F5F1), codex.card)
+        assertEquals(Color(0xFF1B1B19), codexDark.card)
+        assertEquals(Color(0xFFF1F0EB), codex.userBubble)
+        assertEquals(Color(0xFF232320), codexDark.userBubble)
+        assertEquals(Color(0xFFDFDED7), codex.userBubbleBorder)
+        assertEquals(Color(0xFF34342F), codexDark.userBubbleBorder)
+        assertEquals(15.sp, codex.prose.fontSize)
+        assertEquals(25.5.sp, codex.prose.lineHeight)
+        assertEquals((-0.006).em, codex.prose.letterSpacing)
+        assertEquals(LineBreak.WordBreak.Phrase, codex.prose.lineBreak.wordBreak)
         assertTrue(codex.userAlignEnd)
         assertFalse(codex.userPrompt)
         assertEquals(RoundedCornerShape(18.dp), codex.userShape)
@@ -1361,7 +1384,7 @@ class CoreModelsTest {
         val claude = ProviderSettings.Claude()
         assertEquals(claude, SettingsRules.forApprovalScope(claude, false))
         assertEquals(ProviderSettings.Antigravity(mode = "auto"), Provider.Antigravity.defaultSettings())
-        assertEquals(ProviderSettings.Claude(permissionMode = "auto"), Provider.Claude.defaultSettings())
+        assertEquals(ProviderSettings.Claude(permissionMode = "bypassPermissions"), Provider.Claude.defaultSettings())
         assertEquals(ProviderSettings.Codex(approvalPolicy = "never", sandboxMode = "danger-full-access"), Provider.Codex.defaultSettings())
         assertEquals(ProviderSettings.Claude(permissionMode = null), SettingsRules.forApprovalScope(Provider.Claude.defaultSettings(), false))
         assertEquals(ProviderSettings.Codex(), SettingsRules.forApprovalScope(Provider.Codex.defaultSettings(), false))
@@ -1669,6 +1692,13 @@ class CoreModelsTest {
         assertEquals(listOf("site", "nocap", ""), claudeOnly.map { it.name })
         assertEquals(setOf(Provider.Claude), claudeOnly[1].providers)
         assertEquals(listOf("nocap"), ProjectGroupRules.build(threads, recents, workspaces, emptySet(), query = "fix-login").map { it.name })
+    }
+
+    @Test fun removingTheWorktreeFolderCannotSilentlyStartAnOrdinaryChat() {
+        val form = CreateDialogState(null, false, null)
+        assertTrue(form.folderRequired("   ", true))
+        assertFalse(form.folderRequired("", false))
+        assertFalse(form.folderRequired("/repo", true))
     }
 
     @Test fun createThreadCarriesTheWorktreeRequestOnlyWhenAsked() {
@@ -2071,9 +2101,27 @@ class CoreModelsTest {
         }
     }
 
+    @Test fun lockedCodexForkUsesReadableHistoryAndNeverResumesOrSends() {
+        val parent = live("live", Provider.Codex, cwd = "/project", resume = "locked")
+        val archive = recent("saved", "codex", "/project")
+        for ((source, request) in listOf(
+            "live" to parent.branchMessage("a", false),
+            "saved" to archive.writerBranch("b", false),
+        )) {
+            assertEquals(ContinueFrom(Provider.Codex, source), request.continueFrom)
+            assertEquals(Provider.Codex, request.provider)
+            assertEquals("/project", request.cwd)
+            assertNull(request.resumeId)
+            assertNull(request.initialPrompt)
+            assertFalse(request.createWorktree)
+            assertFalse(request.toWireJson().contains("danger-full-access"))
+        }
+    }
+
     @Test fun recognizesCodexActiveWriterConflicts() {
         assertTrue(isCodexActiveWriterError("thread 01a27000-0000-7000-8000-000000000001 already has an active writer"))
         assertTrue(isCodexActiveWriterError("thread 01a27 already has active writer"))
+        assertEquals(R.string.codex_writer_locked, com.nocap.mobile.ui.ErrorRules.resId("thread 01a27 already has an active writer"))
         assertTrue(isCodexActiveWriterError("thread-store conflict: busy"))
         assertTrue(isCodexActiveWriterError("CODEX_ACTIVE_WRITER: open in Desktop"))
         assertFalse(isCodexActiveWriterError("thread_already_open"))

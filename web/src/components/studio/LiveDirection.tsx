@@ -83,7 +83,7 @@ export function liveDirection({ items, provider, activeTurnId, plan = [], stoppi
   const answering = !!writing && (rec(writing.metadata)?.phase === 'final_answer' || writing.text.length > 600);
   // A plan from before the user's message may be just what they corrected.
   const target = steered && time(last(turn, it => it.kind === 'plan')) < time(turn[asked]) ? undefined : planned?.current;
-  const goal = waits ? L(ko, 'Your message counts once the current step is done', '지금 단계가 끝나면 보낸 메시지를 반영합니다')
+  const goal = waits ? L(ko, 'Sent to the current task · Awaiting response', '현재 작업에 전송됨 · 반영 대기 중')
     : answering ? target : (spoken ? words(spoken, 120) : focus?.text.trim().split('\n', 1)[0]) ?? target ?? (steered ? L(ko, 'Working on your message', '보낸 메시지를 반영하는 중') : undefined);
 
   const base = { goal, plan: planned, since };

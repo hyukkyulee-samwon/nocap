@@ -44,7 +44,7 @@ export function AvailabilityBanner({ cap, ko, onError, safeCopy, desktopOnly, on
 
 const LABELS: Record<string, [string, string]> = {
   minimal: ['Minimal', '최소'], low: ['Low', '낮음'], medium: ['Medium', '중간'], high: ['High', '높음'], xhigh: ['XHigh', '매우 높음'],
-  max: ['Max', '최대'], ultra: ['Ultra', '울트라'], priority: ['Fast', '빠르게'], ultrafast: ['Ultrafast', '초고속'],
+  max: ['Max', '최대'], ultra: ['Ultra', '울트라'], priority: ['Fast', '빠르게'], fast: ['Fast', '빠르게'], ultrafast: ['Ultrafast', '초고속'], flex: ['Flex', '유연'],
   'read-only': ['Read-only', '읽기 전용'], 'workspace-write': ['Workspace', '작업공간 쓰기'], 'danger-full-access': ['Full Access', '전체 접근'],
   'on-request': ['On request', '요청 시'], untrusted: ['Untrusted', '신뢰하지 않음'], never: ['Never', '승인 요청 안 함'],
   default: ['Ask', '확인 후 실행'], acceptEdits: ['Accept Edits', '편집 허용'], plan: ['Plan', '계획'], auto: ['Auto', '자동 실행'],
@@ -53,12 +53,17 @@ const LABELS: Record<string, [string, string]> = {
 };
 const AGY_LABELS: Record<string, [string, string]> = { default: ['Ask', '확인 후 실행'], plan: ['Plan', '계획 모드'], 'accept-edits': ['Accept Edits', '자동 편집'], auto: ['Auto', '자동 실행'] };
 const LISTS = {
-  agyModes: ['auto', 'accept-edits', 'plan', 'default'], claudeModes: ['auto', 'bypassPermissions', 'dontAsk', 'acceptEdits', 'plan', 'default'],
+  agyModes: ['auto', 'accept-edits', 'plan', 'default'], claudeModes: ['bypassPermissions', 'auto', 'dontAsk', 'acceptEdits', 'plan', 'default'],
   sandbox: ['danger-full-access', 'workspace-write', 'read-only'], approval: ['never', 'on-request', 'untrusted'],
   apiSandbox: ['read-only', 'workspace-write'], apiApproval: ['on-request', 'untrusted', 'never'],
   efforts: ['low', 'medium', 'high', 'xhigh', 'max'], stdEfforts: ['low', 'medium', 'high'], xhighEfforts: ['low', 'medium', 'high', 'xhigh'],
 };
-const EFFORT_IN_ID = /-(?:low|medium|high|xhigh)$/;
+const EFFORT_IN_ID = /-(?:minimal|low|medium|high|xhigh|max)$/i;
+/** Claude's 1M-context tag: `claude-opus-5-6[1m]`, `opus[1m]`. */
+const untagged = (id: string) => id.replace(/\[1m\]$/i, '');
+/** Codex sends Fast as `priority`, so a saved `fast` is that tier when the model lists only the wire name. */
+const tierIn = (tiers: ModelOption['service_tiers'], saved?: string) =>
+  saved === 'fast' && !tiers.some(tier => tier.id === 'fast') && tiers.some(tier => tier.id === 'priority') ? 'priority' : saved;
 const CLAUDE_MODELS = new Map([['claude-fable-5-2', 'Fable 5.2'], ['claude-opus-5-6', 'Opus 5.6'], ['claude-sonnet-5-6', 'Sonnet 5.6'], ['haiku', 'Haiku']]);
 const CLAUDE_ALIASES = new Map([['fable', 'claude-fable-5-2'], ['opus', 'claude-opus-5-6'], ['sonnet', 'claude-sonnet-5-6']]);
 /** Highest to lowest; the same order the backend uses to clamp a saved effort to what the model supports. */
@@ -76,13 +81,16 @@ function effectiveEffort(saved: string, supported: readonly string[], fallback?:
 // Frozen alias → versioned-ID rewrites only apply when the Mac has not advertised a live catalog that
 // already lists the alias itself (so `opus` stays `opus` and tracks whatever Opus the CLI now resolves).
 // A catalog that lists only some other version of that family wins over the frozen ID.
-const canonicalModel = (provider: ProviderKind, id: string, live?: readonly ModelOption[]) => {
+const canonicalModel = (provider: ProviderKind, id: string, live?: readonly ModelOption[]): string => {
+  const base = untagged(id);
+  if (provider === 'claude' && base !== id) return live?.some(m => m.id === id) ? id : canonicalModel(provider, base, live) + '[1m]';
   const frozen = provider === 'claude' && !live?.some(m => m.id === id) ? CLAUDE_ALIASES.get(id) : undefined;
   if (!frozen || live?.some(m => m.id === frozen)) return frozen ?? id;
   return live?.find(m => m.id.startsWith(`claude-${id}-`))?.id ?? frozen;
 };
-function claudeModelName(id: string, advertised: string) {
+function claudeModelName(id: string, advertised: string): string {
   if (advertised && advertised !== id) return advertised;
+  const base = untagged(id); if (base !== id) return `${claudeModelName(base, '')} (1M)`;
   const known = CLAUDE_MODELS.get(id); if (known) return known;
   const m = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(id);
   return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] ? '.' + m[3] : ''}` : id;
@@ -90,12 +98,12 @@ function claudeModelName(id: string, advertised: string) {
 
 const BASE_AUTO: Record<ProviderKind, ProviderSettings> = {
   codex: { provider: 'codex', approval_policy: 'never', sandbox_mode: 'danger-full-access' },
-  claude: { provider: 'claude', permission_mode: 'auto' },
+  claude: { provider: 'claude', permission_mode: 'bypassPermissions' },
   antigravity: { provider: 'antigravity', mode: 'auto' },
 };
 const MODEL_PATTERNS: Record<ProviderKind, RegExp> = {
   codex: /^(?:gpt-[a-z0-9]+|codex-[a-z0-9]+|o[1-9]\d*)(?:[.-][a-z0-9]+)*$/,
-  claude: /^(?:claude-(?:[a-z0-9]+-)*[a-z0-9]+|fable|opus|sonnet|haiku)$/,
+  claude: /^(?:claude-(?:[a-z0-9]+-)*[a-z0-9]+|fable|opus|sonnet|haiku)(?:\[1m\])?$/,
   antigravity: /^(?:gemini|claude|gpt|agy)-[a-z0-9]+(?:[.-][a-z0-9]+)*$/,
 };
 
@@ -105,8 +113,8 @@ export function apiCreditSettings(settings: ProviderSettings, accountId: string)
     if (!next.sandbox_mode || next.sandbox_mode === 'danger-full-access') next.sandbox_mode = 'workspace-write';
     if (!next.approval_policy || ['never', 'on-failure'].includes(next.approval_policy)) next.approval_policy = 'on-request';
   } else if (next.provider === 'claude') {
-    if (!next.permission_mode || ['bypassPermissions', 'acceptEdits'].includes(next.permission_mode)) next.permission_mode = 'default';
-  } else if (!next.mode || ['auto', 'bypass-permissions'].includes(next.mode)) next.mode = 'default';
+    if (!next.permission_mode || ['auto', 'acceptEdits', 'bypassPermissions', 'dontAsk'].includes(next.permission_mode)) next.permission_mode = 'default';
+  } else if (!next.mode || ['auto', 'accept-edits', 'bypass-permissions'].includes(next.mode)) next.mode = 'default';
   return next;
 }
 
@@ -128,12 +136,13 @@ const TRIGGER: Record<ProviderKind, { shape: string; tone: string }> = {
 };
 const TINTED = 'border-[color-mix(in_srgb,var(--chat-accent)_28%,transparent)] bg-[var(--chat-accent-soft)] text-[var(--chat-accent-ink)]';
 
-const Select = memo(function Select({ icon: Icon, name, value, choices, fallback, emptyLabel, hint, onChange, advertisedOnly, unavailable, allowEmpty = true, variant, accent, locked }: {
+const Select = memo(function Select({ icon: Icon, name, value, choices, fallback, emptyLabel, hint, onChange, advertisedOnly, unavailable, allowEmpty = true, variant, accent, locked, ko = false }: {
   icon?: LucideIcon; name: string; value?: string; choices: Choice[]; fallback: string; emptyLabel?: string; hint?: string; advertisedOnly?: boolean; unavailable?: string; allowEmpty?: boolean;
-  onChange: (value?: string) => void; variant: ProviderKind; accent?: boolean; locked?: boolean;
+  onChange: (value?: string) => void; variant: ProviderKind; accent?: boolean; locked?: boolean; ko?: boolean;
 }) {
   const opt = choices.find(c => c.id === value), custom = !!value && !opt && !advertisedOnly, stale = !!value && !opt && advertisedOnly;
-  const current = opt?.label ?? (custom ? value : stale ? unavailable : fallback);
+  const customLabel = custom ? (LABELS[value]?.[ko ? 1 : 0] ?? value) : undefined;
+  const current = opt?.label ?? (custom ? customLabel : stale ? unavailable : fallback);
   return <label title={`${name} · ${current}${hint ? ' — ' + hint : ''}`}
     className={`relative inline-flex min-w-0 max-w-full items-center gap-1 border font-medium leading-5 transition-colors focus-within:ring-1 focus-within:ring-[var(--border-strong)] ${TRIGGER[variant].shape} ${accent ? TINTED : TRIGGER[variant].tone}`}>
     {Icon && <Icon size={12} aria-hidden="true" className="shrink-0 opacity-80"/>}<span className="max-w-40 truncate">{current}</span>
@@ -141,7 +150,7 @@ const Select = memo(function Select({ icon: Icon, name, value, choices, fallback
     <select disabled={locked} aria-label={name} value={stale ? '__unavailable__' : value ?? ''} onChange={e => onChange(e.target.value || undefined)} className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default">
       {stale && <option value="__unavailable__" disabled hidden>{unavailable}</option>}
       {allowEmpty && <option value="">{emptyLabel ?? fallback}</option>}
-      {custom && <option value={value}>{value}</option>}
+      {custom && <option value={value}>{LABELS[value]?.[ko ? 1 : 0] ?? value}</option>}
       {choices.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
     </select>
   </label>;
@@ -149,15 +158,16 @@ const Select = memo(function Select({ icon: Icon, name, value, choices, fallback
 
 const CLIS = Object.keys(providerStyle) as ProviderKind[];
 /** Which CLI carries this chat on. */
-export const CliPicker = memo(function CliPicker({ provider, capabilities, disabled, ko, onSwitch }: {
-  provider: ProviderKind; capabilities: ProviderCapabilities[]; disabled?: boolean; ko: boolean; onSwitch: (next: ProviderKind) => void;
+export const CliPicker = memo(function CliPicker({ provider, capabilities, disabled, ko, onSwitch, stopsTurn }: {
+  provider: ProviderKind; capabilities: ProviderCapabilities[]; disabled?: boolean; stopsTurn?: boolean; ko: boolean; onSwitch: (next: ProviderKind) => void;
 }) {
   const name = ko ? '이 대화를 이어갈 CLI' : 'CLI for this chat', missing = (id: ProviderKind) => id !== provider && capabilities.find(c => c.provider === id)?.available === false;
-  return <label title={`${name} · ${providerStyle[provider].short}`}
+  const warning = stopsTurn ? (ko ? '현재 답변 중단' : 'Stops current reply') : '';
+  return <label title={`${name} · ${providerStyle[provider].short}${warning ? ' · ' + warning : ''}`}
     className={`relative inline-flex shrink-0 items-center gap-1 border font-medium leading-5 transition-colors focus-within:ring-1 focus-within:ring-[var(--border-strong)] ${TRIGGER[provider].shape} ${TRIGGER[provider].tone} ${disabled ? 'opacity-55' : ''}`}>
-    <ProviderMark provider={provider} size={13}/><span>{providerStyle[provider].short}</span><ChevronDown size={11} aria-hidden="true" className="shrink-0 opacity-45"/>
+    <ProviderMark provider={provider} size={13}/><span className="composer-cli-name">{providerStyle[provider].short}</span><ChevronDown size={11} aria-hidden="true" className="shrink-0 opacity-45"/>
     <select disabled={disabled} aria-label={name} value={provider} onChange={e => onSwitch(e.target.value as ProviderKind)} className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-default">
-      {CLIS.map(id => <option key={id} value={id} disabled={missing(id)}>{providerStyle[id].short}{missing(id) ? (ko ? ' (사용 불가)' : ' (unavailable)') : ''}</option>)}
+      {CLIS.map(id => <option key={id} value={id} disabled={missing(id)}>{providerStyle[id].short}{missing(id) ? (ko ? ' (사용 불가)' : ' (unavailable)') : id !== provider && warning ? ' · ' + warning : ''}</option>)}
     </select>
   </label>;
 });
@@ -215,13 +225,20 @@ export default memo(function ProviderControlsBar({
   const advertised = (id?: string, cat = models) => {
     if (!id) return undefined;
     const hit = cat.find(m => m.id === id) ?? cat.find(m => canonical(m.id) === id);
-    if (hit || provider !== 'claude') return hit;
+    if (hit) return hit;
+    if (agy) {
+      const eff = settings.effort || 'high';
+      return cat.find(m => m.id === `${id}-${eff}`) ?? cat.find(m => m.id.startsWith(`${id}-`) && EFFORT_IN_ID.test(m.id));
+    }
+    if (provider !== 'claude') return undefined;
     // A running thread reports the resolved ID (claude-opus-5-6) while the live catalog lists the alias (opus).
     const name = claudeModelName(id, '');
     return name === id ? undefined : cat.find(m => claudeModelName(m.id, m.display_name) === name);
   };
   const defaultModel = models.find(m => m.is_default), effectiveModel = model ?? (nativeApi ? apiDefaultModel(provider, apiDefaultModels ?? apiModelChoices) : runningId);
-  const selected = effectiveModel ? advertised(effectiveModel) : defaultModel;
+  // A catalog that lists only the untagged model still says which efforts its 1M variant takes.
+  const selected = effectiveModel ? advertised(effectiveModel) ?? advertised(untagged(effectiveModel)) : defaultModel;
+  const taggedModel = provider === 'claude' && !privacy && model && untagged(model) !== model && !advertised(model) ? model : undefined;
   const { modelsById, modelChoices } = useMemo(() => {
     // Claude: a live catalog from the Mac is authoritative (new models show their advertised names);
     // the frozen CLAUDE_MODELS list is only an offline fallback.
@@ -229,12 +246,13 @@ export default memo(function ProviderControlsBar({
     for (const m of models) map.set(m.id, provider === 'claude' ? claudeModelName(m.id, m.display_name) : m.display_name);
     if (agy && !nativeApi && !privacy && !models.length) for (const id of observedModels) map.set(id, id);
     if (apiMode) for (const id of [...CREDIT_MODELS[provider], ...apiModelChoices].map(x => canonicalModel(provider, x, models))) if (!map.has(id)) map.set(id, id);
+    if (taggedModel) { const base = map.get(untagged(taggedModel)); map.set(taggedModel, base ? `${base} (1M)` : claudeModelName(taggedModel, '')); }
     return { modelsById: map, modelChoices: Array.from(map, ([id, lbl]) => ({ id, label: lbl })) };
-  }, [provider, models, agy, nativeApi, privacy, observedModels, apiMode, apiModelChoices]);
+  }, [provider, models, agy, nativeApi, privacy, observedModels, apiMode, apiModelChoices, taggedModel]);
   const effortsFor = (opt?: ModelOption, id = opt?.id, useNative = nativeApi) => {
     if (useNative) return apiEfforts(provider, id, settings.effort);
     if ((provider === 'codex' && /^gpt-4/i.test(id ?? '')) || (agy && id && EFFORT_IN_ID.test(id))) return EMPTY_STR;
-    if (opt) return id?.startsWith('gemini-') || id?.startsWith('o4-mini') ? opt.supported_efforts.filter(e => e !== 'xhigh') : opt.supported_efforts;
+    if (opt) return id?.startsWith('o4-mini') ? opt.supported_efforts.filter(e => e !== 'xhigh') : opt.supported_efforts;
     return provider === 'codex' ? EMPTY_STR : LISTS.efforts;
   };
   const optLists = useMemo(() => {
@@ -252,7 +270,7 @@ export default memo(function ProviderControlsBar({
     if (selector && next.provider === 'codex') delete next.service_tier;
     if (next.model) {
       const id = canonical(next.model);
-      const cliOk = cliModels.some(m => canonical(m.id) === id) || (provider === 'claude' && CLAUDE_MODELS.has(id)) || (agy && !cliModels.length && observedModels.includes(id));
+      const cliOk = cliModels.some(m => canonical(m.id) === id) || (provider === 'claude' && (CLAUDE_MODELS.has(untagged(id)) || cliModels.some(m => canonical(m.id) === untagged(id)))) || (agy && !cliModels.length && observedModels.includes(id));
       const apiSet = new Set([...CREDIT_MODELS[provider], ...(apiModelsForAccount?.(selector ?? '') ?? apiModelChoices)].map(canonical));
       if (!(selector ? apiSet.has(id) || (provider === 'claude' && cliOk) : cliOk)) delete next.model;
     }
@@ -260,7 +278,8 @@ export default memo(function ProviderControlsBar({
   }
   function changeModel(nextModel?: string) {
     const next = { ...settings, model: nextModel }, eff = nextModel ?? runningId, opt = eff ? advertised(eff) : defaultModel;
-    if (next.provider === 'codex' && !opt?.service_tiers.some(tier => tier.id === next.service_tier)) delete next.service_tier;
+    const tiers = opt?.service_tiers ?? [];
+    if (next.provider === 'codex' && !tiers.some(tier => tier.id === tierIn(tiers, next.service_tier))) delete next.service_tier;
     onChange(next);
   }
   const unavailable = t('사용 불가', 'Unavailable'), hiddenModel = t('모델 숨김', 'Model hidden'), resolved = (s: string) => s + t(' (기본)', ' (default)');
@@ -271,7 +290,8 @@ export default memo(function ProviderControlsBar({
   const defaultLabel = (defaultModel && (modelsById.get(canonical(defaultModel.id)) ?? defaultModel.display_name)) ?? t('기본 모델', 'Default model'), modelFallback = runningLabel ?? defaultLabel;
   // The empty option means "not pinned". While a model is pinned, the running one is that pin, so it says nothing about the default.
   const unpinned = model ? defaultLabel : modelFallback, unpinnedLabel = unpinned === model || modelChoices.some(c => c.label === unpinned) ? resolved(unpinned) : unpinned;
-  const defApproval = apiMode ? 'on-request' : 'never', defSandbox = apiMode ? 'workspace-write' : 'danger-full-access', defMode = apiMode ? 'default' : 'auto';
+  const defApproval = apiMode ? 'on-request' : 'never', defSandbox = apiMode ? 'workspace-write' : 'danger-full-access', defMode = apiMode ? 'default' : provider === 'claude' ? 'bypassPermissions' : 'auto';
+  const cliDefault = t('CLI 기본값', 'CLI default');
   const glyph = (icon: LucideIcon) => (agy ? icon : undefined);
   const savedEffort = settings.effort, effortName = t('추론 강도', 'Reasoning effort'), effortIds = optLists.effort.map(c => c.id);
   const clampedEffort = !!savedEffort && effortIds.length > 0 && !effortIds.includes(savedEffort);
@@ -281,21 +301,21 @@ export default memo(function ProviderControlsBar({
     : t(`이 모델은 추론 강도를 사용하지 않습니다. 저장된 '${label(savedEffort)}' 설정은 유지됩니다.`, `This model does not use reasoning effort. Your saved ${label(savedEffort)} preference is kept.`);
   const secondary = <>
     <fieldset disabled={disabled || !cap?.available} aria-label={t('실행 설정', 'Execution settings')} className="flex min-w-0 flex-wrap items-center gap-1 disabled:opacity-55">
-      {optLists.effort.length > 0 && <Select variant={provider} icon={glyph(Brain)} name={effortName} hint={clampedEffort ? effortHint : undefined} choices={optLists.effort} fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : t('자동 강도', 'Auto effort')} value={savedEffort} advertisedOnly
+      {optLists.effort.length > 0 && <Select ko={ko} variant={provider} icon={glyph(Brain)} name={effortName} hint={clampedEffort ? effortHint : undefined} choices={optLists.effort} fallback={selected?.default_effort ? resolved(label(selected.default_effort)) : t('자동 강도', 'Auto effort')} value={savedEffort} advertisedOnly
         unavailable={usedEffort ? label(usedEffort) + t(' (자동 조정)', ' (clamped)') : t('자동 강도', 'Auto effort')} onChange={effort => onChange({ ...settings, effort })}/>}
       {!optLists.effort.length && savedEffort && <span title={effortHint} aria-label={`${effortName} · ${effortHint}`} className="inline-flex cursor-default items-center gap-1 px-2 py-1 text-[11px] leading-5 text-[var(--ink-muted)]">
         <Brain size={12} aria-hidden="true" className="shrink-0 opacity-60"/>{t('강도 미사용', 'Effort unused')}
       </span>}
       {provider === 'codex' && <>
-        {!nativeApi && optLists.speed.length > 0 && <Select variant={provider} icon={Zap} name={t('속도', 'Speed')} value={settings.service_tier} advertisedOnly unavailable={unavailable} fallback={resolved(t('표준', 'Standard'))} choices={optLists.speed} onChange={service_tier => onChange({ ...settings, service_tier })}/>}
-        <Select variant={provider} allowEmpty={false} icon={Shield} name={t('샌드박스', 'Sandbox')} value={settings.sandbox_mode ?? defSandbox} fallback={label(defSandbox)} advertisedOnly={apiMode} unavailable={unavailable} choices={optLists.sandbox} onChange={sandbox_mode => onChange({ ...settings, sandbox_mode: sandbox_mode ?? defSandbox })}/>
-        <Select variant={provider} allowEmpty={false} icon={LockKeyhole} name={t('승인 정책', 'Approval policy')} value={settings.approval_policy ?? defApproval} fallback={label(defApproval)} advertisedOnly={apiMode} unavailable={unavailable} choices={optLists.approval} onChange={approval_policy => onChange({ ...settings, approval_policy: approval_policy ?? defApproval })}/>
+        {!nativeApi && optLists.speed.length > 0 && <Select ko={ko} variant={provider} icon={Zap} name={t('속도', 'Speed')} value={tierIn(selected?.service_tiers ?? [], settings.service_tier)} advertisedOnly unavailable={unavailable} fallback={resolved(t('표준', 'Standard'))} choices={optLists.speed} onChange={service_tier => onChange({ ...settings, service_tier })}/>}
+        <Select ko={ko} variant={provider} allowEmpty={!apiMode} icon={Shield} name={t('샌드박스', 'Sandbox')} value={apiMode ? (settings.sandbox_mode ?? defSandbox) : settings.sandbox_mode} fallback={apiMode ? label(defSandbox) : cliDefault} advertisedOnly={apiMode} unavailable={unavailable} choices={optLists.sandbox} onChange={sandbox_mode => onChange({ ...settings, sandbox_mode: apiMode ? (sandbox_mode ?? defSandbox) : sandbox_mode })}/>
+        <Select ko={ko} variant={provider} allowEmpty={!apiMode} icon={LockKeyhole} name={t('승인 정책', 'Approval policy')} value={apiMode ? (settings.approval_policy ?? defApproval) : settings.approval_policy} fallback={apiMode ? label(defApproval) : cliDefault} advertisedOnly={apiMode} unavailable={unavailable} choices={optLists.approval} onChange={approval_policy => onChange({ ...settings, approval_policy: apiMode ? (approval_policy ?? defApproval) : approval_policy })}/>
       </>}
-      {provider === 'claude' && <Select variant={provider} allowEmpty={false} icon={Shield} name={t('권한 모드', 'Permission mode')} fallback={label(defMode)} choices={optLists.claudeMode} value={settings.permission_mode ?? defMode} onChange={permission_mode => onChange({ ...settings, permission_mode: permission_mode ?? defMode })}/>}
-      {agy && <Select variant={provider} allowEmpty={false} icon={Gauge} name={t('모드', 'Mode')} fallback={label(defMode)} choices={optLists.agyMode} value={settings.mode ?? defMode} advertisedOnly unavailable={unavailable} onChange={mode => onChange({ ...settings, mode: mode ?? defMode })}/>}
+      {provider === 'claude' && <Select ko={ko} variant={provider} allowEmpty={!apiMode} icon={Shield} name={t('권한 모드', 'Permission mode')} fallback={apiMode ? label(defMode) : cliDefault} choices={optLists.claudeMode} value={apiMode ? (settings.permission_mode ?? defMode) : settings.permission_mode} onChange={permission_mode => onChange({ ...settings, permission_mode: apiMode ? (permission_mode ?? defMode) : permission_mode })}/>}
+      {agy && <Select ko={ko} variant={provider} allowEmpty={!apiMode} icon={Gauge} name={t('모드', 'Mode')} fallback={apiMode ? label(defMode) : cliDefault} choices={optLists.agyMode} value={apiMode ? (settings.mode ?? defMode) : settings.mode} advertisedOnly unavailable={unavailable} onChange={mode => onChange({ ...settings, mode: apiMode ? (mode ?? defMode) : mode })}/>}
     </fieldset>
     {(!!apiCreditChoices?.length || apiMode) && <fieldset disabled={billingDisabled} className="min-w-0 disabled:opacity-55">
-      <Select variant={provider} icon={KeyRound} accent={apiMode} name={t('과금 방식', 'Billing mode')} fallback={t('구독 쿼터', 'Subscription quota')} unavailable={t('키 삭제/소진됨 · 구독으로 전환', 'Key unavailable · switch to subscription')} advertisedOnly hint={BILLING_HINTS[provider][ko ? 1 : 0]} value={settings.api_credit_account_id} choices={apiCreditChoices ?? EMPTY_CHOICES} onChange={changeBilling}/>
+      <Select ko={ko} variant={provider} icon={KeyRound} accent={apiMode} name={t('과금 방식', 'Billing mode')} fallback={t('구독 쿼터', 'Subscription quota')} unavailable={t('키 삭제/소진됨 · 구독으로 전환', 'Key unavailable · switch to subscription')} advertisedOnly hint={BILLING_HINTS[provider][ko ? 1 : 0]} value={settings.api_credit_account_id} choices={apiCreditChoices ?? EMPTY_CHOICES} onChange={changeBilling}/>
     </fieldset>}
   </>;
   return <div className={renderSecondary ? 'flex min-w-0 flex-1 items-center gap-1' : 'flex min-w-0 max-w-full flex-wrap items-center gap-1'}>
@@ -311,7 +331,7 @@ export default memo(function ProviderControlsBar({
             onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.preventDefault(); }}/>
           {!privacy && <datalist id={suggestionsId}>{observedModels.map(id => <option key={id} value={id}/>)}</datalist>}
         </label>
-      ) : <Select variant={provider} accent={agy} icon={glyph(Cpu)} name={t('모델', 'Model')} value={model ? (advertised(model)?.id ?? model) : undefined} advertisedOnly={nativeApi || privacy} unavailable={privacy ? hiddenModel : unavailable} fallback={modelFallback} emptyLabel={unpinnedLabel} choices={modelChoices} onChange={changeModel}/>}
+      ) : <Select ko={ko} variant={provider} accent={agy} icon={glyph(Cpu)} name={t('모델', 'Model')} value={model ? (advertised(model)?.id ?? model) : undefined} advertisedOnly={nativeApi || privacy} unavailable={privacy ? hiddenModel : unavailable} fallback={modelFallback} emptyLabel={unpinnedLabel} choices={modelChoices} onChange={changeModel}/>}
     </fieldset>
     {renderSecondary ? renderSecondary(secondary) : secondary}
   </div>;

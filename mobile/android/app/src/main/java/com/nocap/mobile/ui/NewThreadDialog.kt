@@ -95,6 +95,8 @@ internal class CreateDialogState(attemptId: String?, opening: Boolean, ack: Comm
         return true
     }
 
+    fun folderRequired(cwd: String, worktree: Boolean) = worktree && cwd.isBlank()
+
     fun folder(current: String, chosen: Boolean, offered: List<RecentWorkspace>) =
         if (!chosen && suggestFolder) offered.firstOrNull()?.path.orEmpty() else current
 }
@@ -151,12 +153,14 @@ internal fun NewThreadDialog(
     LaunchedEffect(form.result) { if (form.result?.ok == true) onDismiss() }
     LaunchedEffect(offered, form.suggestFolder) { cwd = form.folder(cwd, cwdChosen, offered) }
     val capability = capabilities.find { it.provider == provider }
-    val canStart = enabled && form.editable && capability?.available == true
+    val needsFolder = form.folderRequired(cwd, worktree)
+    val canStart = enabled && form.editable && capability?.available == true && !needsFolder
     var confirmRetry by remember(attemptId, form.needsConfirmation) { mutableStateOf(false) }
     fun start(confirmed: Boolean) {
+        if (!canStart) return
         confirmRetry = !form.start(confirmed) { prior ->
-            val folder = cwd.takeIf { it.isNotBlank() }
-            onCreate(provider, folder, settings, prompt.takeIf { it.isNotBlank() }, worktree && folder != null, prior)?.let {
+            val folder = cwd.trim().takeIf { it.isNotBlank() }
+            onCreate(provider, folder, settings, prompt.takeIf { it.isNotBlank() }, worktree, prior)?.let {
                 attemptId = it
                 refusal = null
             }
@@ -197,7 +201,9 @@ internal fun NewThreadDialog(
             UnavailableBanner(capability)
             InstrumentWell(padding = PaddingValues(8.dp), spacing = 8.dp) {
                 OutlinedTextField(cwd, { cwd = it; cwdChosen = true }, Modifier.fillMaxWidth(),
-                    enabled = form.editable, label = { Text(stringResource(R.string.workspace_path)) }, singleLine = true)
+                    enabled = form.editable, label = { Text(stringResource(if (worktree) R.string.workspace else R.string.workspace_path)) },
+                    isError = needsFolder, singleLine = true)
+                if (needsFolder) Text(stringResource(R.string.error_cwd_required), color = MaterialTheme.colorScheme.error)
                 if (offered.isNotEmpty()) {
                     val searchable = offered.size > VISIBLE_WORKSPACES
                     if (searchable) {
@@ -229,8 +235,8 @@ internal fun NewThreadDialog(
                 }
             }
             // Isolation needs a folder to cut the worktree from, and a pairing that may start chats.
-            if (cwd.isNotBlank() && (enabled || opening)) {
-                Surface(checked = worktree, onCheckedChange = { worktree = it }, enabled = form.editable, modifier = Modifier.fillMaxWidth(),
+            if ((worktree || cwd.isNotBlank()) && (enabled || opening)) {
+                Surface(checked = worktree, onCheckedChange = { worktree = it; if (it) cwdChosen = true }, enabled = form.editable, modifier = Modifier.fillMaxWidth(),
                     shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
                     Row(Modifier.padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically,

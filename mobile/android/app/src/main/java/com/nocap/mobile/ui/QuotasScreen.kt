@@ -2891,12 +2891,12 @@ private fun AlertSettingsDialog(
                     tr("5h/주간 리셋, 카운트다운, 리셋권 만료 (뉴스 제외)", "5h/weekly resets, countdowns, banked resets (no news)"),
                 ) { prefs(null, it, null) }
                 SettingSwitchRow(
-                    tr("화면 잠금 중에도 실시간 알림 유지", "Keep live alerts while locked"),
+                    stringResource(R.string.keep_connection),
                     ui.backgroundKeepAlive,
                     if (ui.backgroundKeepAlive) {
                         tr("켜짐 · 화면 잠금 중에도 저전력 연결을 유지합니다", "On · Keeps a low-power connection while locked")
                     } else {
-                        tr("꺼짐 (배터리 절약 · 권장) · 앱을 닫으면 15초 후 연결을 종료합니다", "Off (battery saver · recommended) · Disconnects 15s after leaving the app")
+                        stringResource(R.string.keep_connection_off)
                     },
                 ) { prefs(null, null, it) }
                 BatteryOptimizationButton(backgroundKeepAlive = ui.backgroundKeepAlive)

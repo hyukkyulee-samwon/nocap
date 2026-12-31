@@ -1,9 +1,12 @@
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { api } from './api';
-import type { ApprovalRequest, ChatItem, ProviderCapabilities, ProviderKind, RemoteStatus } from './types';
+import type { ApprovalRequest, ChatItem, ProviderCapabilities, ProviderKind, RemoteStatus, SwarmSnapshot } from './types';
+import MarkdownContent, { isLocalPreview, renderMarkdownLink, safeMarkdownUrlTransform, type NocapCustomLinkDetail } from './components/MarkdownContent';
+import { decodeFileUriPath } from './components/SessionsView';
+import SwarmBoardModal from './components/studio/SwarmBoardModal';
 import ChatItemRenderer, { failedPatchMessage } from './components/studio/ChatItemRenderer';
-import ProviderControlsBar, { apiCreditSettings, apiDefaultModel, apiEfforts, codexApiDefault } from './components/studio/ProviderControlsBar';
+import ProviderControlsBar, { apiCreditSettings, apiDefaultModel, apiEfforts, codexApiDefault, defaultSettingsFor } from './components/studio/ProviderControlsBar';
 import RemotePairingModal, { pairingAfterStatus } from './components/studio/RemotePairingModal';
 import { CommandPalette } from './components/InstrumentPrimitives';
 import ApprovalCard from './components/studio/ApprovalCard';
@@ -19,6 +22,24 @@ interface BunTestApi {
 }
 const bunTestModuleId: string = 'bun:test';
 const { expect, spyOn, test } = (await import(/* @vite-ignore */ bunTestModuleId)) as BunTestApi;
+
+test('Korean particles stay outside bold quoted labels, even with copied star escapes', () => {
+  const render = (text: string) => renderToStaticMarkup(<MarkdownContent text={text} ko={false}/>);
+  for (const stars of ['**', '\\*\\*']) {
+    const html = render(`알림이 늦게 오면 nocap에서 ${stars}"연결됨" → "백그라운드 절전 해제"${stars}를 눌러 주세요.`);
+    expect(html).toContain('nocap에서 <strong>&quot;연결됨&quot; → &quot;백그라운드 절전 해제&quot;</strong>를 눌러 주세요.');
+  }
+  expect(render('**설정(권장)**을 보고 **“닫기”**를 누르면 **끝**입니다.'))
+    .toContain('<strong>설정(권장)</strong>을 보고 <strong>“닫기”</strong>를 누르면 <strong>끝</strong>입니다.');
+  expect(render('선택은**“설정”**.')).toContain('선택은<strong>“설정”</strong>.');
+  expect(render('| 단계 |\n| --- |\n| **‘연결됨’**에서 |')).toContain('<strong>‘연결됨’</strong>에서');
+  expect(render('**[문서](https://example.com)**를')).toContain('문서</a></strong>를');
+  expect(render('**`설정`**을')).toContain('설정</code></strong>을');
+  for (const literal of ['**“입력 중”', '\\*\\*literal\\*\\*', '2 ** 3 ** 4', '`**“설정”**을`',
+    '```md\n**“설정”**을\n```', '**시작\n“여기”**를', '***']) {
+    expect(render(literal)).not.toContain('<strong>');
+  }
+});
 
 test('in short zoomed windows the command list shrinks and scrolls inside the dialog', () => {
   const items = Array.from({ length: 30 }, (_, i) => ({ id: String(i), label: '명령 ' + i, group: '앱', onRun() {} }));
@@ -152,7 +173,41 @@ test('a Codex question named constructor starts unanswered', () => {
   const html = renderToStaticMarkup(<ApprovalCard ko={false} resolve={async () => {}} approval={{ approval_id: 'a', thread_id: 't',
     provider: 'codex', kind: 'user_input', title: 'Question', options: [], questions: [question], revision: 1, created_at: '' }}/>);
   expect(html).toContain('Which constructor?');
+  expect(html).toContain('Other…');
   expect(html).toContain('disabled="">Answer');
+});
+
+test('Antigravity ACP bare model family matches the advertised effort-suffixed model label', () => {
+  const cap: ProviderCapabilities = {
+    provider: 'antigravity', available: true, surface: 'agy_stream_json', supports_streaming: true, supports_steer: true,
+    supports_interrupt: true, supports_approvals: true, supports_live_settings: false,
+    models: [
+      { id: 'gemini-4-neon-high', display_name: 'Gemini Neon (High)', supported_efforts: [], service_tiers: [], is_default: false },
+      { id: 'gemini-4-carbon-high', display_name: 'Gemini Carbon (High)', supported_efforts: [], service_tiers: [], is_default: false },
+    ],
+    permission_modes: ['default', 'plan', 'accept-edits', 'auto'], approval_policies: [], sandbox_modes: [], slash_commands: [], observed_at: '',
+  };
+  const html = renderToStaticMarkup(<ProviderControlsBar settings={{ provider: 'antigravity' }} runningModel="gemini-4-carbon" cap={cap} ko={false} onChange={() => {}}/>);
+  expect(html).toContain('Gemini Carbon (High) (default)');
+  expect(html).toContain('CLI default');
+});
+
+test('ProviderControlsBar renders full YOLO defaults across Codex, Claude, and Antigravity and safe Ask defaults in API credit mode', () => {
+  for (const ko of [false, true]) {
+    const codexHtml = renderToStaticMarkup(<ProviderControlsBar settings={defaultSettingsFor('codex')} ko={ko} onChange={() => {}}/>);
+    expect(codexHtml).toContain(ko ? 'value="danger-full-access" selected="">전체 접근<' : 'value="danger-full-access" selected="">Full Access<');
+    expect(codexHtml).toContain(ko ? 'value="never" selected="">승인 요청 안 함<' : 'value="never" selected="">Never<');
+
+    const claudeHtml = renderToStaticMarkup(<ProviderControlsBar settings={defaultSettingsFor('claude')} ko={ko} onChange={() => {}}/>);
+    expect(claudeHtml).toContain(ko ? 'value="bypassPermissions" selected="">권한 검사 생략<' : 'value="bypassPermissions" selected="">Bypass<');
+    expect(claudeHtml.indexOf('value="bypassPermissions"') < claudeHtml.indexOf('value="auto"')).toBe(true);
+
+    const claudeApiHtml = renderToStaticMarkup(<ProviderControlsBar settings={apiCreditSettings(defaultSettingsFor('claude'), 'credit-1')} ko={ko} onChange={() => {}}/>);
+    expect(claudeApiHtml).toContain(ko ? 'value="default" selected="">확인 후 실행<' : 'value="default" selected="">Ask<');
+
+    const agyHtml = renderToStaticMarkup(<ProviderControlsBar settings={defaultSettingsFor('antigravity')} ko={ko} onChange={() => {}}/>);
+    expect(agyHtml).toContain(ko ? 'value="auto" selected="">자동 실행<' : 'value="auto" selected="">Auto<');
+  }
 });
 
 test('an approval of Codex is named after what it asks for', () => {
@@ -337,4 +392,196 @@ test('a newly detected device takes precedence over tunnel changes and stays pai
   expect(joined).toEqual({ ...pending, joinedId: 'new' });
   expect(pairingAfterStatus(joined, { ...remote, devices, listening: false })).toBe(joined);
   expect(pairingAfterStatus(joined, remote)).toBe(null);
+});
+
+test('MarkdownContent preserves sidecar, conversation and file URLs without rendering empty href="" and blocks dangerous schemes', () => {
+  const swarmUrl = 'sidecar://swarm/swarm_board/?auto_open=false';
+  const convUrl = 'conversation://00000000-0000-4000-8000-000000000007';
+  const fileUrl = 'file:///Users/test/a.rs#L10';
+  const md = [
+    `[Open the Swarm UI](${swarmUrl})`,
+    `[Worker 1](${convUrl})`,
+    `[a.rs](${fileUrl})`,
+    '[Safe HTTPS](https://example.com/docs)',
+    '[XSS JS](javascript:alert(1))',
+    '[XSS Data](data:text/html,<script>alert(1)</script>)',
+    '[XSS VB](vbscript:msgbox(1))',
+  ].join(' · ');
+
+  expect(safeMarkdownUrlTransform(`  ${swarmUrl}\n`)).toBe(swarmUrl);
+  expect(safeMarkdownUrlTransform(convUrl)).toBe(convUrl);
+  expect(safeMarkdownUrlTransform(fileUrl)).toBe(fileUrl);
+  expect(safeMarkdownUrlTransform('#section-1')).toBe('#section-1');
+  expect(safeMarkdownUrlTransform('/api/sessions/antigravity/id/swarm')).toBe('/api/sessions/antigravity/id/swarm');
+  expect(safeMarkdownUrlTransform('javascript:alert(1)')).toBe('');
+  expect(safeMarkdownUrlTransform('  JaVaScRiPt:alert(1) ')).toBe('');
+  expect(safeMarkdownUrlTransform('java\tscript:alert(1)')).toBe('');
+  expect(safeMarkdownUrlTransform('data:text/html,hi')).toBe('');
+  expect(safeMarkdownUrlTransform('vbscript:msgbox(1)')).toBe('');
+
+  const html = renderToStaticMarkup(<MarkdownContent text={md} ko={false}/>);
+  expect(html).toContain(`href="${swarmUrl}"`);
+  expect(html).toContain('>Open the Swarm UI</a>');
+  expect(html).toContain(`href="${convUrl}"`);
+  expect(html).toContain('>Worker 1</a>');
+  expect(html).toContain(`href="${fileUrl}"`);
+  expect(html).toContain(`title="${fileUrl}"`);
+  expect(html).toContain('href="https://example.com/docs"');
+  expect(html).not.toContain('href=""');
+  expect(html).not.toContain('javascript:');
+  expect(html).not.toContain('data:text/html');
+  expect(html).not.toContain('vbscript:');
+  expect(html).toContain('<span class="text-[var(--ink-secondary)]">XSS JS</span>');
+  expect(html).toContain('<span class="text-[var(--ink-secondary)]">XSS Data</span>');
+  expect(html).toContain('<span class="text-[var(--ink-secondary)]">XSS VB</span>');
+});
+
+test('clicking custom Markdown links dispatches nocap:custom-link and decodes percent-encoded file paths', () => {
+  const swarmUrl = 'sidecar://swarm/swarm_board/?auto_open=false';
+  const convId = '00000000-0000-4000-8000-000000000007';
+  const convUrl = `conversation://${convId}`;
+  const koreanFileUrl = 'file:///Users/example/Documents/sample/%EC%83%98%ED%94%8C%20%ED%8F%B4%EB%8D%94/src/main.rs#L10';
+
+  const host = new EventTarget();
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: host });
+  const received: NocapCustomLinkDetail[] = [];
+  const listener = (ev: Event) => {
+    received.push((ev as CustomEvent<NocapCustomLinkDetail>).detail);
+  };
+  host.addEventListener('nocap:custom-link', listener);
+  try {
+    for (const href of [swarmUrl, convUrl, koreanFileUrl]) {
+      const linkEl = renderMarkdownLink({ href, children: 'Click' }) as React.ReactElement<{
+        href?: string;
+        onClick?: (e: { preventDefault(): void; stopPropagation(): void }) => void;
+      }>;
+      expect(linkEl.type).toBe('a');
+      expect(linkEl.props.href).toBe(href);
+      let prevented = false;
+      let stopped = false;
+      linkEl.props.onClick?.({
+        preventDefault() { prevented = true; },
+        stopPropagation() { stopped = true; },
+      });
+      expect(prevented).toBe(true);
+      expect(stopped).toBe(true);
+    }
+
+    const blockedEl = renderMarkdownLink({ href: 'javascript:alert(1)', children: 'Blocked' }) as React.ReactElement<{ href?: string }>;
+    expect(blockedEl.type).toBe('span');
+    expect(blockedEl.props.href).toBe(undefined);
+  } finally {
+    host.removeEventListener('nocap:custom-link', listener);
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  }
+
+  expect(received).toEqual([
+    { kind: 'swarm', href: swarmUrl },
+    { kind: 'conversation', id: convId, href: convUrl },
+    { kind: 'file', href: koreanFileUrl },
+  ]);
+  expect(decodeFileUriPath(koreanFileUrl)).toBe('/Users/example/Documents/sample/샘플 폴더/src/main.rs');
+  expect(decodeFileUriPath('file:///Users/test/a.rs#L10')).toBe('/Users/test/a.rs');
+});
+
+test('SwarmBoardModal renders overview groups, roster states, screenshots and board preview in English and Korean', () => {
+  const snapshot: SwarmSnapshot = {
+    available: true,
+    swarm_id: 'swarm-123',
+    title: 'Fallback Swarm Title',
+    head: 4,
+    plan: {
+      goal: { title: 'Ship Native Swarm UI', line: 'Bridge sidecar:// links and render live roster + board.' },
+      tasks: { 'coder-a': 'Backend swarm parser', 'coder-b': 'Frontend modal & Markdown links' },
+      threads: [{ id: 'g1', title: 'Full-Stack Swarm Integration', goal: 'End-to-end swarm viewer', tasks: ['coder-a', 'coder-b'] }],
+    },
+    members: [
+      {
+        name: 'coordinator',
+        conversation_id: 'conv-coord',
+        role: 'coordinator',
+        model: 'Gemini Neon (High)',
+        state: 'waiting',
+        killed: false,
+        last_read_seq: 4,
+      },
+      {
+        name: 'coder-b',
+        conversation_id: 'conv-b',
+        role: 'worker',
+        model: 'Gemini Neon (High)',
+        workspace_mode: 'share',
+        state: 'working',
+        killed: false,
+        last_read_seq: 3,
+        task: 'Frontend modal & Markdown links',
+      },
+    ],
+    board: [
+      { seq: 4, agent: 'coder-b', kind: 'status', text: 'Completed SwarmBoardModal UI', time: '2026-12-30T04:30:00Z', mentions: ['coordinator'] },
+    ],
+    screenshots: [
+      { seq: 2, agent: 'coder-b', caption: 'Swarm modal screenshot', url: '/api/sessions/antigravity/conv-coord/swarm/screenshots/1.png' },
+    ],
+  };
+
+  const enHtml = renderToStaticMarkup(
+    <SwarmBoardModal
+      sessionId="conv-coord"
+      ko={false}
+      initialSnapshot={snapshot}
+      onClose={() => {}}
+      onOpenConversation={() => {}}
+      onOpenInNativeApp={() => {}}
+    />,
+  );
+  for (const text of [
+    'Ship Native Swarm UI',
+    'Bridge sidecar:// links and render live roster + board.',
+    '2 members',
+    '1 working',
+    '#4 messages',
+    'Full-Stack Swarm Integration',
+    '@coder-b',
+    'Waiting',
+    'Working',
+    'read #3 / #4',
+    'View Chat',
+    'Open in Antigravity',
+    'Swarm modal screenshot',
+    'Completed SwarmBoardModal UI',
+    'View full board -&gt;',
+  ]) {
+    expect(enHtml).toContain(text);
+  }
+
+  const koHtml = renderToStaticMarkup(
+    <SwarmBoardModal
+      sessionId="conv-coord"
+      ko
+      initialSnapshot={snapshot}
+      onClose={() => {}}
+      onOpenConversation={() => {}}
+      onOpenInNativeApp={() => {}}
+    />,
+  );
+  for (const text of ['팀원 2명', '작업 중 1', '개요', '메시지 보드', '팀원 상태', '대기', '작업 중', '대화 열기', '원본 앱에서 열기']) {
+    expect(koHtml).toContain(text);
+  }
+});
+
+test('Mac screenshots use the local preview loader, attachments and external URLs stay separate', () => {
+  for (const path of ['/tmp/nocap-input-preview.png', 'file:///Users/me/화면%20보기.JPG', '/private/tmp/image.webp']) {
+    expect(isLocalPreview(path)).toBe(true);
+    const html = renderToStaticMarkup(<MarkdownContent text={`![화면](${path})`} ko/>);
+    expect(html).toContain('aria-busy="true"');
+    expect(html).not.toContain('<img');
+  }
+  for (const path of ['/api/harness/attachments/a.png', 'https://x.dev/a.png', '//x.dev/a.png', 'file://host/a.png', '/tmp/a.svg'])
+    expect(isLocalPreview(path)).toBe(false);
+  const other = renderToStaticMarkup(<MarkdownContent text="![a](/api/harness/attachments/a.png) ![b](https://example.com/b.png)" ko/>);
+  expect(other).toContain('src="/api/harness/attachments/a.png"');
+  expect(other).toContain('외부 이미지 불러오기');
 });

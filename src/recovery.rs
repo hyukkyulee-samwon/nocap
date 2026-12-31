@@ -1,19 +1,14 @@
-//! Manual 1-click interrupted session recovery.
-//!
-//! Hard safety invariants:
-//! - NEVER auto-resend on restart, reconnect, or mount.
-//! - NEVER restore stale approvals.
-//! - ALWAYS require explicit user action with a non-empty `command_id`.
-//! - ALWAYS reuse the existing thread's `native_resume_id` via `HarnessManager::send_turn`.
-//! - ALWAYS scrub secrets/PII via `vault::redact_secrets_in_text` + `public_text`.
-//! - ALWAYS enforce `remote_shared` visibility and `allow_write` scope on remote callers.
+//! Session recovery. The owning server may continue a turn that was running at shutdown once.
+//! Reconnects, UI mounts and ordinary CLI disconnects never trigger a send. Never replay the
+//! original prompt, slash commands or stale approvals. Manual recovery requires a command ID.
+//! Both paths use the same per-thread gate, settings and native CLI session.
 
 use crate::{
     harness::{HarnessManager, mobile_alerts::public_text},
     vault::redact_secrets_in_text,
 };
 use chat_protocol::{
-    ChatItemKind, ChatRole, HarnessThreadSummary, ThreadRecoverReply, ThreadRecoverReq,
+    ChatRole, HarnessThreadSummary, ThreadRecoverReply, ThreadRecoverReq,
     ThreadRecoveryContext, ThreadRecoveryWorkspace,
 };
 use std::{
@@ -337,12 +332,9 @@ pub async fn build_recovery_context(
     }
     let _initial_reason = interrupted_reason_for(thread).ok_or_else(|| "not_interrupted".to_owned())?;
 
-    let last_prompt_preview = snap
-        .items
-        .iter()
-        .rev()
-        .find(|i| i.role == ChatRole::User && i.kind == ChatItemKind::Message && !i.text.trim().is_empty())
-        .or_else(|| snap.items.iter().rev().find(|i| i.role == ChatRole::User && !i.text.trim().is_empty()))
+    let last_prompt_preview = crate::harness::message_items(&snap.items).rev()
+        .find(|i| i.role == ChatRole::User && i.text.trim() != SUGGESTED_RESUME_PROMPT
+            && i.text.split_whitespace().next() != Some("/rename"))
         .map(|i| scrub_chars(i.text.trim(), MAX_PROMPT_PREVIEW_CHARS));
 
     let last_turn_id = snap
@@ -415,6 +407,30 @@ fn thread_recovery_gate(manager_id: usize, thread_id: &str) -> Arc<AsyncMutex<()
             .entry((manager_id, thread_id.to_owned()))
             .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
     )
+}
+
+/// Called only by the server after it owns its port and has configured the providers.
+/// A failed launch leaves the existing recovery card available for a manual retry.
+pub(crate) async fn resume_after_restart(harness: HarnessManager) {
+    let Ok(candidates) = harness.take_restart_candidates().await else {
+        tracing::warn!("Unable to claim interrupted sessions; leaving them for manual recovery");
+        return;
+    };
+    let mut jobs = tokio::task::JoinSet::new();
+    for (id, epoch) in candidates {
+        if jobs.len() >= 4 { let _ = jobs.join_next().await; }
+        let manager = harness.clone();
+        jobs.spawn(async move {
+            let gate = thread_recovery_gate(Arc::as_ptr(manager.mobile_alerts()) as usize, &id);
+            let _serial = gate.lock().await;
+            if let Err(err) = manager.resume_restart_turn(&id, epoch, SUGGESTED_RESUME_PROMPT).await
+                && err != "not_interrupted" && err != "thread_not_found"
+            {
+                tracing::warn!("Automatic session continuation failed; manual recovery remains available");
+            }
+        });
+    }
+    while jobs.join_next().await.is_some() {}
 }
 
 #[optimize(size)]
@@ -515,7 +531,7 @@ mod tests {
         Router,
     };
     use chat_protocol::{
-        ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalResolution, ChatItem, CookOrderProjection,
+        ApprovalKind, ApprovalOption, ApprovalRequest, ApprovalResolution, ChatItem, ChatItemKind, CookOrderProjection,
         HarnessThreadSummary, Provider, ProviderCapabilities, ProviderSettings, ThreadRunStatus,
         ThreadSnapshot,
     };
@@ -586,7 +602,11 @@ mod tests {
             remote_shared: shared,
             api_credit_route: None,
             parent_thread_id: None,
-            interrupted_reason: None, cli_sessions: vec![],
+            interrupted_reason: None,
+            native_synced_at: None,
+            native_synced_message_count: None,
+            detached_from_native: false,
+            cli_sessions: vec![],
         };
         ThreadSnapshot {
             epoch: thread.epoch.clone(),
@@ -830,6 +850,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_only_continues_unattended_running_turns_once_and_skips_rename() {
+        let tmp = TempDir::new("nocap-rec-startup");
+        let mut running = base_snapshot("active", true, None);
+        running.thread.status = ThreadRunStatus::Running;
+        running.thread.active_turn_id = Some("first".into());
+        running.items.push(user_item("question", "first", "Keep working"));
+        running.items.push(user_item("local:command", "first", "/rename new name"));
+        running.items.push(user_item("legacy", "first", "/rename old name"));
+        let mut stopped = running.clone();
+        stopped.thread.thread_id = "stopping".into();
+        stopped.thread.status = ThreadRunStatus::Stopping;
+        let mut dismissed = running.clone();
+        dismissed.thread.thread_id = "dismissed".into();
+        let mut closed = base_snapshot("pipe", true, None);
+        closed.thread.last_error = Some("transport_closed".into());
+        let mut old = base_snapshot("old", true, None);
+        old.thread.interrupted_reason = Some("interrupted_by_restart".into());
+        let mgr = tmp.harness_with_snapshots(vec![running, stopped, dismissed, closed, old], true);
+        let ctx = build_recovery_context(&mgr, "active").await.unwrap();
+        assert_eq!(ctx.last_prompt_preview.as_deref(), Some("Keep working"));
+        mgr.dismiss_interrupted("dismissed").unwrap();
+        tokio::join!(resume_after_restart(mgr.clone()), resume_after_restart(mgr.clone()));
+        let snap = mgr.get_snapshot("active").unwrap();
+        assert!(snap.thread.active_turn_id.is_some());
+        assert!(snap.thread.interrupted_reason.is_none());
+        assert_eq!(snap.items.iter().filter(|i| i.text == SUGGESTED_RESUME_PROMPT).count(), 1);
+        for id in ["stopping", "dismissed", "pipe", "old"] {
+            assert!(mgr.get_snapshot(id).unwrap().thread.active_turn_id.is_none());
+        }
+        let cli_args = fs::read_to_string(tmp.0.join("claude-args.log")).unwrap();
+        assert_eq!(cli_args.lines().filter(|line| line.contains("--resume=native-active")).count(), 1);
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn restart_failure_is_manual_on_the_next_boot() {
+        let tmp = TempDir::new("nocap-rec-startup-failure");
+        let mut running = base_snapshot("failure", true, None);
+        running.thread.status = ThreadRunStatus::Running;
+        running.thread.active_turn_id = Some("t".into());
+        let mgr = tmp.harness_with_snapshots(vec![running], false);
+        resume_after_restart(mgr.clone()).await;
+        assert!(build_recovery_context(&mgr, "failure").await.is_ok());
+        let next = HarnessManager::with_binaries("none", "none", "none")
+            .with_persistence(tmp.0.join("harness-threads.json"));
+        assert!(next.take_restart_candidates().await.unwrap().is_empty());
+        assert!(build_recovery_context(&next, "failure").await.is_ok());
+        mgr.shutdown().await;
+        next.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn one_click_recover_resumes_native_session_clears_interrupted_reason_and_keeps_approvals_cleared() {
         let tmp = TempDir::new("nocap-rec-resume");
         let mut snap = base_snapshot("t-resume", true, None);
@@ -858,8 +930,9 @@ mod tests {
         });
         snap.items.push(user_item("u1", "turn-prev", "Continue refactor"));
 
-        // Restore simulates server restart: NEVER auto-resends, clears stale approvals, sets interrupted_reason.
+        // Restart must clear stale approvals and leave the decision to the user.
         let mgr = tmp.harness_with_snapshots(vec![snap], true);
+        resume_after_restart(mgr.clone()).await;
         let restored = mgr.get_snapshot("t-resume").unwrap();
         assert_eq!(restored.thread.interrupted_reason.as_deref(), Some("interrupted_by_restart"));
         assert_eq!(restored.thread.active_turn_id, None);

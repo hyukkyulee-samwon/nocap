@@ -139,7 +139,7 @@ test('subagents are counted, and their own steps are not the main agent\'s', () 
 test('a message sent during the turn is acknowledged, and older words no longer count', () => {
   const before = [user('u'), say('m', 'Deleting the folder now.'), make('c', { command: 'sleep 60', status: 'inProgress' })], steer = user('v');
   // Codex adds the message when it reads it. Until then only the page knows about it.
-  expect(look(before, { provider: 'codex', unread: true })).toMatchObject({ goal: 'Your message counts once the current step is done', state: 'step', code: 'sleep 60' });
+  expect(look(before, { provider: 'codex', unread: true })).toMatchObject({ goal: 'Sent to the current task · Awaiting response', state: 'step', code: 'sleep 60' });
   expect(look([...before, steer], { provider: 'codex' })).toMatchObject({ goal: 'Working on your message', state: 'step', code: 'sleep 60' });
   // A reply that it cuts off stays open for good.
   const cut = [user('u'), say('f', 'It is fine as it', { status: 'inProgress', metadata: { phase: 'final_answer' } }), steer];
@@ -157,7 +157,7 @@ test('a message sent during the turn is acknowledged, and older words no longer 
 
 test('Claude has read a message once it answers to results that came after it', () => {
   const by = (id: string, item: ChatItem, done = true): ChatItem => ({ ...item, metadata: { message: { id }, block: { type: item.kind === 'tool_call' ? 'tool_use' : 'text' }, ...(item.kind === 'tool_call' && done && { tool_result: {} }) } });
-  const goal = (...items: ChatItem[]) => look(items, { provider: 'claude' }).goal, waits = 'Your message counts once the current step is done', reads = 'Working on your message';
+  const goal = (...items: ChatItem[]) => look(items, { provider: 'claude' }).goal, waits = 'Sent to the current task · Awaiting response', reads = 'Working on your message';
   const call = (id: string, sec: number) => make(id, { kind: 'tool_call', tool_name: 'Bash', timestamp: at(sec) }), words = (id: string, text: string) => say(id, text, { timestamp: at(1e6 + 12) });
   const ask = user('u', { timestamp: at(1e6) }), steer = user('v', { timestamp: at(1e6 + 10) });
   // Sent while the first response was written: the rest of it, and the step it starts, know nothing of the message.

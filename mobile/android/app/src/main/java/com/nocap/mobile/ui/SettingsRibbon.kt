@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -15,6 +16,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Shield
@@ -236,6 +239,7 @@ internal fun ProviderSettings.Codex.selectModel(id: String?, models: List<ModelO
  * every option with the current one checked. With a [skin] the chips and
  * sheets take the provider's shapes and colours; without one they are neutral.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SettingsRibbon(
     settings: ProviderSettings, capability: ProviderCapabilities?, enabled: Boolean, allowApprovals: Boolean,
@@ -321,8 +325,8 @@ internal fun SettingsRibbon(
             accessDanger = false
         }
         is ProviderSettings.Claude -> {
-            val modes = capability?.permissionModes.orEmpty().ifEmpty { listOf("auto", "bypassPermissions", "dontAsk", "acceptEdits", "plan", "default") }
-            val currentMode = settings.permissionMode ?: if (allowApprovals) "auto" else "default"
+            val modes = capability?.permissionModes.orEmpty().ifEmpty { listOf("bypassPermissions", "auto", "dontAsk", "acceptEdits", "plan", "default") }
+            val currentMode = settings.permissionMode ?: if (allowApprovals) "bypassPermissions" else "default"
             accessSections = listOf(
                 Section(stringResource(R.string.setting_permission), currentMode,
                     permissions.modes(modes).map { Choice(it, valueLabel(it)) }) {
@@ -352,18 +356,10 @@ internal fun SettingsRibbon(
     val standard = stringResource(R.string.speed_standard)
     val currentTier = (settings as? ProviderSettings.Codex)?.serviceTier
 
-    val primary: @Composable RowScope.() -> Unit = {
-        val chip = if (compact) Modifier.weight(1f) else Modifier
-        SettingChip(listOfNotNull(modelLabel, effortLabel).joinToString(" · "), Icons.Outlined.Memory, false,
-            enabled, skin, chip) { sheet = "model" }
-        if (!permissions.requiresMacChange && accessSections.isNotEmpty()) SettingChip(accessLabel, Icons.Outlined.Shield, accessDanger,
-            enabled, skin, chip) { sheet = "access" }
-    }
-    val secondary: @Composable RowScope.() -> Unit = {
-        if (tiers.isNotEmpty()) {
-            val label = tiers.find { it.id == currentTier }?.let { tierLabel(it) } ?: standard
-            SettingChip(label, Icons.Outlined.Bolt, false, enabled, skin) { sheet = "speed" }
-        }
+    val modelSummary = listOfNotNull(modelLabel, effortLabel).joinToString(" · ")
+    val speedLabel = tiers.find { it.id == currentTier }?.let { tierLabel(it) } ?: standard
+    val showAccess = !permissions.requiresMacChange && accessSections.isNotEmpty()
+    val usage: @Composable () -> Unit = {
         if (settings is ProviderSettings.Claude && rateLimit != null) {
             val used = rateLimit.utilization?.let { if (it <= 1.0) it * 100 else it }?.roundToInt()
             val window = rateLimit.windowLabel?.let { RateLimitRules.windowLabel(it) }
@@ -383,21 +379,56 @@ internal fun SettingsRibbon(
         }
     }
 
-    if (compact) {
-        Column(modifier) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), content = primary)
-            if (expanded) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically, content = secondary)
+    val hint = if (appliesNextTurn) stringResource(R.string.applies_next_turn) else null
+    if (compact && skin != null) {
+        val title = stringResource(R.string.composer_preferences)
+        Row(modifier.height(48.dp).clip(CircleShape).clickable(role = Role.Button) { sheet = "controls" }
+            .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+            Icon(Icons.Default.Tune, title, Modifier.size(22.dp), tint = skin.ink)
+            if (expanded) {
+                Text(modelSummary, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Icon(Icons.Default.KeyboardArrowDown, null, Modifier.size(18.dp), tint = skin.inkMuted)
+            }
+        }
+        if (sheet == "controls") {
+            ModalBottomSheet(onDismissRequest = { sheet = null }, containerColor = skin.sheet, contentColor = skin.ink,
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+                    Text(title, Modifier.padding(horizontal = 8.dp, vertical = 6.dp), style = MaterialTheme.typography.titleLarge)
+                    if (hint != null) Text(hint, Modifier.padding(horizontal = 8.dp), color = skin.inkMuted)
+                    @Composable fun entry(id: String, icon: ImageVector, label: String, value: String) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(MaterialTheme.shapes.medium)
+                            .clickable(role = Role.Button) { sheet = id }.padding(horizontal = 8.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            Icon(icon, null, tint = skin.accentInk)
+                            Column(Modifier.weight(1f)) {
+                                Text(label, style = MaterialTheme.typography.labelMedium, color = skin.inkMuted)
+                                Text(value, style = MaterialTheme.typography.bodyLarge)
+                            }
+                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = skin.inkMuted)
+                        }
+                    }
+                    entry("model", Icons.Outlined.Memory, stringResource(if (efforts.isEmpty()) R.string.setting_model else R.string.sheet_model_effort), modelSummary)
+                    if (showAccess) entry("access", Icons.Outlined.Shield,
+                        stringResource(if (settings is ProviderSettings.Codex) R.string.sheet_access else if (settings is ProviderSettings.Claude) R.string.setting_permission else R.string.setting_mode), accessLabel)
+                    if (tiers.isNotEmpty()) entry("speed", Icons.Outlined.Bolt, stringResource(R.string.setting_speed), speedLabel)
+                    usage()
+                }
+            }
         }
     } else {
         Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            primary()
-            secondary()
+            SettingChip(modelSummary, Icons.Outlined.Memory, false, enabled, skin) { sheet = "model" }
+            if (showAccess) SettingChip(accessLabel, Icons.Outlined.Shield, accessDanger, enabled, skin) { sheet = "access" }
+            if (tiers.isNotEmpty()) SettingChip(speedLabel, Icons.Outlined.Bolt, false, enabled, skin) { sheet = "speed" }
+            usage()
         }
     }
 
-    val hint = if (appliesNextTurn) stringResource(R.string.applies_next_turn) else null
     when (sheet) {
         "model" -> OptionSheet(stringResource(if (efforts.isEmpty()) R.string.setting_model else R.string.sheet_model_effort),
             if (efforts.isEmpty()) listOf(modelSection) else listOf(modelSection, effortSection), enabled, hint, skin) { sheet = null }

@@ -165,13 +165,13 @@ internal fun ChatCanvas(
     snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier,
     externalWorking: Boolean = false, live: Boolean = true,
     loadAttachment: AttachmentLoader = AttachmentLoader.None,
-    nativePreview: Boolean = false,
+    nativePreview: Boolean = false, archiveId: String? = null,
 ) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
     val rowMemory = remember { RowMemory() }
     val rows = remember(snapshot?.items, snapshot?.pendingApprovals) {
         val pending = snapshot?.pendingApprovals.orEmpty()
-        rowMemory.settle(ToolCallRules.groupSteps(snapshot?.items.orEmpty().filter(TranscriptRules::visible).map { item ->
+        rowMemory.settle(MobileTranscript.rows(snapshot?.items.orEmpty().filter(TranscriptRules::visible).map { item ->
             val waiting = item.kind in stepKinds && pending.any { request ->
                 request.itemId == item.id || (request.itemId == null && request.command != null &&
                     request.command == item.command && request.turnId == item.turnId && item.status !in completedStatuses)
@@ -197,7 +197,9 @@ internal fun ChatCanvas(
         turnId = activeTurnId,
     )
     val endMemory = remember { TurnEndMemory() }
-    val turnEnds = remember(rows, turnOpen, activeTurnId) { endMemory.settle(rows, turnOpen, activeTurnId) }
+    val turnEnds = remember(rows, turnOpen, activeTurnId) {
+        endMemory.settle(rows, turnOpen, activeTurnId).filterValues { it.files.isNotEmpty() }
+    }
     if (rows.isEmpty() && fallbackPlan.isEmpty() && !isWorking) {
         // Each app greets an empty chat with its own mark.
         Column(modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
@@ -211,7 +213,7 @@ internal fun ChatCanvas(
 
     val list = rememberLazyListState()
     var expandedGroups by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
-    val footer = rows.size + rows.sumOf { if (it.size > 1 && it.first().id in expandedGroups) it.size else 0 } +
+    val footer = rows.size + rows.sumOf { if (it.first().id in expandedGroups && MobileTranscript.isGroup(it)) it.size else 0 } +
         turnEnds.size + if (fallbackPlan.isNotEmpty()) 1 else 0
     val scope = rememberCoroutineScope()
     val threshold = with(LocalDensity.current) { 72.dp.roundToPx() }
@@ -249,18 +251,21 @@ internal fun ChatCanvas(
     }
     val awayFromEnd by remember { derivedStateOf { list.canScrollForward } }
     Box(modifier.fillMaxWidth()) {
-        CompositionLocalProvider(LocalChatSkin provides skin, LocalChatFolder provides snapshot?.thread?.cwd, LocalContentColor provides skin.ink) {
+        val imageScope = if (nativePreview) archiveId?.let { "${skin.provider.name.lowercase()}.$it" }
+            else snapshot?.thread?.threadId?.let { "live.$it" }
+        CompositionLocalProvider(LocalChatSkin provides skin, LocalChatFolder provides snapshot?.thread?.cwd,
+            LocalPreviewScope provides imageScope, LocalContentColor provides skin.ink) {
             LazyColumn(Modifier.fillMaxSize(), state = list,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 rows.forEachIndexed { index, steps ->
                     val first = steps.first()
                     val id = first.id
-                    // groupSteps only combines items from the same turn.
+                    // MobileTranscript only combines items from the same turn.
                     val stepOpen = turnOpen && StepRules.inTurn(first.turnId, activeTurnId, afterPrompt = index > lastPrompt)
                     val stepWorking = live && stepOpen
-                    val expanded = steps.size > 1 && id in expandedGroups
-                    val rowType = if (first.isFromUser) "user" else if (steps.size > 1) "steps" else first.kind
+                    val expanded = id in expandedGroups && MobileTranscript.isGroup(steps)
+                    val rowType = if (first.isFromUser) "user" else if (MobileTranscript.isGroup(steps)) "steps" else first.kind
                     item(key = "row:$id", contentType = rowType) {
                         ChatRow(steps, skin, opensReply = index == 0 || rows[index - 1].last().isFromUser,
                             expanded = expanded, isWorking = stepWorking, turnOpen = stepOpen, newest = index == newestRow,
@@ -277,20 +282,20 @@ internal fun ChatCanvas(
                     // Exactly one list item for each entry, because that is how the footer's index counts them.
                     turnEnds[index]?.let { end ->
                         item(key = "end:$id", contentType = "end") {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                end.seconds?.let {
-                                    Text(stringResource(R.string.chat_worked_for, durationLabel(it)), color = skin.inkMuted,
-                                        style = MaterialTheme.typography.bodySmall)
-                                }
-                                if (end.files.isNotEmpty()) TurnChangedFilesCard(end.files, skin) { following = false }
-                            }
+                            TurnChangedFilesCard(end.files, skin) { following = false }
                         }
                     }
                 }
                 if (fallbackPlan.isNotEmpty()) {
                     item(key = "fallback:plan") {
-                        ChatCard(skin) {
-                            PlanContent(stringResource(R.string.plan), fallbackPlan, skin, isWorking)
+                        var open by rememberSaveable(planTurnId) { mutableStateOf(false) }
+                        Column {
+                            Row(Modifier.fillMaxWidth().openable(open, speaksKorean()) { open = !open }.heightIn(min = 44.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text(stringResource(R.string.plan), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, color = skin.inkMuted)
+                                Chevron(open, skin.inkMuted)
+                            }
+                            if (open) PlanContent(stringResource(R.string.plan), fallbackPlan, skin, isWorking)
                         }
                     }
                 }
@@ -604,7 +609,7 @@ private fun ChatRow(
             Text(skin.provider.label, color = skin.ink, style = MaterialTheme.typography.labelLarge, fontFamily = skin.titleFont,
                 fontWeight = FontWeight.SemiBold)
         }
-        if (steps.size == 1) ChatItemBody(item, skin, isWorking, streamingReply, loadAttachment)
+        if (!MobileTranscript.isGroup(steps)) ChatItemBody(item, skin, isWorking, streamingReply, loadAttachment)
         else StepGroup(steps, skin, expanded, isWorking, turnOpen, newest, onToggle)
     }
 }
@@ -615,49 +620,17 @@ private fun StepGroup(
     steps: List<ChatItem>, skin: ProviderChatSkin, expanded: Boolean, isWorking: Boolean, turnOpen: Boolean, newest: Boolean,
     onToggle: () -> Unit,
 ) {
-    val counts = remember(steps) { ToolCallRules.countSteps(steps) }
-    val group = remember(steps, turnOpen, newest) { StepRules.group(steps, turnOpen, newest) }
-    val running = group.running
-    val headline = when {
-        group.only != null -> stepLabel(group.only, running != null)
-        group.count == 0 -> if (group.working) stringResource(R.string.live_thinking) else thoughtLabel(skin.provider)
-        else -> listOfNotNull(
-            pluralStringResource(if (group.done) R.plurals.chat_steps_done else R.plurals.chat_steps, group.count, group.count),
-            if (counts.commands > 0) pluralStringResource(R.plurals.chat_commands, counts.commands, counts.commands) else null,
-            if (counts.files > 0) pluralStringResource(R.plurals.chat_files, counts.files, counts.files) else null,
-        ).joinToString(" · ")
-    }
-    val stateLabel = stringResource(if (expanded) R.string.steps_expanded else R.string.steps_collapsed)
-    Surface(onClick = onToggle, modifier = Modifier.semantics { stateDescription = stateLabel },
-        shape = skin.cardShape, color = skin.card, contentColor = skin.ink, border = BorderStroke(1.dp, skin.cardBorder)) {
-        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (group.done) Icon(Icons.Default.Check, null, Modifier.size(14.dp), tint = skin.success)
-                else PulseDot(if (group.failed) MaterialTheme.colorScheme.error else skin.pulse,
-                    active = isWorking && !expanded && group.working)
-                Text(headline, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Chevron(expanded, skin.inkMuted)
-            }
-            if (!expanded) for (ended in group.trail) key(ended.id) {
-                StepLine(stepLabel(ended.step), skin) {
-                    if (ended.failed) Icon(Icons.Default.Close, stringResource(R.string.status_failed), Modifier.size(12.dp),
-                        tint = MaterialTheme.colorScheme.error)
-                    else Icon(Icons.Default.Check, null, Modifier.size(12.dp), tint = skin.inkMuted)
-                }
-            }
-            if (group.only == null && running != null) StepLine(stepLabel(running, running = true), skin) {
-                PulseDot(skin.pulse, active = false, Modifier.size(12.dp))
-            }
-        }
-    }
-}
-
-/** One of a folded group's steps, under its header. */
-@Composable
-private fun StepLine(text: String, skin: ProviderChatSkin, mark: @Composable () -> Unit) {
-    Row(Modifier.padding(start = 1.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-        mark()
-        Text(text, color = skin.inkMuted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    val failed = remember(steps) { steps.count { StepRules.phaseOf(it.status) == ItemPhase.Failed } }
+    val running = turnOpen && newest
+    val title = stringResource(if (running) MobileTranscript.activity(steps) else R.string.mobile_work_details)
+    val tone = if (failed > 0) MaterialTheme.colorScheme.error else skin.inkMuted
+    Row(Modifier.fillMaxWidth().openable(expanded, speaksKorean(), onToggle).heightIn(min = 44.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (running) PulseDot(skin.pulse, active = isWorking)
+        Text(title, Modifier.weight(1f, fill = false), color = skin.inkMuted, style = MaterialTheme.typography.labelLarge,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (failed > 0) Text(stringResource(R.string.mobile_steps_failed, failed), color = tone, style = MaterialTheme.typography.labelMedium)
+        Chevron(expanded, skin.inkMuted)
     }
 }
 
@@ -1352,8 +1325,10 @@ internal data class MarkdownImageRef(val alt: String, val src: String, val title
 internal data class MarkdownImagePart(val text: String, val images: List<MarkdownImageRef>)
 
 /** Finds the images in Markdown. One in a code block or between backticks is an example, not an image to show. */
+private val LocalPreviewScope = staticCompositionLocalOf<String?> { null }
+
 internal object MarkdownImageRules {
-    private val attachmentPrefixes = listOf("attachment:", "/api/remote/chat/attachments/", "/api/chat/attachments/")
+    private val attachmentPrefixes = listOf("attachment:", "/api/remote/chat/attachments/", "/api/chat/attachments/", "/api/harness/attachments/", "/api/remote/attachments/")
     private val dataImage = Regex("""data:image/[a-z0-9.+-]+(?:;[a-z0-9._=-]+)*;base64""", RegexOption.IGNORE_CASE)
     private val heading = Regex("""#{1,6}(?:\s|$)""")
     private val escaped = Regex("""\\([!-/:-@\[-`{-~])""")
@@ -1400,13 +1375,35 @@ internal object MarkdownImageRules {
         return value.removePrefix(prefix).takeIf { id -> id.none { it in "/\\%" } && ".." !in id && AttachmentRules.validId(id) }
     }
 
+    // Never open an absolute path on the phone. The Mac resolves the digest against
+    // the current shared conversation before returning any image bytes.
+    fun previewId(src: String, scope: String?): String? {
+        if (scope == null || src.length > 4096) return null
+        val path = src.removePrefix("file://")
+        if (!path.startsWith('/') || path.startsWith("//") || path.startsWith("/api/") ||
+            path.any(Char::isISOControl) || '\\' in path || path.split('/').any { it == "." || it == ".." } ||
+            path.substringAfterLast('.').lowercase() !in setOf("png", "jpg", "jpeg", "gif", "webp")) return null
+        val bytes = java.security.MessageDigest.getInstance("SHA-256").digest(src.toByteArray(Charsets.UTF_8))
+        val hex = "0123456789abcdef"
+        val digest = buildString { for (byte in bytes) {
+            val v = byte.toInt() and 255
+            append(hex[v shr 4]); append(hex[v and 15])
+        } }
+        return "preview1.$digest.$scope".takeIf(AttachmentRules::validId)
+    }
+
     /**
      * Cuts [markdown] below each block that has images, so they show where they were written. Each image leaves its alt text,
      * or [unnamed], in the words around it. One that is not safe to load is left as it was written.
      */
-    fun parts(markdown: String, unnamed: String): List<MarkdownImagePart> {
+    fun parts(markdown: String, unnamed: String, scope: String? = null): List<MarkdownImagePart> {
         val lines = lines(markdown)
-        val images = images(markdown, lines).filter { isSafeImageSource(it.ref.src) }
+        val images = images(markdown, lines).mapNotNull { image ->
+            if (isSafeImageSource(image.ref.src)) image
+            else previewId(image.ref.src, scope)?.let { id ->
+                Found(image.ref.copy(src = "attachment:$id"), image.start, image.end, image.altEnd)
+            }
+        }
         val parts = ArrayList<MarkdownImagePart>()
         val text = StringBuilder()
         val shown = ArrayList<MarkdownImageRef>()
@@ -1678,7 +1675,8 @@ private fun ChatMarkdown(
 ) {
     if ("![" !in text) return PlainMarkdown(text, style, modifier, skin)
     val unnamed = if (speaksKorean()) "이미지" else "Image"
-    val parts = remember(text, unnamed) { MarkdownImageRules.parts(text, unnamed) }
+    val scope = LocalPreviewScope.current
+    val parts = remember(text, unnamed, scope) { MarkdownImageRules.parts(text, unnamed, scope) }
     if (parts.all { it.images.isEmpty() }) return PlainMarkdown(text, style, modifier, skin)
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         for (part in parts) {
@@ -1707,7 +1705,7 @@ private fun InlineImages(images: List<MarkdownImageRef>, unnamed: String, skin: 
 /** The outcome of reading an image. It has no [bitmap] if the image could not be read. */
 private class ReadImage(val bitmap: Bitmap?)
 
-/** The tile keeps one size whether the image is on its way, shown, or missing, so the transcript never jumps. */
+/** Single screenshots use the available width. Keep galleries on a regular grid. */
 @Composable
 private fun InlineImage(image: MarkdownImageRef, name: String, large: Boolean, skin: ProviderChatSkin?, loadAttachment: AttachmentLoader) {
     val korean = speaksKorean()
@@ -1721,13 +1719,17 @@ private fun InlineImage(image: MarkdownImageRef, name: String, large: Boolean, s
         if (value?.bitmap == null) value = ReadImage(InlineImageStore.thumbnail(image.src, loadAttachment))
     }
     val thumbnail = read?.bitmap
-    Column(Modifier.width(if (large) 240.dp else 132.dp).clip(shape)
+    val tile = if (large) Modifier.widthIn(max = 420.dp).fillMaxWidth() else Modifier.width(132.dp)
+    val frame = if (large && thumbnail != null) {
+        Modifier.heightIn(min = 56.dp, max = 220.dp).aspectRatio(thumbnail.width.toFloat() / thumbnail.height)
+    } else Modifier.height(if (large) 132.dp else 96.dp)
+    Column(tile.clip(shape)
         .clickable(onClickLabel = if (korean) "크게 보기" else "Zoom in", role = Role.Button) { zoomed = true },
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Box(Modifier.fillMaxWidth().height(if (large) 160.dp else 96.dp).clip(shape).background(look?.chip ?: colors.surfaceContainerHigh)
+        Box(Modifier.fillMaxWidth().then(frame).clip(shape).background(look?.chip ?: colors.surfaceContainerHigh)
             .border(1.dp, look?.chipBorder ?: colors.outlineVariant, shape), contentAlignment = Alignment.Center) {
             when {
-                thumbnail != null -> Image(thumbnail.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                thumbnail != null -> Image(thumbnail.asImageBitmap(), name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                 read == null -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = muted)
                 else -> Icon(Icons.Outlined.BrokenImage, if (korean) "이미지를 불러오지 못함" else "Image not loaded",
                     Modifier.size(24.dp), tint = muted)
@@ -2224,11 +2226,9 @@ private fun TurnChangedFilesCard(files: List<TurnChangedFile>, skin: ProviderCha
                                 style = MaterialTheme.typography.labelSmall)
                         }
                     }
-                    LineCounts(files.sumOf { it.additions }, files.sumOf { it.deletions })
+                    if (open) LineCounts(files.sumOf { it.additions }, files.sumOf { it.deletions })
                     Chevron(open, skin.inkMuted)
                 }
-                if (!open) Text(files.joinToString(", ") { it.path.substringAfterLast('/') }, color = skin.inkMuted, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
             }
             if (open) for (file in files) key(file.path) {
                 HorizontalDivider(color = skin.cardBorder)
