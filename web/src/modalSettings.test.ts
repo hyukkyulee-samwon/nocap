@@ -2,7 +2,7 @@ import { createElement, type ComponentProps } from 'react';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { api } from './api';
-import { displayBuild } from './buildVersion';
+import { displayBuild, normalizeUpdateStatus } from './buildVersion';
 import RecapModal, { currentRecap, recapKeyDown, recapPreview, recapSaveFolder, sharedRecapPayload } from './components/RecapModal';
 import SetupGuideModal, { automationPill, demoSettingsActionAllowed, handleSettingsTestAlert, notificationSettings, settingsDisabled, switchMode, telegramPairingWarning, updateCheckFailed, updateControls, updateVersionLabel } from './components/SetupGuideModal';
 import VaultModal, { finishVaultSearch, recentVaultSessions, shouldBootstrapVault, syncVaultOnce, vaultMarkdown, vaultSearchRequest } from './components/VaultModal';
@@ -397,6 +397,22 @@ describe('Settings', () => {
     expect(settingsHtml({ updateStatus, lang: 'ko' }).includes(`베타 · v${version}`)).toBe(true);
     expect(settingsHtml({ updateStatus, lang: 'en' }).includes(`Beta · v${version}`)).toBe(true);
     expect(settingsHtml({ updateStatus: failed, lang: 'en' }).includes('Beta · ')).toBe(false);
+  });
+
+  test('packaged apps ignore commit offers from old servers but retain release and source updates', () => {
+    const legacy = { ...failed, current_version: '1.9.34', last_error: null, update_available: true,
+      update_kind: 'commit' as const, latest_commit: 'abcdef1' };
+    const normalized = normalizeUpdateStatus(legacy);
+    expect(normalized).toEqual({ ...legacy, update_available: false, update_kind: null });
+    expect(displayBuild(normalized.current_version, '1.9.35-beta.1').mismatch).toBe(true);
+    expect(settingsHtml({ updateStatus: normalized, lang: 'en' }).includes('Update available')).toBe(false);
+    expect(legacy.update_available).toBe(true);
+    const release = { ...legacy, update_kind: 'release' as const, latest_version: '1.9.36' };
+    expect(normalizeUpdateStatus(release)).toBe(release);
+    for (const install_mode of ['git_repo', 'binary'] as const) {
+      const source = { ...legacy, install_mode };
+      expect(normalizeUpdateStatus(source)).toBe(source);
+    }
   });
 
   test('a successful HTTP response containing a lookup error cannot claim the app is current', () => {

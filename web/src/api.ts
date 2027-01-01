@@ -1,4 +1,5 @@
 import type { SessionSearchScope } from './sessionSearch';
+import { normalizeUpdateStatus } from './buildVersion';
 import type {
   AccountPerksSummary, ApiCreditsStatusResponse, ApprovalResolution, AttachmentRef, AttachmentUploadResponse,
   AutoFailoverResponse, AutoFailoverSettings, AutoRedeemBankedSettings, AutoStart5hSettings, BankedResetCredit, BillingInfo, CreateHarnessThreadRequest,
@@ -277,10 +278,10 @@ export const api = {
   openMacSettings: (pane: 'accessibility' | 'notifications') => request<{ ok: boolean }>('/api/setup/open-settings', post({ pane })),
   installCliAndSkills: () => request<{ ok: boolean; cli_path: string; skills_installed: string[]; status: SetupStatus }>('/api/setup/install-cli', post(), SLOW),
   setLaunchAtLogin: (enabled: boolean) => request<{ ok: boolean; launch_at_login: boolean; status: SetupStatus }>('/api/setup/autostart', post({ enabled })),
-  getUpdateStatus: () => request<UpdateStatus>('/api/update/status'),
-  checkUpdates: (force = false) => request<UpdateStatus>(`/api/update/check${force ? '?force=1' : ''}`, undefined, SLOW),
-  applyUpdate: () => request<UpdateStatus>('/api/update/apply', post(), SLOW),
-  setUpdatePrefs: (prefs: { auto_check?: boolean; auto_install_releases?: boolean }) => request<UpdateStatus>(`/api/update/prefs?lang=${globalThis.document?.documentElement.lang === 'ko' ? 'ko' : 'en'}`, patch(prefs)),
+  getUpdateStatus: () => request<UpdateStatus>('/api/update/status').then(normalizeUpdateStatus),
+  checkUpdates: (force = false) => request<UpdateStatus>(`/api/update/check${force ? '?force=1' : ''}`, undefined, SLOW).then(normalizeUpdateStatus),
+  applyUpdate: () => request<UpdateStatus>('/api/update/apply', post(), SLOW).then(normalizeUpdateStatus),
+  setUpdatePrefs: (prefs: { auto_check?: boolean; auto_install_releases?: boolean }) => request<UpdateStatus>(`/api/update/prefs?lang=${globalThis.document?.documentElement.lang === 'ko' ? 'ko' : 'en'}`, patch(prefs)).then(normalizeUpdateStatus),
 
   activateCodexAccount: (id: string, lang: Lang = 'en', suggestion = false) => request<ActivateResp>(ap(id, `/activate-codex?lang=${lang}${suggestion ? '&suggestion=true' : ''}`), post(), SLOW),
   activateClaudeAccount: (id: string, lang: Lang = 'en', suggestion = false) => request<ActivateResp>(ap(id, `/activate-claude?lang=${lang}${suggestion ? '&suggestion=true' : ''}`), post(), SLOW),

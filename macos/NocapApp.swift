@@ -202,8 +202,12 @@ struct TRTokenEstimate: Decodable { let tier_label: String; let weekly_capacity_
 struct TRBanked: Decodable { let id: String }
 struct TRSetupStatus: Decodable { let launch_at_login: Bool }
 struct TRUpdateStatus: Decodable {
-    let latest_version, latest_commit, update_kind, last_error, progress: String?
+    let latest_version, latest_commit, update_kind, last_error, progress, install_mode: String?
     let update_available, updating: Bool
+    // A server from the preceding build can outlive the app during an active turn.
+    var availableForInstall: Bool {
+        update_available && !(install_mode == "app_bundle" && update_kind == "commit")
+    }
     var versionLabel: String? { update_kind == "commit" ? latest_commit : latest_version.map { "v\($0)" } }
 }
 struct TRRemoteDevice: Decodable { let device_id: String; let last_seen_at: String?; let connected: Bool? }
@@ -1299,7 +1303,8 @@ final class RadarStore: ObservableObject {
         let ok = error == nil && (200...299).contains(status ?? 0)
         if ok, let data, let result = try? JSONDecoder().decode(TRUpdateStatus.self, from: data) {
             updateFailures = 0
-            updateAvailable = result.update_available; updateVersionLabel = result.versionLabel
+            updateAvailable = result.availableForInstall
+            updateVersionLabel = updateAvailable ? result.versionLabel : nil
             // Idle background checks also write last_error. Only surface a failure after seeing an update run.
             if result.updating || result.last_error == nil { updateError = nil }
             else if isUpdating { updateError = result.last_error }
@@ -4780,6 +4785,10 @@ private func testUpdateResponses() {
     let running = #"{"update_available":true,"updating":true,"latest_version":"2"}"#
     let idle = #"{"update_available":true,"updating":false}"#
     let checkFailed = #"{"update_available":false,"updating":false,"last_error":"Offline"}"#
+    reply(200, #"{"update_available":true,"updating":false,"install_mode":"app_bundle","update_kind":"commit","latest_version":"1.9.34","latest_commit":"abcdef1"}"#)
+    precondition(!store.updateAvailable && store.updateVersionLabel == nil)
+    reply(200, #"{"update_available":true,"updating":false,"install_mode":"app_bundle","update_kind":"release","latest_version":"1.9.35"}"#)
+    precondition(store.updateAvailable && store.updateVersionLabel == "v1.9.35")
     reply(200, #"{"update_available":true,"updating":false,"update_kind":"commit","latest_version":"1.9.32","latest_commit":"abcdef1"}"#)
     precondition(store.updateVersionLabel == "abcdef1")
     reply(200, checkFailed)
