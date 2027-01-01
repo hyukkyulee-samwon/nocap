@@ -23,7 +23,7 @@
 
 </div>
 
-> **[Try v1.9.35-beta.1 on Mac and Android](https://github.com/hyukkyulee-samwon/nocap/releases/tag/v1.9.35-beta.1)** · [한국어 릴리스 노트](https://github.com/hyukkyulee-samwon/nocap/releases/tag/v1.9.35-beta.1) · [Latest stable release](https://github.com/hyukkyulee-samwon/nocap/releases/latest)
+> **[Try the v0.0.20 beta on Mac and Android](https://github.com/hyukkyulee-samwon/nocap/releases/tag/v0.0.20)** · [한국어 릴리스 노트](https://github.com/hyukkyulee-samwon/nocap/releases/tag/v0.0.20) · [Latest release](https://github.com/hyukkyulee-samwon/nocap/releases/latest)
 >
 > Dictate Korean mixed with English coding terms, review the text as you speak and open the session directly from a completion alert. [Set up optional on-device dictation](#on-device-dictation).
 
@@ -159,7 +159,7 @@ Switching is manual by default. In **Settings → General & Updates → Automati
 
 ## Try the beta on Mac and Android
 
-[v1.9.35-beta.1](https://github.com/hyukkyulee-samwon/nocap/releases/tag/v1.9.35-beta.1) is opt-in. Stable Mac installations stay on the stable channel. The beta Mac updater looks for later 1.x betas. Install a stable build manually to leave the beta.
+nocap is in beta, so every version is numbered 0.x. The current one is [v0.0.20](https://github.com/hyukkyulee-samwon/nocap/releases/tag/v0.0.20), and the Mac app finds later versions by itself. Releases once numbered 1.0.0 to 1.9.35-beta.1 are now 0.0.1 to 0.0.20. An app that still shows 1.x sees 0.x as older and will not offer it, so install v0.0.20 once by hand.
 
 | Device | Download from the beta release | Installation |
 | --- | --- | --- |
@@ -168,7 +168,7 @@ Switching is manual by default. In **Settings → General & Updates → Automati
 
 Download the matching `.sha256` file beside each package. From that folder on a Mac, run `shasum -a 256 -c nocap-macos-arm64.zip.sha256` or `shasum -a 256 -c nocap-android-arm64.apk.sha256`. Continue only if the check reports `OK`. The Mac build uses an ad hoc signature and has no Apple notarization.
 
-⌘Q keeps the Mac server running. If you manage a separate CLI server, update and restart it too. The release-mode Android APK uses the same development certificate as the previous GitHub APK for in-place updates. Android may block installation of an older APK over the beta. Uninstalling clears local data, including device pairings.
+⌘Q keeps the Mac server running. If you manage a separate CLI server, update and restart it too. The release-mode Android APK uses the same development certificate as the previous GitHub APK for in-place updates. Android may block installation of an older APK over a newer one. Uninstalling clears local data, including device pairings.
 
 ## Install (macOS)
 

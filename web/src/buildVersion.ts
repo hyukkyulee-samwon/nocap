@@ -16,7 +16,8 @@ export function displayBuild(server?: string, bundled = webVersion) {
   const version = bundled || server;
   return {
     version,
-    beta: /^[^-+]+-beta(?:[.+]|$)/.test(version ?? ''),
+    // Everything before 1.0 is a beta.
+    beta: /^0\.|^[^-+]+-beta(?:[.+]|$)/.test(version ?? ''),
     mismatch: Boolean(server && bundled && server !== bundled),
   };
 }

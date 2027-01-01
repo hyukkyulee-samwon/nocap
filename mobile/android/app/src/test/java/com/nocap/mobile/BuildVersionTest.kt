@@ -13,7 +13,8 @@ class BuildVersionTest {
         assertTrue(isBetaVersion("0.9.35-beta.1"))
         assertTrue(isBetaVersion("1.9.35-beta.2+build.10"))
         assertFalse(isBetaVersion("1.9.34"))
-        assertFalse(isBetaVersion("0.9.35"))
+        assertTrue(isBetaVersion("0.0.20"))
+        assertFalse(isBetaVersion("1.0.0"))
         assertFalse(isBetaVersion("1.9.35+test-beta.1"))
         assertFalse(isBetaVersion("1.9.35-rc.1"))
     }

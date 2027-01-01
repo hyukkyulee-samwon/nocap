@@ -393,6 +393,8 @@ describe('Settings', () => {
     expect(displayBuild(version, version).mismatch).toBe(false);
     expect(displayBuild('1.9.35+test-beta.1', '').beta).toBe(false);
     expect(displayBuild('1.9.35-rc.1', '').beta).toBe(false);
+    expect(displayBuild('0.0.20', '').beta).toBe(true);
+    expect(displayBuild('1.0.0', '').beta).toBe(false);
     const updateStatus = { ...failed, current_version: version };
     expect(settingsHtml({ updateStatus, lang: 'ko' }).includes(`베타 · v${version}`)).toBe(true);
     expect(settingsHtml({ updateStatus, lang: 'en' }).includes(`Beta · v${version}`)).toBe(true);
