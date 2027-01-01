@@ -222,7 +222,7 @@ impl AppRemoteBridge {
     async fn fresh_quotas(&self, lang: Option<String>, range: Option<String>) -> Result<RemoteActionReply, String> {
         Ok(RemoteActionReply { ok: true, message: None, quotas: Some(self.quotas(RemoteQuotasQuery { lang, range }).await?) })
     }
-    fn acting_for(&self, dev: &AuthenticatedDevice) -> harness::HarnessManager { self.harness.with_remote_scope(dev.allow_write, dev.allow_approvals) }
+    fn acting_for(&self, dev: &AuthenticatedDevice) -> harness::HarnessManager { self.harness.with_remote_device(dev.allow_write, dev.allow_approvals, &dev.device_id) }
     async fn recent_candidates(&self) -> Arc<Vec<RemoteRecentSession>> {
         self.recent.get(|| crate::sessions::list_unified_sessions_with_options(RECENT_CANDIDATES, false)).await
     }
@@ -871,7 +871,13 @@ impl RemoteBridge for AppRemoteBridge {
         })
     }
     fn list_threads(&self) -> Bf<'_, Vec<HarnessThreadSummary>> { Box::pin(async move { self.harness.list_threads() }) }
+    fn thread_snooze(&self, dev: AuthenticatedDevice, id: String, change: Option<remote::router::SnoozeRequest>) -> Bf<'_, Result<i64, String>> {
+        Box::pin(async move { self.acting_for(&dev).thread_snooze(&id, change.as_ref().map(|c| (c.epoch.as_str(), c.minutes, c.expected_until_ms))) })
+    }
     fn get_snapshot(&self, id: String) -> Bf<'_, Option<ThreadSnapshot>> { Box::pin(async move { self.harness.get_snapshot(&id) }) }
+    fn message_receipt(&self, dev: AuthenticatedDevice, id: String, cmd: String) -> Bf<'_, Result<serde_json::Value, String>> {
+        Box::pin(async move { self.acting_for(&dev).message_receipt(&id, &cmd).await })
+    }
     fn recent_sessions(&self) -> Bf<'_, Vec<RemoteRecentSession>> { Box::pin(self.visible_recent_sessions()) }
     fn normalize_search_query(&self, q: &str) -> String { crate::sessions::compose_hangul(q) }
     fn search_sessions(&self, q: RemoteSessionSearchQuery) -> Bf<'_, RemoteSessionSearchReply> {
@@ -1066,6 +1072,22 @@ impl RemoteBridge for AppRemoteBridge {
             remote_bot_run_with_manager(&state.bots, &dev, &bot_id).await
         })
     }
+    fn remote_create_chat_bot(
+        &self, dev: AuthenticatedDevice, id: String, draft: remote::router::ChatBotDraft,
+    ) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
+        Box::pin(async move {
+            let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
+            let thread = self.acting_for(&dev).get_snapshot(&id).map(|s| s.thread)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, json!({"error": "thread_not_found"})))?;
+            let request = reviewed_chat_bot(&dev, &thread, draft)?;
+            let created = state.bots.create_bot(request).await.map_err(|err| {
+                // Creation errors may contain filesystem paths. Do not forward them.
+                let (status, _) = crate::bots::api::map_bot_error(&err);
+                (status, json!({"error": "bot_creation_failed"}))
+            })?;
+            Ok(json!({"ok": true, "bot_id": created.spec.id}))
+        })
+    }
     fn remote_bot_toggle(&self, dev: AuthenticatedDevice, bot_id: String, enabled: bool) -> Bf<'_, Result<Value, (StatusCode, Value)>> {
         Box::pin(async move {
             let state = self.state.upgrade().ok_or_else(remote_bots_unavailable)?;
@@ -1197,6 +1219,46 @@ async fn remote_bot_run_with_manager(
         obj.insert("bot".into(), sanitize_remote_bot_view(bot));
     }
     Ok((status, payload))
+}
+
+fn reviewed_chat_bot(
+    dev: &AuthenticatedDevice, thread: &HarnessThreadSummary, draft: remote::router::ChatBotDraft,
+) -> Result<crate::bots::CreateBotRequest, (StatusCode, Value)> {
+    use crate::bots::{BotSchedule, BotScheduleKind, CreateBotRequest};
+    if !dev.allow_write || !dev.allow_approvals {
+        return Err((StatusCode::FORBIDDEN, json!({"error": "insufficient_scope"})));
+    }
+    if !thread.remote_shared {
+        return Err((StatusCode::NOT_FOUND, json!({"error": "thread_not_found"})));
+    }
+    if draft.epoch != thread.epoch || draft.provider != thread.provider {
+        return Err((StatusCode::CONFLICT, json!({"error": "chat_changed"})));
+    }
+    let Some(cwd) = thread.cwd.as_deref().filter(|p| std::path::Path::new(p).is_absolute()) else {
+        return Err((StatusCode::BAD_REQUEST, json!({"error": "project_required"})));
+    };
+    let name = draft.name.trim();
+    let prompt = draft.prompt.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) ||
+        prompt.is_empty() || prompt.chars().count() > 8000 || prompt.contains('\0') ||
+        draft.every_mins.is_some_and(|mins| !(1..=43200).contains(&mins))
+    {
+        return Err((StatusCode::BAD_REQUEST, json!({"error": "invalid_bot_draft"})));
+    }
+    let mut gate = crate::bots::QuotaGatePolicy::default();
+    if draft.match_daily_limit {
+        let slots = draft.every_mins.map(|mins| 1440u32.div_ceil(mins));
+        gate.max_runs_per_day = slots.filter(|n| (7..=96).contains(n))
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, json!({"error": "invalid_daily_limit"})))?;
+    }
+    let schedule = draft.every_mins.map_or(BotScheduleKind::ManualOnly, |every_mins| BotScheduleKind::Interval { every_mins });
+    Ok(CreateBotRequest {
+        name: name.to_owned(), prompt: prompt.to_owned(), cwd: cwd.to_owned(),
+        provider: Some(provider_kind(thread.provider)), enabled: false, permission_mode: crate::bots::BotPermissionMode::ReadOnly,
+        schedule: BotSchedule { schedule, ..Default::default() },
+        gate,
+        ..Default::default()
+    })
 }
 
 async fn remote_bot_toggle_with_manager(
@@ -1465,6 +1527,21 @@ fn recovery_error_status(err: &str) -> StatusCode {
         "command_id_required" => StatusCode::BAD_REQUEST,
         _ => StatusCode::BAD_REQUEST,
     }
+}
+
+fn snooze_response(result: Result<i64, String>) -> Response {
+    match result {
+        Ok(until) => Json(json!({ "until_ms": until })).into_response(),
+        Err(e) if e == "snooze_changed" => err_json(StatusCode::CONFLICT, e),
+        Err(e) if e == "snooze_storage" => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => err_json(recovery_error_status(&e), e),
+    }
+}
+pub async fn get_thread_snooze(State(state): App, Path(id): Path<String>) -> Response {
+    snooze_response(state.harness.thread_snooze(&id, None))
+}
+pub async fn set_thread_snooze(State(state): App, Path(id): Path<String>, Json(c): Json<remote::router::SnoozeRequest>) -> Response {
+    snooze_response(state.harness.thread_snooze(&id, Some((&c.epoch, c.minutes, c.expected_until_ms))))
 }
 
 pub async fn get_harness_thread_recovery(State(state): App, Path(id): Path<String>) -> impl IntoResponse {
@@ -3061,8 +3138,16 @@ pub async fn post_harness_worktrees_prune(State(state): App, Json(req): Json<Pru
 }
 // Sent without an ETag: the web keeps the parsed body of every tagged GET and edits a fetched snapshot's `items` in
 // place, so a 304 could replay an altered copy.
+pub async fn thread_checks(State(state): App, Path(id): Path<String>) -> impl IntoResponse {
+    harness_json(state.harness.get_snapshot(&id).map(|s| evidence::completion_evidence(&s)).ok_or_else(|| "thread_not_found".into()), StatusCode::NOT_FOUND)
+}
 pub async fn get_harness_thread_snapshot(State(state): App, Path(id): Path<String>) -> impl IntoResponse {
     harness_json(state.harness.get_snapshot(&id).ok_or_else(|| "thread_not_found".into()), StatusCode::NOT_FOUND)
+}
+pub async fn get_message_receipt(State(state): App, Path((id, cmd)): Path<(String, String)>) -> impl IntoResponse {
+    let result = state.harness.message_receipt(&id, &cmd).await;
+    let status = if matches!(&result, Err(e) if e == "thread_not_found") { StatusCode::NOT_FOUND } else { StatusCode::SERVICE_UNAVAILABLE };
+    ([(header::CACHE_CONTROL, "no-store")], harness_json(result, status))
 }
 pub async fn delete_harness_thread(State(state): App, Path(id): Path<String>) -> impl IntoResponse {
     harness_ack(state.harness.close_thread(&id).await, StatusCode::NOT_FOUND)
@@ -4496,6 +4581,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn chat_bot_only_uses_reviewed_fields_and_shared_project_with_full_scope() {
+        let draft = || serde_json::from_value::<remote::router::ChatBotDraft>(json!({
+            "epoch": "fixture", "provider": "claude", "name": "  automation ", "prompt": " review only ", "every_mins": 15
+        })).unwrap();
+        let mut thread = search_thread("source", true, "private history").thread;
+        let mut dev = AuthenticatedDevice { device_id: "test".into(), allow_write: true, allow_approvals: true };
+        assert!(reviewed_chat_bot(&dev, &thread, draft()).is_err());
+        thread.cwd = Some("/fixture".into());
+        let bot = reviewed_chat_bot(&dev, &thread, draft()).unwrap();
+        assert!(!bot.enabled);
+        assert_eq!(bot.name, "automation");
+        assert_eq!(bot.prompt, "review only");
+        assert_eq!(bot.cwd, "/fixture");
+        assert_eq!(bot.permission_mode, crate::bots::BotPermissionMode::ReadOnly);
+        assert_eq!(bot.schedule.schedule, crate::bots::BotScheduleKind::Interval { every_mins: 15 });
+        assert!(bot.account_id.is_none() && bot.model.is_none());
+        assert_eq!(bot.gate.max_runs_per_day, 6);
+        let mut adjusted = draft();
+        adjusted.match_daily_limit = true;
+        assert_eq!(reviewed_chat_bot(&dev, &thread, adjusted).unwrap().gate.max_runs_per_day, 96);
+        let mut excessive = draft();
+        excessive.match_daily_limit = true;
+        excessive.every_mins = Some(1);
+        assert!(reviewed_chat_bot(&dev, &thread, excessive).is_err());
+        for (w, a) in [(false, false), (false, true), (true, false)] {
+            dev.allow_write = w;
+            dev.allow_approvals = a;
+            assert!(reviewed_chat_bot(&dev, &thread, draft()).is_err());
+        }
+        dev.allow_write = true;
+        dev.allow_approvals = true;
+        thread.remote_shared = false;
+        assert!(reviewed_chat_bot(&dev, &thread, draft()).is_err());
+        thread.remote_shared = true;
+        thread.epoch = "next".into();
+        assert!(reviewed_chat_bot(&dev, &thread, draft()).is_err());
+        assert!(serde_json::from_value::<remote::router::ChatBotDraft>(json!({
+            "epoch": "fixture", "provider": "claude", "name": "example", "prompt": "example", "cwd": "/other"
+        })).is_err());
+    }
+
     fn search_thread(id: &str, shared: bool, prompt: &str) -> ThreadSnapshot {
         let provider = Provider::Claude;
         let thread = HarnessThreadSummary {
@@ -4505,7 +4632,7 @@ mod tests {
             last_seq: 0, last_completed_seq: None, updated_at: "2026-01-01T00:00:00Z".into(),
             model: None, last_error: None, remote_shared: shared, api_credit_route: None, parent_thread_id: None,
             interrupted_reason: None, native_synced_at: None, native_synced_message_count: None,
-            detached_from_native: false, cli_sessions: vec![],
+            detached_from_native: false, cli_sessions: vec![], checkout_root: None,
         };
         let transcript = detail(session(id, Some(id), models::ProviderKind::Claude), vec![message("user", prompt)]);
         ThreadSnapshot {

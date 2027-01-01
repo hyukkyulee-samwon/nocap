@@ -2143,7 +2143,7 @@ mod tests {
             epoch: m.inner.epoch.clone(), last_seq: 0, last_completed_seq: None, updated_at: now(),
             model: None, last_error: None, remote_shared: true, api_credit_route: None, parent_thread_id: None,
             interrupted_reason: None, native_synced_at: None, native_synced_message_count: None,
-            detached_from_native: false, cli_sessions: vec![],
+            detached_from_native: false, cli_sessions: vec![], checkout_root: None,
         }, String::new()).unwrap();
         id
     }

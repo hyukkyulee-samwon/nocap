@@ -1,4 +1,8 @@
+import { ChatBotAction } from './bots/ChatBotAction';
+import { CompletionChecks } from './studio/CompletionChecks';
+import { ListChecks } from 'lucide-react';
 import RequestTrail from './studio/RequestTrail';
+import { WorkspaceConflict, activeWork, type WorkspaceWork } from './studio/WorkspaceConflict';
 import { useDeliveryLog, recordDelivery, writerConflict } from './studio/requestHistory';
 import { publishVisibleSessions } from '../sessionVisibility';
 import { localSearchFields, readSearchScope, searchScopes } from '../sessionSearch';
@@ -27,6 +31,8 @@ import { approvalGate, confirmFollowup, declineChoice, gateKey, isQueueKey, wait
 import { useComposerHeight } from './studio/composerInput';
 import ProviderControlsBar, { accentStyle, apiCreditSettings, AvailabilityBanner, CliPicker, defaultSettingsFor, ProviderMark, providerStyle } from './studio/ProviderControlsBar';
 import ChatItemRenderer, { cliSwitch, ConversationSearchContext, countsAsChange, isLocal, isPrompt, parseAttachments, PlanCard, PriorConversation, PrivateTranscript, ReadingPlaceContext, reconcileHistory, reviewDiff, subscriptionLimitMessage, type HistoryBoundary } from './studio/ChatItemRenderer';
+import { PeerSessions } from './studio/PeerSessions';
+import { SessionSnooze } from './studio/SessionSnooze';
 import { LiveDirection } from './studio/LiveDirection';
 import { followsLatest, LATEST_THRESHOLD, scrollsUp } from './studio/paneScroll';
 import {
@@ -985,6 +991,7 @@ interface QueueApi {
   maskDraft: (key: string) => void;
 }
 interface Workspace {
+  work: WorkspaceWork;
   poolThreshold?: number;
   presentationMode: boolean;
   agentLabels: Map<string, string>;
@@ -1761,13 +1768,20 @@ export default function SessionsView({
   const queueApi = useMemo<QueueApi>(() => ({
     add: (key, turn, plan) => queueOps.current.add(key, turn, plan), sendNow: id => queueOps.current.sendNow(id), maskDraft: key => setChatDrafts(p => ({ ...p, privateDrafts: { ...p.privateDrafts, [key]: true } })),
   }), []);
+  // Include chats outside the visible project/search filter. A stale offline
+  // snapshot must not advertise a conflict after the other task may have ended.
+  const work = useMemo<WorkspaceWork>(() => ({
+    rows: stream.connected && !presentationMode ? allTrackedRows.filter(activeWork) : [],
+    open: (pane, row) => place(pane, row.thread ? 'live:' + row.thread.thread_id : row.key, row.session ? row.key : undefined),
+  }), [stream.connected, presentationMode, allTrackedRows, place]);
   const workspace = useMemo<Workspace>(() => ({
+    work,
     poolThreshold, presentationMode, agentLabels, onOpenRelay, onOpenSwarm: openSwarmModal,
     voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, capabilities: stream.capabilities, connected: stream.connected,
     refreshStream: stream.refresh, rememberThread: stream.remember, observedModels, creditControlsFor, setArchiveLinks, archivedSettingsByKey,
     setArchivedSettingsByKey, migrateKey, queue: queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessions: reloadSessionsCb,
     watchedTranscript: stream.watchedTranscript, watchEnded: stream.watchEnded,
-  }), [poolThreshold, presentationMode, agentLabels, onOpenRelay, openSwarmModal, voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, migrateKey, queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
+  }), [work, poolThreshold, presentationMode, agentLabels, onOpenRelay, openSwarmModal, voice, ko, privacy, onToast, accounts, onActivateCodex, onActivateClaude, onActivateAntigravity, stream.capabilities, stream.connected, stream.refresh, stream.remember, stream.watchedTranscript, stream.watchEnded, observedModels, creditControlsFor, archivedSettingsByKey, migrateKey, queueApi, setDraftFor, rememberPrior, command, privacyRef, reloadSessionsCb]);
   const [archiveDiff, setArchiveDiff] = useState<{ key: string; diff: string } | null>(null);
   const focusLive = liveIdOf(focusKey), focusSnapshot = focusLive ? stream.snapshotsById[focusLive] : undefined;
   const focusTurnDiff = useMemo(() => {
@@ -1823,7 +1837,7 @@ export default function SessionsView({
       patchQueued(id, { sending: false, forced: false, ...(busy ? { after: queueBaseline(thread) } : { held: true }) });
       if (!busy) {
         const uncertain = command.previous('queue:' + id, ['turn', thread.thread_id, hit.item.turn.prompt, hit.item.turn.attachments]);
-        if (!privacyRef.current) recordDelivery(thread, hit.item.turn.prompt, uncertain ? 'uncertain' : 'failed', stream.snapshotsById[thread.thread_id]?.items ?? []);
+        if (!privacyRef.current) recordDelivery(thread, hit.item.turn.prompt, uncertain ? 'uncertain' : 'failed', stream.snapshotsById[thread.thread_id]?.items ?? [], thread.active_turn_id, command.receiptId('queue:' + id, ['turn', thread.thread_id, hit.item.turn.prompt, hit.item.turn.attachments]));
         if (!uncertain || hit.key !== focusKey || privacyRef.current) toastErr(e);
       }
     } finally { dispatchingQueues.delete(thread.thread_id); }
@@ -2143,6 +2157,7 @@ export default function SessionsView({
           <div className="ml-auto flex shrink-0 items-center">
             <ToolBtn label={L(ko, 'Show background agents', '에이전트 작업 표시')} pressed={showAgents} onClick={() => setShowAgents(v => !v)} className={barTool + ' aria-pressed:bg-[var(--surface-hover)] aria-pressed:text-[var(--ink)]'}><Bot size={14}/></ToolBtn>
             <ToolBtn label={L(ko, 'Refresh', '새로고침')} disabled={refreshing} onClick={() => { void loadSessions(true); void stream.refresh(true); if (isDeepQuery) setSearchNonce(n => n + 1); }} className={barTool}><RefreshCw size={13} className={refreshing ? 'animate-spin' : ''}/></ToolBtn>
+            {!presentationMode && !privacy && <PeerSessions className={barTool} ko={ko}/>}
             <ToolBtn label={L(ko, 'Mobile Pair', '모바일 페어링')} onClick={onOpenPairing} className={barTool}><Smartphone size={13}/></ToolBtn>
           </div>
         </div>
@@ -2208,7 +2223,7 @@ export default function SessionsView({
     {diffOpen && !sideVisible && !privacy && <div data-provider-skin={focusSnapshot?.thread.provider} className="contents">
       <DiffPanel key={focusKey ?? 'none'} threadKey={focusKey ?? undefined} drafts={diffDrafts} diff={focusDiff} {...{ truncated: !focusTurnDiff && !!shownGitDiff?.truncated }} ko={ko} onClose={() => setDiffOpen(false)} onCommentLine={focusKey ? commentOnLine : undefined}/>
     </div>}
-    {!presentationMode && newChatSeed && <NewChatModal key={newChatSeed.draftKey ?? 'handoff'} seed={newChatSeed} ko={ko} privacy={privacy} capabilities={stream.capabilities} connectionError={stream.connectionError}
+    {!presentationMode && newChatSeed && <NewChatModal work={work} pane={focus} key={newChatSeed.draftKey ?? 'handoff'} seed={newChatSeed} ko={ko} privacy={privacy} capabilities={stream.capabilities} connectionError={stream.connectionError}
       observedModels={observedModels} creditControlsFor={creditControlsFor} cookProvider={cookProvider} recentCwds={recentCwds} command={command}
       initialPrompt={newChatPrompt(newChatSeed.prompt, launchDrafts.current.get(newChatSeed.draftKey ?? '')?.prompt ?? '', privacy)}
       onDraftChange={draft => {
@@ -2245,8 +2260,8 @@ function archiveItems(detail: SessionDetail): ChatItem[] {
   }));
 }
 
-function NewChatModal({ seed, initialPrompt, onDraftChange, ko, privacy, capabilities, connectionError, observedModels, creditControlsFor, cookProvider, recentCwds, command, onClose, onCreated, onError }: {
-  seed: NewChatSeed; initialPrompt: string; onDraftChange: (draft: LaunchDraft) => void; ko: boolean; privacy: boolean; capabilities: ProviderCapabilities[]; connectionError: string; observedModels: string[];
+function NewChatModal({ work, pane, seed, initialPrompt, onDraftChange, ko, privacy, capabilities, connectionError, observedModels, creditControlsFor, cookProvider, recentCwds, command, onClose, onCreated, onError }: {
+  work: WorkspaceWork; pane: PaneId; seed: NewChatSeed; initialPrompt: string; onDraftChange: (draft: LaunchDraft) => void; ko: boolean; privacy: boolean; capabilities: ProviderCapabilities[]; connectionError: string; observedModels: string[];
   creditControlsFor: (s: ProviderSettings) => CreditControls; cookProvider?: ProviderKind; recentCwds: string[];
   command: ReturnType<typeof useCommandId>; onClose: (s?: ProviderSettings) => void; onCreated: (t: HarnessThreadSummary, s: ProviderSettings) => void; onError: (e: unknown) => void;
 }) {
@@ -2338,6 +2353,8 @@ function NewChatModal({ seed, initialPrompt, onDraftChange, ko, privacy, capabil
           <button type="button" className="underline" disabled={starting || pickingFolder} onClick={() => setGitRevision(v => v + 1)}>{L(ko, 'Retry', '다시 확인')}</button>
         </p>}
         {isoBlocked && !checkingGit && (!typedCwd || (git != null && !git.is_git_repo)) && <p role="status" className="text-[11px] text-[var(--warn-ink)]">{L(ko, 'Choose a Git folder with a commit, or uncheck isolation.', '커밋이 있는 Git 폴더를 선택하거나 격리 옵션을 해제해 주세요.')}</p>}
+        {!starting && !pickingFolder && <WorkspaceConflict work={work} pane={pane} ko={ko} privacy={privacy} cwd={typedCwd}
+          git={gitCwd === typedCwd ? git : undefined} isolated={isolate} onLeave={() => onClose(settings)}/>}
         {(canIsolate || isolate) && <label className="mt-1 flex cursor-pointer items-start gap-2.5 rounded-[8px] border border-[var(--border)] px-3 py-2.5 hover:bg-[var(--surface-hover)] has-[:checked]:border-[var(--border-strong)] has-[:checked]:bg-[var(--surface-subtle)]">
           <input type="checkbox" checked={isolate} disabled={starting || pickingFolder} onChange={e => setIsolate(e.target.checked)} className="mt-0.5 size-3.5 shrink-0 cursor-pointer accent-[var(--ink)]"/>
           <span className="min-w-0"><span className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]"><GitBranch size={12} aria-hidden="true" className="shrink-0 text-[var(--ok-ink)]"/>{L(ko, 'Run isolated in a new Git worktree', '새 Git Worktree로 격리 실행')}</span>
@@ -2614,6 +2631,8 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
         {linkedThread && <button type="button" aria-label={L(ko, 'View live', '라이브 보기')} disabled={!detail || launching} onClick={() => detail && enterLive(linkedThread, detailMessages)} className={headerPill + ' cursor-pointer hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-45 ' + providerStyle[provider].pill}><StatusDot status={isActiveThread(linkedThread) ? 'working' : 'idle'} decorative/><span className="hidden @[461px]:inline">{L(ko, 'View live', '라이브 보기')}</span><ArrowUpRight size={11}/></button>}</>}>
       {!settings.api_credit_account_id && <ProviderPills threshold={workspace.poolThreshold} model={settings.model} provider={cli} accounts={accounts} privacy={privacy} ko={ko} onActivate={activateFor(workspace, cli)} rate={archiveRate}/>}
       <TranscriptTools chrome={chrome} ko={ko}/>
+      {!privacy && !workspace.presentationMode && <ChatBotAction key={paneKey} messages={tapeItems.length ? tapeItems : messages}
+        provider={cli} cwd={summary.cwd} threadId={linkedThread?.thread_id} ko={ko} accounts={accounts} className={paneTool} onToast={onToast}/>}
       {messages.length > 0 && <>
         <ToolBtn label={L(ko, 'Copy as Markdown', 'Markdown 복사')} onClick={() => exportMarkdown('copy')}><FileText size={14}/></ToolBtn>
         <ToolBtn label={L(ko, 'Download .md', '.md 내보내기')} onClick={() => exportMarkdown('download')}><Download size={14}/></ToolBtn>
@@ -2645,6 +2664,7 @@ const ArchivePane = memo(function ArchivePane({ workspace, chrome, paneKey, summ
     {linkedThread && waitingApproval(linkedThread) && <div className="shrink-0 px-5 pt-2 sm:px-8 md:px-10">
       <button type="button" onClick={() => enterLive(linkedThread, detailMessages)} className={`mx-auto flex w-full cursor-pointer items-center gap-2 py-2.5 text-left text-sm font-semibold hover:brightness-95 ${warnBox} ${readingWidth(chrome.wide)}`}><ShieldAlert size={15} aria-hidden="true" className="shrink-0"/>{L(ko, 'Approval waiting — click to review', '승인 대기 중 — 클릭하여 확인 및 승인')}</button>
     </div>}
+    <WorkspaceConflict work={workspace.work} pane={chrome.pane} ko={ko} privacy={privacy} cwd={summary.cwd} thread={linkedThread} archive={summary}/>
     {linkedThread && <ThreadFailoverBanner thread={linkedThread} ko={ko} privacy={privacy}/>}
     <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} archiveMessages={messages} queued={queued} target={linkedThread} gate={approvalGate(linkedThread)} activeTurnId={linkedThread?.active_turn_id ?? null} settings={settings} runningModel={linkedThread?.model ?? (cli === provider ? summary.model : undefined)} cap={cap} allowModelInput={!linkedThread}
       cliPicker={<CliPicker provider={cli} capabilities={linkedThread ? capabilities : capabilities.filter(c => c.provider !== provider) /* its own CLI can always be picked back */} disabled={cliLocked} ko={ko} onSwitch={switchCli}/>}
@@ -2700,6 +2720,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
   const writer = useWriterNotice(workspace, chrome, !apiMode && thread?.provider === 'codex' ? thread.native_resume_id : null,
     thread?.cwd, draft, !!thread && isActiveThread(thread), thread?.last_error);
   const [busy, setBusy] = useState(false), scroll = usePaneScroll(true), pending = useRef(false);
+  const [showChecks, setShowChecks] = useState(false);
   const paneRoot = useRef<HTMLElement>(null);
   const recoveryWrapRef = useRef<HTMLDivElement>(null), [runDeepLink] = useState(createDeepLinkJump);
   const [clearedInterrupt, setClearedInterrupt] = useState<{ epoch: string; seq: number } | null>(null);
@@ -2808,14 +2829,19 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
       </span>}>
       {thread && <>
         {apiMode ? <span className={headerPill}><KeyRound size={12}/>{L(ko, 'API credits', 'API 크레딧')}</span> : <ProviderPills threshold={workspace.poolThreshold} model={thread.settings.model ?? thread.model} provider={thread.provider} accounts={accounts} privacy={privacy} ko={ko} onActivate={activateFor(workspace, thread.provider)} rate={privacy || switched ? undefined : snapshot?.rate_limit}/>}
+        <ToolBtn label={ko ? '완료 조건 확인' : 'Completion checks'} onClick={() => setShowChecks(true)}><ListChecks size={14}/></ToolBtn>
         <button type="button" role="switch" aria-checked={thread.remote_shared} disabled={busy || !connected} title={shareLbl} aria-label={shareLbl} onClick={() => void perform(async () => { rememberThread(await api.setThreadRemoteShared(threadId, !thread.remote_shared)); })} className={paneTool + ' aria-checked:bg-[var(--ok-bg)] aria-checked:text-[var(--ok-ink)]'}>
           <Smartphone size={13} aria-hidden="true"/><span className="font-mono-num text-[10.5px]">{thread.remote_shared ? 'ON' : 'OFF'}</span>
         </button>
         <TranscriptTools chrome={chrome} ko={ko}/>
+        {!privacy && !workspace.presentationMode && snapshot && <ChatBotAction key={threadId} messages={snapshot.items} provider={thread.provider}
+          cwd={thread.cwd} threadId={threadId} ko={ko} accounts={accounts} className={paneTool} onToast={onToast}/>}
+        <SessionSnooze key={thread.epoch} id={threadId} epoch={thread.epoch} ko={ko} notify={onToast} className={paneTool}/>
         {(detachPast || detachCurrent) && <ToolBtn label={detachLbl} disabled={busy || !connected || (!detachPast && active)} onClick={detachSession}><Unlink size={14}/></ToolBtn>}
         {!apiMode && <ToolBtn label={L(ko, 'Open native app', '앱 열기')} onClick={() => void openNativeWithToast({ provider: thread.provider, resumeId: thread.native_resume_id, cwd: thread.cwd, ko, privacyRef, onToast }).catch(e => onToast(privacyRef.current ? L(ko, 'Could not open app.', '앱을 열지 못했습니다.') : String(e)))}><ArrowUpRight size={15}/></ToolBtn>}
       </>}
     </PaneHeader>
+    {showChecks && thread && !workspace.presentationMode && <CompletionChecks key={thread.thread_id} thread={thread} ko={ko} close={()=>setShowChecks(false)}/>}
     <PaneViewport scroll={scroll} chrome={chrome} ko={ko} directed={directed && !pendingApprovals.length} className="space-y-5 py-7 pb-12">
       {streamError && <p role="alert" className="text-xs text-[var(--danger-ink)]">{knownErr(streamError, ko, privacy) ?? (privacy ? L(ko, 'Connection error', '연결 오류') : streamError)}</p>}
       {!privacy && thread && timeline.prior.length > 0 && <PriorConversation messages={timeline.prior} provider={timeline.items.map(cliSwitch).find(Boolean)?.from ?? thread.provider} ko={ko}/>}
@@ -2858,7 +2884,8 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
       </div>)}
     </div></div>}
     {writer.notice && <div className="px-4 pt-2">{writer.notice}</div>}
-    {!privacy && !workspace.presentationMode && thread && snapshot && <RequestTrail key={thread.thread_id + thread.epoch} thread={thread} items={snapshot.items} ko={ko} refresh={refreshStream}/>}
+    {!workspace.presentationMode && thread && snapshot && <RequestTrail privacy={privacy} key={thread.thread_id + thread.epoch} thread={thread} items={snapshot.items} ko={ko} refresh={refreshStream} forget={command.forgetId}/>}
+    {thread && <WorkspaceConflict work={workspace.work} pane={chrome.pane} ko={ko} privacy={privacy} thread={thread}/>}
     {thread && <ThreadFailoverBanner thread={thread} ko={ko} privacy={privacy}/>}
     {thread && <StudioComposer workspace={workspace} chrome={chrome} paneKey={paneKey} queued={queued} target={thread} gate={approvalGate(thread, pendingApprovals)} activeTurnId={thread.active_turn_id ?? null} settings={thread.settings} runningModel={thread.model} cap={cap} billingDisabled={active || busy || !connected || !synchronized}
       cliPicker={<CliPicker provider={thread.provider} capabilities={capabilities} disabled={switchLocked} stopsTurn={stopsTurn && !needsYou} ko={ko} onSwitch={switchCli}/>}
@@ -2872,7 +2899,7 @@ const LivePane = memo(function LivePane({ paneKey, threadId, workspace, chrome, 
           writer.clear(); setSendLimited(false); scroll.jumpBottom(false);
         } catch (e) {
           const uncertain = command.previous(paneKey, ['turn', thread.thread_id, turn.prompt, turn.attachments]);
-          if (!privacyRef.current) recordDelivery(thread, turn.prompt, uncertain ? 'uncertain' : isCodexWriterConflict(errorMessage(e)) ? 'writer' : 'failed', snapshot?.items ?? []);
+          if (!privacyRef.current) recordDelivery(thread, turn.prompt, uncertain ? 'uncertain' : isCodexWriterConflict(errorMessage(e)) ? 'writer' : 'failed', snapshot?.items ?? [], thread.active_turn_id, command.receiptId(paneKey,['turn', thread.thread_id, turn.prompt, turn.attachments]));
           if (uncertain && !privacyRef.current && turn.prompt.trim() && !turn.prompt.trimStart().startsWith('/')) return false as const;
           if (quotaError(errorMessage(e)) || (e instanceof HttpError && e.status === 429)) setSendLimited(true);
           throw e;

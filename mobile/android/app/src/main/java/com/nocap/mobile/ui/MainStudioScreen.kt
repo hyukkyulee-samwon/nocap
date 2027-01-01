@@ -317,6 +317,12 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     // The project folder the new chat was asked for, or null to let the dialog pick the newest one.
     var newChatCwd by rememberSaveable { mutableStateOf<String?>(null) }
     var newChatProvider by rememberSaveable { mutableStateOf<Provider?>(null) }
+    // Keep an unsent prompt local to this Mac while looking at a conflicting chat.
+    var conflictDraft by remember(studio.linkVersion) { mutableStateOf<NewChatDraft?>(null) }
+    val openConflict: (WorkspaceTarget) -> Unit = { target ->
+        target.thread?.let { studio.openAttention(it) }
+        target.session?.let { studio.openSessionPreview(it) }
+    }
     var preferences by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
     var confirmUnpair by rememberSaveable(studio.linkVersion) { mutableStateOf(false) }
     var showDiff by rememberSaveable(thread?.threadId, studio.linkVersion) { mutableStateOf(false) }
@@ -454,6 +460,11 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
             val context = LocalContext.current
             val clipboard = LocalClipboardManager.current
             val korean = LocalConfiguration.current.locales[0].language == "ko"
+            val canDraftBot = !quotasPrivacy && effectiveAllowWrite && effectiveAllowApprovals &&
+                thread?.remoteShared == true && !thread.cwd.isNullOrBlank() && snapshot != null
+            var botDraft by remember(thread?.threadId, thread?.epoch, thread?.provider, thread?.cwd, studio.linkVersion, canDraftBot) {
+                mutableStateOf<ChatBotForm?>(null)
+            }
             var swarmSheetTarget by remember(thread?.threadId, preview?.rowKey, studio.linkVersion) {
                 mutableStateOf<Pair<Provider, String>?>(null)
             }
@@ -549,7 +560,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                     RuntimeRules.status(state.connection, lastSyncedAt, clock.value, false, false) == RuntimeStatus.Idle
                 }
             }
-            val voicePaused = sideSheetVisible || approvalSheetVisible || switcher || relay != null || showDiff || swarmSheetTarget != null
+            val voicePaused = botDraft != null || sideSheetVisible || approvalSheetVisible || switcher || relay != null || showDiff || swarmSheetTarget != null
             LaunchedEffect(voice, voicePaused) {
                 if (voicePaused) {
                     voice.commitNow()
@@ -607,7 +618,10 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                         Badge(containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                             contentColor = MaterialTheme.colorScheme.onSecondaryContainer) { Text(changedLines.toString()) }
                                     }
-                                    ChatActions(thread, capability, effectiveAllowWrite, canWrite, voice, studio, openRelay) { preferences = true }
+                                    ChatActions(thread, capability, effectiveAllowWrite, canWrite, voice, studio, openRelay,
+                                        onChatBot = if (canDraftBot && thread != null && snapshot != null) ({
+                                            botDraft = chatBotForm(thread, snapshot.items, botsController.pairingGeneration)
+                                        }) else null) { preferences = true }
                                 },
                                 expandedHeight = 56.dp, windowInsets = WindowInsets(0, 0, 0, 0),
                                 colors = TopAppBarDefaults.topAppBarColors(containerColor = skin.topBar, scrolledContainerColor = skin.topBar,
@@ -672,6 +686,9 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         voice.voiceError?.let { ProblemBanner(it, onDismiss = voice::clearError) }
                         // A new or resumed chat can take the Mac a while to start.
                         if (opening) OpeningBar()
+                        if (!opening && side == null) {
+                            WorkspaceConflictNotice(state, thread?.cwd ?: preview?.cwd, quotasPrivacy, thread, preview, openConflict)
+                        }
                         val waiting = nextAttention(state.threads, thread?.threadId, deliveryProblems)
                         if (waiting != null && !imeVisible) {
                             val reason = waiting.attention(deliveryProblems[waiting.threadId])
@@ -755,9 +772,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                     return queued
                                 }
                                 RequestTrail(thread, snapshot?.items.orEmpty(), studio.commandFor("composer:" + thread.threadId), draft,
-                                    deliveryProblems[thread.threadId], skin, online, quotasPrivacy) {
-                                    // Poll the index and request replay if stale. Selecting the same chat is a no-op in JNI.
-                                    studio.approvalNavigation.refresh()
+                                    deliveryProblems[thread.threadId], skin, online, quotasPrivacy, studio.receiptStatus(thread.threadId)) {
+                                    studio.recheckReceipt(thread.threadId)
                                 }
                                 Composer(thread, capability, effectiveAllowWrite, canWrite && !externalMacWorking, allowApprovals = effectiveAllowApprovals,
                                     pendingApprovals = approvals,
@@ -804,6 +820,9 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                 if (switcher) SessionSwitcher(state, session, studio, skin, view, chooseView, deliveryProblems) { switcher = false }
                 if (relay != null) RelayHandoffSheet(relay, skin, canWrite, openRelay, studio::dismissRelayHandoff,
                     studio::continueRelayHandoff, studio::editRelayDraft)
+                botDraft?.let { draft ->
+                    ChatBotDialog(draft, thread?.cwd.orEmpty(), botsController, online) { botDraft = null }
+                }
                 if (showDiff) DiffBottomSheet(diffs, skin) { showDiff = false }
                 swarmSheetTarget?.let { (swarmProvider, swarmSessionId) ->
                     SwarmBoardBottomSheet(
@@ -829,9 +848,23 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     }
 
     if (newChat) {
-        NewThreadDialog(state.capabilities, state.cookOrder, workspaces, newChatProvider, canWrite, studio.createAck, { studio.leaveCreate(); newChat = false },
+        val resumed = conflictDraft?.takeIf { (newChatCwd == null || newChatCwd == it.cwd) &&
+            (newChatProvider == null || newChatProvider == it.provider) }
+        NewThreadDialog(state.capabilities, state.cookOrder, workspaces, newChatProvider, canWrite, studio.createAck, {
+            if (resumed != null) conflictDraft = null
+            studio.leaveCreate()
+            newChat = false
+        },
             studio::createThread, allowApprovals = effectiveAllowApprovals, opening = opening, initialCwd = newChatCwd, queueError = state.lastError,
-            uncertain = studio.createUncertain, draft = session.newChatDraft, onLeave = studio::leavingNewChat)
+            uncertain = studio.createUncertain, draft = session.newChatDraft ?: resumed, onLeave = studio::leavingNewChat,
+            conflict = { draft ->
+                WorkspaceConflictNotice(state, draft.cwd, quotasPrivacy) { target ->
+                    conflictDraft = draft.takeIf { it.prompt.isNotEmpty() }
+                    studio.leaveCreate()
+                    newChat = false
+                    openConflict(target)
+                }
+            })
     }
     if (preferences) ConnectionDialog(state, session, onClose = { preferences = false }, studio, onUnpair = { confirmUnpair = true })
     if (confirmUnpair) {
@@ -921,9 +954,14 @@ internal fun ThreadSnapshot.withMacHistory(syncedMac: RemoteSessionTranscript): 
 @Composable
 private fun ChatActions(
     thread: HarnessThreadSummary?, capability: ProviderCapabilities?, allowWrite: Boolean, canWrite: Boolean,
-    voice: VoiceController, studio: NocapViewModel, onRelay: () -> Unit, onConnection: () -> Unit,
+    voice: VoiceController, studio: NocapViewModel, onRelay: () -> Unit, onChatBot: (() -> Unit)?, onConnection: () -> Unit,
 ) {
+    val korean = LocalConfiguration.current.locales[0].language == "ko"
+    var snooze by remember(thread?.threadId, thread?.epoch) { mutableStateOf(false) }
+    if (snooze && thread != null && allowWrite) SessionSnoozeDialog(thread, studio, korean) { snooze = false }
     var expanded by remember(thread?.threadId) { mutableStateOf(false) }
+    var showChecks by remember(thread?.threadId) { mutableStateOf(false) }
+    if (showChecks && thread != null) CompletionChecks(studio, thread) { showChecks = false }
     Box {
         IconButton(onClick = { expanded = true }) {
             Icon(Icons.Default.MoreVert, stringResource(R.string.chat_actions))
@@ -932,6 +970,10 @@ private fun ChatActions(
             if (allowWrite) DropdownMenuItem(text = { Text(stringResource(R.string.relay_title)) }, enabled = canWrite,
                 onClick = { expanded = false; onRelay() })
             if (allowWrite && thread != null) {
+                DropdownMenuItem(text = { Text(if (korean) "나중에 알림" else "Remind me later") }, enabled = canWrite,
+                    onClick = { expanded = false; snooze = true })
+                if (onChatBot != null) DropdownMenuItem(text = { Text(tr("이 대화로 봇 만들기", "Create bot from chat")) },
+                    enabled = canWrite, onClick = { expanded = false; onChatBot() })
                 DropdownMenuItem(text = { Text(sideChatTitle(thread.provider)) },
                     enabled = canWrite && capability?.available == true,
                     onClick = { expanded = false; studio.openSideChat(thread) })
@@ -940,6 +982,8 @@ private fun ChatActions(
                     trailingIcon = { Switch(studio.voiceAutoSend, onCheckedChange = null, enabled = !voice.inputActive) },
                     enabled = !voice.inputActive, onClick = { studio.changeVoiceAutoSend(!studio.voiceAutoSend) })
             }
+            if (thread != null) DropdownMenuItem(text = { Text(tr("완료 조건 확인", "Completion checks")) },
+                onClick = { expanded = false; showChecks = true })
             DropdownMenuItem(text = { Text(stringResource(R.string.connection_settings)) },
                 onClick = { expanded = false; onConnection() })
         }
@@ -1111,7 +1155,10 @@ private fun SessionSwitcher(
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = skin.sheet, contentColor = skin.ink) {
         Column(Modifier.fillMaxWidth().fillMaxHeight(.86f).navigationBarsPadding().imePadding().padding(horizontal = 16.dp)) {
-            Text(stringResource(R.string.sessions), style = MaterialTheme.typography.titleLarge, fontFamily = skin.titleFont)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.sessions), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontFamily = skin.titleFont)
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) { ComputerMenu(studio, onLeave = onDismiss) }
+            }
             Spacer(Modifier.height(10.dp))
             SearchField(query, field, studio::chooseSearchField, onSubmit = { if (online) studio.updateSwitcherSearch(query, immediate = true) }) { query = it }
             if (activeSearchError != null) {
@@ -1275,8 +1322,7 @@ private fun HomeScreen(
 
     Column(Modifier.fillMaxSize()) {
         Layout(modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 14.dp, top = 10.dp, bottom = 8.dp), content = {
-            Text("nocap", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Black, letterSpacing = (-0.5).sp,
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            ComputerMenu(studio, home = true)
             // Keep ConnectionDialog reachable even when the account needs a line of its own.
             ConnectionChip(state.connection, needsRepair, onConnection)
             state.cookOrder.minByOrNull { it.rank }?.let { first ->
@@ -2512,6 +2558,7 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
     val openPairing = { onClose(); studio.openPairing() }
     AlertDialog(onDismissRequest = onClose, title = { Text(stringResource(R.string.connection)) }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            ComputerMenu(studio, onLeave = onClose)
             ConnectionPill(state.connection)
             endpoint?.let {
                 Text(shownAddress(it), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,

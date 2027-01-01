@@ -81,7 +81,7 @@ fn thread(id: &str) -> HarnessThreadSummary {
         native_synced_at: None,
         native_synced_message_count: None,
         detached_from_native: false,
-        cli_sessions: vec![],
+        cli_sessions: vec![], checkout_root: None,
     }
 }
 
@@ -2151,4 +2151,33 @@ esac
     assert!(switched.enabled && switched.listening && reaped && invite_cleared);
     assert_eq!(switched.tunnel_url.as_deref(), Some("https://mac.test"));
     assert_eq!(switched.tunnel_mode.as_deref(), Some("tailscale_serve"));
+}
+
+#[test]
+fn session_action_requests_preserve_scope_and_limits() {
+    use remote::router::{ChatBotDraft,SnoozeRequest};
+    let s: SnoozeRequest = serde_json::from_value(serde_json::json!({
+        "epoch":"v1","minutes":15,"expected_until_ms":42
+    })).unwrap();
+    assert_eq!((s.epoch.as_str(), s.minutes, s.expected_until_ms), ("v1",15,42));
+    let b: ChatBotDraft = serde_json::from_value(serde_json::json!({
+        "epoch":"v1","provider":"codex","name":"monitor","prompt":"check","every_mins":15
+    })).unwrap();
+    assert_eq!((b.epoch.as_str(), b.name.as_str(), b.prompt.as_str()), ("v1","monitor","check"));
+    assert_eq!((b.provider,b.every_mins,b.match_daily_limit), (Provider::Codex,Some(15),false));
+}
+
+#[tokio::test]
+async fn desktop_viewer_never_inherits_mobile_write_and_approval_grants() {
+    let app = App::new();
+    let invite = app.auth.create_invite("https://fixture.invalid", 300, true, true);
+    let body = json!({"code":invite.code}).to_string();
+    let first = app.request("POST", "/api/remote/pair/viewer", &[], &body).await;
+    assert_eq!(first.status, 200);
+    let paired = first.json();
+    assert_eq!(paired["allow_write"], false);
+    assert_eq!(paired["allow_approvals"], false);
+    let device = app.auth.device(paired["device_id"].as_str().unwrap()).unwrap();
+    assert!(!device.allow_write && !device.allow_approvals);
+    assert_eq!(app.request("POST", "/api/remote/pair/viewer", &[], &body).await.status, 401);
 }

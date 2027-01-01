@@ -86,13 +86,17 @@ object MobileAlertRules {
         }
     }
 
+    internal fun reminderText(korean: Boolean) = if (korean) "세션 리마인더" to "나중에 보기로 한 대화를 확인하세요."
+        else "Session reminder" to "Return to the conversation you saved for later."
+
     internal fun completionText(korean: Boolean) = if (korean) "작업 완료" to "응답이 완료되었습니다."
         else "Task finished" to "The reply is ready."
 
     internal fun alertText(alert: MobileAlert, korean: Boolean): Pair<String, String> {
         if (alert.target.kind != "thread" && alert.target.kind != "inbox") return alert.title to alert.body
         return when (alert.category) {
-            MobileAlertCategory.SessionDone -> completionText(korean)
+            MobileAlertCategory.SessionDone -> if (alert.target.kind == "thread" && alert.title == reminderText(true).first) reminderText(korean)
+                else completionText(korean)
             MobileAlertCategory.ApprovalNeeded -> if (korean) "승인 요청" to "승인할 요청이 있습니다."
                 else "Approval needed" to "A request is waiting for your approval."
             MobileAlertCategory.QuotaReset -> alert.title to alert.body
@@ -227,6 +231,7 @@ class MobileAlertNotifier(context: Context) {
                 // Chat and inbox completions share the bot channel. The locale may have changed since posting.
                 val text = title?.toString() to body?.toString()
                 text != MobileAlertRules.completionText(false) && text != MobileAlertRules.completionText(true)
+                    && text != MobileAlertRules.reminderText(false) && text != MobileAlertRules.reminderText(true)
             }
             else -> true
         }
@@ -307,6 +312,7 @@ class MobileAlertNotifier(context: Context) {
         alertHead: AlertCursor?,
         recentAlerts: List<MobileAlert>,
         activeVisibleThreadKey: String?,
+        profile: String? = null,
     ) {
         val key = cursorKey(endpoint, deviceId)
         synchronized(prefs) {
@@ -320,14 +326,24 @@ class MobileAlertNotifier(context: Context) {
                 prev, alertHead, recentAlerts, settings, System.currentTimeMillis(), activeVisibleThreadKey,
             )
             if (next != prev) prefs.edit().putString(key, WireJson.encodeToString(next)).apply()
-            alerts.forEach { post(it, deviceId) }
+            alerts.forEach { post(it, deviceId, profile) }
             drained = DrainedAlerts(key, alertHead, recentAlerts)
         }
     }
 
-    private fun tapIntent(alert: MobileAlert): PendingIntent {
+    /** Taps issued for the old computer cannot navigate the new one, even if both have the same thread IDs. */
+    internal fun clearComputerAlerts() {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            for (item in manager.activeNotifications) if (item.id == ALERT_ID) manager.cancel(item.tag, ALERT_ID)
+        }
+        postedApprovals.clear()
+    }
+
+    private fun tapIntent(alert: MobileAlert, profile: String?): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             action = ACTION_OPEN_ALERT
+            putExtra(MainActivity.EXTRA_COMPUTER, profile)
             data = Uri.parse("nocap://alert").buildUpon()
                 .appendPath(alert.streamId).appendPath(alert.seq.toString()).build()
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -389,7 +405,7 @@ class MobileAlertNotifier(context: Context) {
         }
     }
 
-    private fun post(alert: MobileAlert, deviceId: String) {
+    private fun post(alert: MobileAlert, deviceId: String, profile: String?) {
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
                 context, Manifest.permission.POST_NOTIFICATIONS,
             ) != PackageManager.PERMISSION_GRANTED
@@ -416,7 +432,7 @@ class MobileAlertNotifier(context: Context) {
             .setWhen(alert.createdAtMs)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(tapIntent(alert))
+            .setContentIntent(tapIntent(alert, profile))
             .build()
         NotificationManagerCompat.from(context).notify(tag, ALERT_ID, notification)
         if (link != null) postedApprovals[tag] = link

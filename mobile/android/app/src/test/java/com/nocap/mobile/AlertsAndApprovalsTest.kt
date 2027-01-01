@@ -315,6 +315,15 @@ class AlertsAndApprovalsTest {
         }
     }
 
+    @Test fun sessionReminderDoesNotClaimTheTaskIsFinished() {
+        val reminder = alert("A", 11).copy(category = MobileAlertCategory.SessionDone, title = "세션 리마인더")
+        for (korean in listOf(false, true)) {
+            val text = MobileAlertRules.notificationText(reminder, korean, privacy = true)
+            assertEquals(MobileAlertRules.reminderText(korean), text)
+            assertFalse(MobileAlertNotifier.legacySensitive("nocap_session_done", "alert/mac/1", text.first, text.second))
+        }
+    }
+
     @Test fun legacyPrivacyCleanupKeepsGenericCompletionsAndTheirOriginalTapTargets() {
         for ((title, body) in listOf("Task finished" to "The reply is ready.", "작업 완료" to "응답이 완료되었습니다.")) {
             val routes = linkedMapOf("alert/mac/1" to "chat", "alert/mac/2" to "inbox", "alert/mac/3" to "bots")

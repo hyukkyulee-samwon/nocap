@@ -25,7 +25,7 @@ struct TRPendingNotification: Decodable {
     }
 
     var completionKeys: [String] {
-        guard title.hasPrefix("✅") else { return [] }
+        guard title.hasPrefix("✅") || title == "세션 리마인더" else { return [] }
         if action.hasPrefix("open_thread:") { return ["live:" + action.dropFirst("open_thread:".count)] }
         guard action == "open_session_chat", let target = session_target else { return [] }
         return [target.session_id, target.resume_id].compactMap { id in
@@ -377,8 +377,41 @@ enum AccountSwitch {
     }
 }
 
+// Atomic bundle updates can unlink the running server, invalidating proc_pidpath.
+// Remember just the elected process identity and executable file ID locally.
+// A PID alone is unsafe to reuse after an exit or reboot.
+private struct DesktopServerIdentity {
+    static let key = "nocap.desktopServerIdentity"
+    let process: String, file: String
+
+    init?(pid: pid_t, binary: URL) {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_uid == getuid(), info.pbi_start_tvsec > 0 else { return nil }
+        var fs = stat()
+        guard stat(binary.path, &fs) == 0 else { return nil }
+        process = "\(pid):\(info.pbi_start_tvsec):\(info.pbi_start_tvusec):\(binary.path)"
+        file = "\(fs.st_dev):\(fs.st_ino)"
+    }
+
+    var record: [String: String] { ["process": process, "file": file] }
+
+    func hasReplacedBinary(_ saved: [String: Any]?) -> Bool {
+        guard let old = saved?["file"] as? String else { return false }
+        return saved?["process"] as? String == process && old != file
+    }
+}
+
 private struct NocapHealth: Decodable {
     let app: String; let ok: Bool; let pid: Int32; let version: String?; let ui_ok: Bool?
+    let active_work, desktop_server: Bool?
+    var runningWork: Bool { active_work == true }
+
+    // An attached CLI or an old server without the capability must not receive desktop control signals.
+    func mayStop(expected: pid_t, updating: Bool?, owned: Bool) -> Bool {
+        pid > 1 && pid == expected && desktop_server == true && active_work == false && updating == false && owned
+    }
     static func verified(_ data: Data) -> Self? {
         guard let s = try? JSONDecoder().decode(Self.self, from: data), s.app == "nocap", s.ok, s.pid > 0 else { return nil }
         return s
@@ -1964,7 +1997,7 @@ private struct MixerSettings: View {
 
 struct MenuBarPopoverView: View {
     @ObservedObject var store: RadarStore
-    let onOpenWindow, onOpenNotifications, onOpenSettings, onOpenBrowser, onOpenPairing, onCheckUpdates, onQuit: () -> Void
+    let onOpenWindow, onOpenNotifications, onOpenSettings, onOpenBrowser, onOpenPairing, onCheckUpdates, onQuit, onStopServer: () -> Void
     let onOpenThread: (String) -> Void
     var onOpenBots: (String, String?) -> Void = { _, _ in }
     @Environment(\.colorScheme) private var colorScheme
@@ -2111,7 +2144,12 @@ struct MenuBarPopoverView: View {
                 }.frame(height: 28).contentShape(Rectangle())
             }.accessibilityValue(showSettings ? t("펼침", "Expanded") : t("접힘", "Collapsed"))
             Spacer()
-            Button(t("종료", "Quit"), action: onQuit).foregroundStyle(.secondary)
+            Menu {
+                Button(t("앱만 종료 · 서버 유지", "Quit App and Keep Server Running"), action: onQuit)
+                Button(t("서버까지 종료…", "Stop Server and Quit…"), action: onStopServer)
+            } label: {
+                Text(t("종료", "Quit"))
+            }.menuStyle(.borderlessButton).fixedSize()
             Button(action: onOpenWindow) {
                 HStack(spacing: 7) {
                     Text(t("스튜디오 열기", "Open Studio"))
@@ -3174,7 +3212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private let backendQueue = DispatchQueue(label: "local.nocap.backend"), backendStateLock = NSLock()
     private let pathMonitor = NWPathMonitor(), pathQueue = DispatchQueue(label: "local.nocap.network-path")
     private var previousPath: NetworkPathSignature?, pendingPathRecovery: DispatchWorkItem?
-    private var backendProcess: Process?, isTerminating = false, isUpdateInProgress = false, lastBackendRestart = Date.distantPast, lastUnreachableRecovery = Date.distantPast
+    private var backendProcess: Process?, isTerminating = false, stoppingServer = false, isUpdateInProgress = false, lastBackendRestart = Date.distantPast, lastUnreachableRecovery = Date.distantPast
     private var notificationTimer, billingSyncTimer, apiCreditSyncTimer: Timer?, notificationInterval: TimeInterval = 0
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isDrainingNotifications = false, isSystemAsleep = false, isScreenAsleep = false, isSessionLocked = false
@@ -3744,7 +3782,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func applicationWillTerminate(_ n: Notification) {
-        backendStateLock.lock(); isTerminating = true; let proc = backendProcess; backendProcess = nil; backendStateLock.unlock()
+        // The server owns agent processes and phone connections. Closing the UI detaches only.
+        backendStateLock.lock(); isTerminating = true; backendProcess = nil; backendStateLock.unlock()
         pathMonitor.cancel()
         pendingPathRecovery?.cancel(); pendingPathRecovery = nil
         [notificationTimer, billingSyncTimer, apiCreditSyncTimer].forEach { $0?.invalidate() }
@@ -3760,7 +3799,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "nocapPickFolder", contentWorld: .page)
         silentSyncQueue.removeAll(); activeSilentSyncKey = nil
         activeSyncs.values.forEach { $0.onFinished = nil; $0.cancel() }; activeSyncs.removeAll()
-        if let proc, proc.isRunning { proc.terminate() }
     }
 
     private func setupMainMenu() {
@@ -3780,7 +3818,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         m.addItem(menu("", [it(t("nocap 정보", "About nocap"), #selector(NSApplication.orderFrontStandardAboutPanel(_:))), it(t("업데이트 확인…", "Check for Updates…"), #selector(checkForUpdatesFromMenu)), sep,
                         it(t("설정…", "Settings…"), #selector(openSettingsFromMenu), ","), sep, it(t("nocap 가리기", "Hide nocap"), #selector(NSApplication.hide(_:)), "h"),
                         it(t("기타 가리기", "Hide Others"), #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
-                        it(t("모두 보기", "Show All"), #selector(NSApplication.unhideAllApplications(_:))), sep, it(t("nocap 종료", "Quit nocap"), #selector(NSApplication.terminate(_:)), "q")]))
+                        it(t("모두 보기", "Show All"), #selector(NSApplication.unhideAllApplications(_:))), sep,
+                        it(t("서버까지 종료…", "Stop Server and Quit…"), #selector(stopServerAndQuit)),
+                        it(t("앱만 종료 · 서버 유지", "Quit App and Keep Server Running"), #selector(NSApplication.terminate(_:)), "q")]))
         m.addItem(menu(t("편집", "Edit"), [it(t("실행 취소", "Undo"), Selector(("undo:")), "z"), it(t("실행 복귀", "Redo"), Selector(("redo:")), "z", [.command, .shift]), sep,
                                 it(t("오려두기", "Cut"), #selector(NSText.cut(_:)), "x"), it(t("복사하기", "Copy"), #selector(NSText.copy(_:)), "c"),
                                 it(t("붙여넣기", "Paste"), #selector(NSText.paste(_:)), "v"), it(t("모두 선택", "Select All"), #selector(NSText.selectAll(_:)), "a")]))
@@ -3875,6 +3915,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 onOpenPairing: { [weak self] in self?.popover.performClose(nil); self?.enqueueWebAction(.pairing) },
                 onCheckUpdates: { [weak self] in self?.popover.performClose(nil); self?.checkForUpdatesFromMenu() },
                 onQuit: { NSApp.terminate(nil) },
+                onStopServer: { [weak self] in self?.popover.performClose(nil); self?.stopServerAndQuit() },
                 onOpenThread: { [weak self] id in self?.popover.performClose(nil); self?.enqueueWebAction(.openThread(id)) },
                 onOpenBots: { [weak self] tab, id in self?.popover.performClose(nil); self?.enqueueWebAction(.bots(tab: tab, id: id)) }
             ))
@@ -3971,7 +4012,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return true
     }
 
-    private func shouldAbortBackendWork() -> Bool { backendStateLock.lock(); defer { backendStateLock.unlock() }; return isTerminating }
+    private func shouldAbortBackendWork() -> Bool { backendStateLock.lock(); defer { backendStateLock.unlock() }; return isTerminating || stoppingServer }
+
+    @objc private func stopServerAndQuit() {
+        let alert = NSAlert()
+        alert.messageText = t("서버까지 종료할까요?", "Stop the server and quit?")
+        alert.informativeText = t("모바일 연결과 예약 작업이 멈춥니다. nocap을 다시 열면 서버가 시작됩니다. 작업이나 업데이트가 진행 중이면 종료하지 않습니다.",
+                                  "Mobile access and scheduled jobs will pause until you reopen nocap. Active work and updates prevent shutdown.")
+        alert.addButton(withTitle: t("취소", "Cancel"))
+        alert.addButton(withTitle: t("서버까지 종료", "Stop Server and Quit"))
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        backendStateLock.lock()
+        guard !stoppingServer && !isTerminating else { backendStateLock.unlock(); return }
+        stoppingServer = true
+        backendStateLock.unlock()
+        backendQueue.async { [weak self] in
+            guard let self else { return }
+            let reply = self.syncGet(NocapEndpoint.api("health"), timeout: 1)
+            let stopped = reply.refused || (reply.status == 200 && reply.data.flatMap(NocapHealth.verified)
+                .map { self.stopIdleServerLocked(expected: $0.pid) } == true)
+            DispatchQueue.main.async {
+                if stopped { NSApp.terminate(nil); return }
+                self.backendStateLock.lock(); self.stoppingServer = false; self.backendStateLock.unlock()
+                let warning = NSAlert()
+                warning.messageText = t("서버를 종료하지 않았습니다.", "The server was left running.")
+                warning.informativeText = t("작업이나 업데이트가 끝난 뒤 다시 시도하세요. 이 앱에서 시작한 서버만 종료할 수 있습니다.",
+                                             "Try again once work and updates finish. You can only stop a server started by this app.")
+                warning.runModal()
+            }
+        }
+    }
 
     private func syncGet(_ url: URL, timeout: TimeInterval) -> (status: Int, data: Data?, refused: Bool) {
         let lock = NSLock(), sem = DispatchSemaphore(value: 0)
@@ -3988,22 +4059,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         lock.lock(); defer { lock.unlock() }; return (status, outData, refused)
     }
 
+    // Confined to backendQueue. Retry a pending bundle handoff even if a long
+    // running conversation outlived the first launch of the upgraded UI.
+    private var handoffScheduled = false
+    private func retryBundleHandoffLocked() {
+        guard !handoffScheduled, !shouldAbortBackendWork() else { return }
+        handoffScheduled = true
+        backendQueue.asyncAfter(deadline: .now() + 30) { [weak self] in
+            self?.handoffScheduled = false
+            self?.ensureBackendRunningLocked()
+        }
+    }
+
     private func probeBackendHealth(timeout: TimeInterval = 0.6) -> BackendHealth {
         let h = syncGet(NocapEndpoint.api("health"), timeout: timeout)
         guard h.status == 200 else { return h.status != 0 ? .portConflict : h.refused ? .down : .stale(pid: nil) }
         guard let data = h.data, let status = NocapHealth.verified(data) else { return .portConflict }
+        // A newer GUI can reconnect to a working server after a bundle swap.
+        // Never interrupt a turn to adopt the new binary.
+        if status.desktop_server == true {
+            backendStateLock.lock(); let ownChild = backendProcess?.processIdentifier == status.pid; backendStateLock.unlock()
+            let differentVersion = cachedBundleVersion.map { !$0.isEmpty && status.version != $0 } ?? false
+            if replacedBundledServer(status.pid) || (!ownChild && differentVersion && ownsBundledServer(status.pid)) {
+                retryBundleHandoffLocked()
+                if !status.runningWork { return .stale(pid: status.pid) }
+            }
+        }
         if status.ui_ok == false { return .stale(pid: status.pid) }
-        if let exp = cachedBundleVersion, !exp.isEmpty, status.version != exp { return .stale(pid: status.pid) }
         let root = syncGet(NocapEndpoint.base, timeout: timeout)
         return (root.status == 200 && (root.data?.count ?? 0) > 50) ? .ready : .stale(pid: status.pid)
     }
 
-    private func terminateBundledServer(_ pid: pid_t) -> Bool {
+    private func replacedBundledServer(_ pid: pid_t) -> Bool {
+        guard let bin = Bundle.main.resourceURL?.appendingPathComponent("nocap-server"),
+              let identity = DesktopServerIdentity(pid: pid, binary: bin) else { return false }
+        return identity.hasReplacedBinary(UserDefaults.standard.dictionary(forKey: DesktopServerIdentity.key))
+    }
+
+    private func ownsBundledServer(_ pid: pid_t) -> Bool {
         guard pid > 1, let res = Bundle.main.resourceURL else { return false }
+        if replacedBundledServer(pid) { return true }
         var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
         return URL(fileURLWithPath: String(cString: path)).resolvingSymlinksInPath().path == res.appendingPathComponent("nocap-server").resolvingSymlinksInPath().path
-            && kill(pid, SIGTERM) == 0
+    }
+
+    private func stopIdleServerLocked(expected pid: pid_t, handoff: Bool = false) -> Bool {
+        backendStateLock.lock(); let changing = isUpdateInProgress || isTerminating; backendStateLock.unlock()
+        guard !changing else { return false }
+        let upd = syncGet(NocapEndpoint.api("update/status"), timeout: 1)
+        guard upd.status == 200, let data = upd.data, let update = try? JSONDecoder().decode(TRUpdateStatus.self, from: data) else { return false }
+        let h = syncGet(NocapEndpoint.api("health"), timeout: 1)
+        guard h.status == 200, let status = h.data.flatMap(NocapHealth.verified),
+              status.mayStop(expected: pid, updating: update.updating, owned: ownsBundledServer(pid)),
+              kill(pid, handoff ? SIGUSR2 : SIGUSR1) == 0 else { return false }
+        // No forced kill. A newer request may have won the race at the server.
+        let deadline = Date().addingTimeInterval(7)
+        repeat {
+            Thread.sleep(forTimeInterval: 0.1)
+            if kill(pid, 0) == -1 && errno == ESRCH { return probeBackendHealth() == .down }
+        } while Date() < deadline
+        return false
     }
 
     private func confirmBackendStaleLocked() -> BackendHealth {
@@ -4018,14 +4134,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return .down
     }
 
-    static func backendEnvironment(_ inherited: [String: String], parentPID: pid_t, axTrusted: Bool) -> [String: String] {
+    static func backendEnvironment(_ inherited: [String: String], axTrusted: Bool) -> [String: String] {
         var env = inherited
         // A standalone CLI override must not send the bundled child to a different port from WebKit.
         env["NOCAP_PORT"] = String(NocapEndpoint.port)
-        env["NOCAP_PARENT_PID"] = String(parentPID)
+        env.removeValue(forKey: "NOCAP_PARENT_PID")
+        env["NOCAP_DESKTOP_SERVER"] = "1"
+        env.removeValue(forKey: "NOCAP_PARENT_AX")
         if env["NOCAP_LANG"] == nil { env["NOCAP_LANG"] = t("ko", "en") }
         if axTrusted { env["NOCAP_PARENT_AX"] = "1" }
         return env
+    }
+
+    static func desktopServerProcess(_ bin: URL, environment: [String: String]) -> Process {
+        let proc = Process()
+        proc.executableURL = bin
+        proc.currentDirectoryURL = bin.deletingLastPathComponent()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        proc.environment = environment
+        return proc
     }
 
     private func ensureBackendRunningLocked() {
@@ -4036,42 +4165,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         switch health {
         case .ready, .portConflict: return
         case .stale(let pid):
-            backendStateLock.lock(); let cur = backendProcess; let updating = isUpdateInProgress; backendStateLock.unlock()
-            if updating { return }
-            let upd = syncGet(NocapEndpoint.api("update/status"), timeout: 1.0)
-            if upd.status == 200, let d = upd.data, let s = try? JSONDecoder().decode(TRUpdateStatus.self, from: d), s.updating { return }
-            if let proc = cur, proc.isRunning {
-                proc.terminate()
-                for _ in 0..<15 where proc.isRunning && !shouldAbortBackendWork() { Thread.sleep(forTimeInterval: 0.1) }
-                if proc.isRunning { kill(proc.processIdentifier, SIGKILL); proc.waitUntilExit() }
-            } else {
-                guard let pid, terminateBundledServer(pid) else { return }
-                for _ in 0..<30 where !shouldAbortBackendWork() && probeBackendHealth(timeout: 0.2) != .down { Thread.sleep(forTimeInterval: 0.1) }
-            }
-            guard !shouldAbortBackendWork(), probeBackendHealth() == .down else { return }
+            guard let pid, stopIdleServerLocked(expected: pid, handoff: true), !shouldAbortBackendWork() else { return }
         case .down: break
         }
         guard let resDir = Bundle.main.resourceURL else { return }
         let bin = resDir.appendingPathComponent("nocap-server")
         guard FileManager.default.isExecutableFile(atPath: bin.path) else { return }
 
-        let proc = Process(); proc.executableURL = bin; proc.currentDirectoryURL = resDir; proc.standardInput = FileHandle.nullDevice
-        proc.environment = Self.backendEnvironment(ProcessInfo.processInfo.environment,
-            parentPID: ProcessInfo.processInfo.processIdentifier, axTrusted: AXIsProcessTrusted())
+        // The Rust server binds the loopback listener before opening any mutable
+        // files. If two GUIs launch concurrently only one can start background work.
+        backendStateLock.lock(); let alreadyLaunched = backendProcess?.isRunning == true; backendStateLock.unlock()
+        guard !alreadyLaunched && !shouldAbortBackendWork() else { return }
+        let proc = Self.desktopServerProcess(bin, environment:
+            Self.backendEnvironment(ProcessInfo.processInfo.environment, axTrusted: AXIsProcessTrusted()))
         proc.terminationHandler = { [weak self] finished in
             guard let self else { return }
             self.backendStateLock.lock(); if self.backendProcess === finished { self.backendProcess = nil }; self.backendStateLock.unlock()
         }
-        backendStateLock.lock(); let previous = backendProcess; backendStateLock.unlock()
         do { try proc.run() } catch { return }
         backendStateLock.lock(); backendProcess = proc; backendStateLock.unlock()
 
         for _ in 0..<30 where !shouldAbortBackendWork() {
-            if !proc.isRunning {
-                backendStateLock.lock(); if backendProcess === proc { backendProcess = previous?.isRunning == true ? previous : nil }; backendStateLock.unlock()
+            if !proc.isRunning { return }
+            if probeBackendHealth(timeout: 0.2) == .ready {
+                let elected = syncGet(NocapEndpoint.api("health"), timeout: 0.5)
+                if elected.status == 200, let server = elected.data.flatMap(NocapHealth.verified),
+                   server.pid == proc.processIdentifier, server.desktop_server == true, proc.isRunning,
+                   let identity = DesktopServerIdentity(pid: server.pid, binary: bin) {
+                    UserDefaults.standard.set(identity.record, forKey: DesktopServerIdentity.key)
+                }
                 return
             }
-            if probeBackendHealth(timeout: 0.2) == .ready { return }
             Thread.sleep(forTimeInterval: 0.1)
         }
     }
@@ -4405,9 +4529,11 @@ private func testNativeShell() throws {
     precondition(setup.beginSetupRequest())
     setup.finishLoginChange(data: Data(#"{"ok":true,"launch_at_login":false}"#.utf8), http: loginResponse, error: nil)
     precondition(!setup.launchAtLogin && !setup.setupBusy)
-    let env = AppDelegate.backendEnvironment(["NOCAP_PORT": "5555", "PATH": "fixture"], parentPID: 42, axTrusted: true)
+    let env = AppDelegate.backendEnvironment(["NOCAP_PORT": "5555", "NOCAP_PARENT_PID": "42", "PATH": "fixture"], axTrusted: true)
     precondition(env["NOCAP_PORT"] == NocapEndpoint.base.port.map(String.init))
-    precondition(env["NOCAP_PARENT_PID"] == "42" && env["NOCAP_PARENT_AX"] == "1" && env["PATH"] == "fixture")
+    precondition(env["NOCAP_PARENT_PID"] == nil && env["NOCAP_DESKTOP_SERVER"] == "1")
+    precondition(env["NOCAP_PARENT_AX"] == "1" && env["PATH"] == "fixture")
+    precondition(AppDelegate.backendEnvironment(env, axTrusted: false)["NOCAP_PARENT_AX"] == nil)
     var folderResults: [String] = []
     let cancelled = FolderPickerReply { result, _ in
         let value = result as? [String: Any]
@@ -4432,6 +4558,22 @@ private func testNativeShell() throws {
                 valid.replacingOccurrences(of: "42", with: "true"), valid.replacingOccurrences(of: "42", with: #""42""#),
                 valid.replacingOccurrences(of: "42", with: "0")] {
         precondition(NocapHealth.verified(Data(bad.utf8)) == nil)
+    }
+    let desktop = #"{"app":"nocap","ok":true,"pid":42,"version":"1.2","desktop_server":true,"active_work":false}"#
+    let idleServer = NocapHealth.verified(Data(desktop.utf8))!
+    let identity = DesktopServerIdentity(pid: getpid(), binary: URL(fileURLWithPath: "/bin/sh"))!
+    precondition(!identity.hasReplacedBinary(identity.record))
+    precondition(!identity.hasReplacedBinary(["process": "old-pid", "file": "old-file"]))
+    precondition(identity.hasReplacedBinary(["process": identity.process, "file": "old-file"]))
+    precondition(idleServer.mayStop(expected: 42, updating: false, owned: true))
+    precondition(!idleServer.mayStop(expected: 43, updating: false, owned: true))
+    precondition(!idleServer.mayStop(expected: 42, updating: nil, owned: true))
+    precondition(!idleServer.mayStop(expected: 42, updating: true, owned: true))
+    precondition(!idleServer.mayStop(expected: 42, updating: false, owned: false))
+    for unsafe in [valid, desktop.replacingOccurrences(of: "false", with: "true"),
+                   desktop.replacingOccurrences(of: "desktop_server", with: "other"),
+                   desktop.replacingOccurrences(of: "active_work", with: "other")] {
+        precondition(!NocapHealth.verified(Data(unsafe.utf8))!.mayStop(expected: 42, updating: false, owned: true))
     }
     let label = "Account alice+test@example.org"
     precondition(nativeDisplayText(label, maskEmails: true) == "Account a***@example.org" && nativeDisplayText(label, maskEmails: false) == label)
@@ -4633,6 +4775,7 @@ private func testNativeShell() throws {
     viewing.record(["live:a"], at: 40)
     let delayed = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
     [
+        {"id":"reminder","created_at_ms":25,"title":"세션 리마인더","body":"Test","action":"open_thread:a"},
         {"id":"before","created_at_ms":25,"title":"✅ Claude Code 응답 완료","body":"Test","action":"open_thread:a"},
         {"id":"away","created_at_ms":35,"title":"✅ Claude Code 응답 완료","body":"Test","action":"open_thread:a"},
         {"id":"back","created_at_ms":45,"title":"✅ Claude Code 응답 완료","body":"Test","action":"open_thread:a"}
@@ -4830,6 +4973,36 @@ private func testNativeShell() throws {
     schedStore.applyBotsOutcome(.updated(disabledBotsPayload))
     precondition(!schedStore.hasScheduledBots && schedEvents == 2)
 }
+// Run a harmless stand-in for the server from a short-lived intermediate process.
+// No real listener, state, background job or running app is involved.
+if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--test-server-parent" {
+    let process = AppDelegate.desktopServerProcess(URL(fileURLWithPath: "/bin/sh"),
+        environment: AppDelegate.backendEnvironment(["NOCAP_PARENT_PID": "100"], axTrusted: false))
+    process.arguments = ["-c", #"sleep 0.25; test -z "$NOCAP_PARENT_PID" && test "$NOCAP_DESKTOP_SERVER" = 1 && printf running > "$1""#, "test", CommandLine.arguments[2]]
+    try process.run()
+    exit(0)
+}
+private func testDetachedBackend() throws {
+    let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: marker) }
+    try Data("old".utf8).write(to: marker)
+    let beforeSwap = DesktopServerIdentity(pid: getpid(), binary: marker)!
+    try Data("new".utf8).write(to: marker, options: .atomic)
+    let afterSwap = DesktopServerIdentity(pid: getpid(), binary: marker)!
+    precondition(afterSwap.hasReplacedBinary(beforeSwap.record))
+    let parent = Process()
+    parent.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    parent.arguments = ["--test-server-parent", marker.path]
+    try parent.run()
+    parent.waitUntilExit()
+    precondition(parent.terminationStatus == 0)
+    for _ in 0..<80 {
+        if (try? String(contentsOf: marker, encoding: .utf8)) == "running" { return }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    preconditionFailure("The server must outlive its launching GUI")
+}
+try testDetachedBackend()
 try testNativeShell()
 #else
 let app = NSApplication.shared

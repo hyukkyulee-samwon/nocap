@@ -84,7 +84,7 @@ internal fun turnRequests(items: List<ChatItem>, active: String?, accepted: List
 @Composable
 internal fun RequestTrail(
     thread: HarnessThreadSummary, items: List<ChatItem>, command: TrackedCommand?, draft: Draft,
-    problem: AttentionReason?, skin: ProviderChatSkin, online: Boolean, privacy: Boolean, onCheck: () -> Unit,
+    problem: AttentionReason?, skin: ProviderChatSkin, online: Boolean, privacy: Boolean, receipt: ReceiptStatus?, onCheck: () -> Unit,
 ) {
     if (privacy) return
     val recorded = remember(items, thread.activeTurnId, draft.acceptedSteers) { turnRequests(items, thread.activeTurnId, draft.acceptedSteers) }
@@ -93,7 +93,8 @@ internal fun RequestTrail(
     if (outbound == null && (recorded.isEmpty() || (recorded.size == 1 && !branch && recorded.last().recorded))) return
     var expanded by remember(thread.threadId, thread.epoch) { mutableStateOf(false) }
     val target = (if (branch) tr("분기 · ", "Branch · ") else "") + thread.provider.label + " · " + thread.title
-    val summary = problem?.label() ?: when {
+    val checking = problem == AttentionReason.Unconfirmed && receipt == ReceiptStatus.Checking
+    val summary = if (checking) tr("전송 확인 중", "Checking delivery") else problem?.label() ?: when {
         outbound != null -> tr("전송 중", "Sending")
         !recorded.last().recorded -> tr("기록 대기", "Awaiting transcript")
         else -> tr("대화 기록", "Recorded")
@@ -114,8 +115,12 @@ internal fun RequestTrail(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (outbound != null) {
-                    Text(if (problem == AttentionReason.Unconfirmed) tr("메시지 전달 여부를 확인할 수 없습니다.", "Delivery could not be confirmed.")
-                        else summary, style = MaterialTheme.typography.labelLarge, color = tone)
+                    Text(when {
+                        checking -> summary
+                        problem == AttentionReason.Unconfirmed -> tr("전달 여부를 확인할 수 없습니다. 자동으로 다시 보내지 않습니다.",
+                            "Delivery is unknown. This message will not be resent automatically.")
+                        else -> summary
+                    }, style = MaterialTheme.typography.labelLarge, color = tone)
                     SelectionContainer { Text(outbound) }
                 }
                 recorded.forEachIndexed { index, request ->
@@ -127,7 +132,7 @@ internal fun RequestTrail(
             }
         },
         dismissButton = {
-            if (problem == AttentionReason.Unconfirmed) TextButton(onClick = { onCheck(); expanded = false }, enabled = online) {
+            if (problem == AttentionReason.Unconfirmed) TextButton(onClick = { onCheck(); expanded = false }, enabled = online && !checking) {
                 Text(tr("기록 다시 확인", "Check transcript"))
             }
         },

@@ -1,3 +1,4 @@
+pub mod evidence;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
@@ -204,6 +205,8 @@ wire! {
     pub struct HarnessThreadSummary {
         pub thread_id: String, pub native_resume_id: Option<String>, pub provider: Provider, pub title: String,
         pub cwd: Option<String>, pub status: ThreadRunStatus, pub active_turn_id: Option<String>,
+        /// Nearest checkout containing cwd. Linked worktrees have their own root even when their Git history is shared.
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub checkout_root: Option<String>,
         pub settings: ProviderSettings, #[serde(default)] pub pending_approval_count: usize,
         pub epoch: String, pub last_seq: u64, pub last_completed_seq: Option<u64>, pub updated_at: String,
         pub model: Option<String>, pub last_error: Option<String>, #[serde(default)] pub remote_shared: bool,
@@ -1216,7 +1219,7 @@ mod tests {
                 updated_at: "2026-12-05T00:00:00Z".into(), model: None, last_error: None,
                 remote_shared: false, api_credit_route: None, parent_thread_id: None,
                 interrupted_reason: None, native_synced_at: None, native_synced_message_count: None,
-                detached_from_native: false, cli_sessions: vec![],
+                detached_from_native: false, cli_sessions: vec![], checkout_root: None,
             },
             items: Vec::new(), pending_approvals: Vec::new(), latest_diff: None,
             latest_plan: Vec::new(), token_usage: None, rate_limit: None, account_switched: false,

@@ -118,6 +118,7 @@ internal fun NewThreadDialog(
     onCreate: (Provider, String?, ProviderSettings, String?, Boolean, String?) -> String?,
     allowApprovals: Boolean = true, opening: Boolean = false, initialCwd: String? = null, queueError: String? = null,
     uncertain: Boolean = false, draft: NewChatDraft?, onLeave: (NewChatDraft) -> Unit,
+    conflict: @Composable (NewChatDraft) -> Unit = {},
 ) {
     fun available(provider: Provider) = capabilities.find { it.provider == provider }?.available == true
     var provider by rememberSaveable {
@@ -204,6 +205,9 @@ internal fun NewThreadDialog(
                     enabled = form.editable, label = { Text(stringResource(if (worktree) R.string.workspace else R.string.workspace_path)) },
                     isError = needsFolder, singleLine = true)
                 if (needsFolder) Text(stringResource(R.string.error_cwd_required), color = MaterialTheme.colorScheme.error)
+                if (!worktree && form.suggestFolder && cwd.isNotBlank()) {
+                    conflict(NewChatDraft(prompt, attemptId, provider, selectedSettings, cwd, true, false))
+                }
                 if (offered.isNotEmpty()) {
                     val searchable = offered.size > VISIBLE_WORKSPACES
                     if (searchable) {

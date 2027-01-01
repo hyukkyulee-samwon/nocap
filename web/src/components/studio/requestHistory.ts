@@ -1,3 +1,4 @@
+import { pendingFor, receiptFor, subscribeReceipts } from './pendingReceipts';
 import { useSyncExternalStore } from 'react';
 import type { ChatItem, HarnessThreadSummary } from '../../types';
 
@@ -13,7 +14,7 @@ const labels: Record<Attention, [string, string]> = {
 export const attentionLabel = (reason: Attention, ko: boolean) => labels[reason][ko ? 0 : 1];
 
 type Delivery = {
-  text: string; turn?: string; status: 'accepted' | 'uncertain' | 'failed' | 'writer';
+  receiptId?: string; text: string; turn?: string; status: 'accepted' | 'uncertain' | 'failed' | 'writer';
   seen: ReadonlySet<string>;
 };
 type History = readonly Delivery[];
@@ -22,6 +23,11 @@ const key = (t: HarnessThreadSummary) => JSON.stringify([t.epoch, t.thread_id]);
 let deliveries = new Map<string, History>();
 const listeners = new Set<() => void>();
 const subscribe = (notify: () => void) => { listeners.add(notify); return () => { listeners.delete(notify); }; };
+// A restored receipt may be the only status available (including private chats).
+subscribeReceipts(() => {
+  deliveries = new Map(deliveries);
+  listeners.forEach(fn => fn());
+});
 const get = () => deliveries;
 export const useDeliveryLog = () => useSyncExternalStore(subscribe, get, get);
 export const historyFor = (t: HarnessThreadSummary, log = deliveries) => log.get(key(t)) ?? empty;
@@ -29,8 +35,13 @@ export const historyFor = (t: HarnessThreadSummary, log = deliveries) => log.get
 export function attentionFor(t?: HarnessThreadSummary, log = deliveries): Attention | undefined {
   if (!t) return;
   if (t.pending_approval_count > 0 || t.status === 'needs_approval') return 'approval';
-  const problem = historyFor(t, log).find(d => d.status !== 'accepted');
-  if (problem && problem.status !== 'accepted') return problem.status;
+  for (const delivery of historyFor(t, log)) {
+    const status = deliveryStatus(delivery);
+    if (status !== 'accepted') return status;
+  }
+  for (const pending of pendingFor(t.thread_id)) {
+    if (pending.outcome !== 'accepted') return pending.outcome === 'rejected' ? 'failed' : 'uncertain';
+  }
   if (t.active_turn_id || t.status === 'running' || t.status === 'stopping') return;
   if (t.interrupted_reason || ['interrupted_by_restart', 'transport_closed'].includes(t.last_error ?? '')) return 'interrupted';
   if (writerConflict(t.last_error)) return 'writer';
@@ -48,15 +59,26 @@ function update(t: HarnessThreadSummary, list: History) {
 }
 const prompt = (it: ChatItem) => it.kind === 'message' && it.role === 'user' && !it.parent_tool_use_id &&
   !/^(hist|local):/.test(it.id) && !!it.text.trim() && !it.text.trimStart().startsWith('/');
-export function recordDelivery(t: HarnessThreadSummary, text: string, status: Delivery['status'], before: ChatItem[], turn = t.active_turn_id) {
+export function recordDelivery(t: HarnessThreadSummary, text: string, status: Delivery['status'], before: ChatItem[], turn = t.active_turn_id, receiptId?: string) {
   if (!text.trim() || text.trimStart().startsWith('/')) return;
   const list = historyFor(t).filter(d => d.status === 'accepted' ? d.turn === turn : d.text !== text);
   const seen = new Set(before.filter(it => prompt(it) && it.text.trim() === text.trim()).map(it => it.id));
-  update(t, [...list, { text, turn, status, seen }]);
+  update(t, [...list, { text, turn, status, seen, receiptId }]);
+}
+export function deliveryStatus(d: Delivery): Delivery['status'] {
+  const outcome = d.receiptId && receiptFor(d.receiptId)?.outcome;
+  return outcome === 'accepted' ? 'accepted' : outcome === 'rejected' ? 'failed' : d.status;
+}
+export function confirmDelivery(t: HarnessThreadSummary, id: string, outcome: 'accepted' | 'rejected') {
+  const entry = receiptFor(id);
+  if (!entry || entry.thread !== t.thread_id || entry.outcome === outcome) return;
+  entry.outcome = outcome;
+  // Keep the guard for the unsent-looking draft until retry or explicit dismissal.
+  update(t, historyFor(t));
 }
 export function clearDelivery(t: HarnessThreadSummary, entry: Delivery) {
   const list = historyFor(t);
-  if (list.includes(entry)) update(t, list.filter(d => d !== entry));
+  update(t, list.filter(d => d !== entry));
 }
 
 export function turnHistory(items: ChatItem[], active: string | undefined, log: History) {

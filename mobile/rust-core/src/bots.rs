@@ -933,6 +933,32 @@ pub fn trigger_remote_bot_run(endpoint: &str, bearer: &str, bot_id: &str) -> Str
 }
 
 #[optimize(size)]
+pub fn create_chat_bot(endpoint: &str, bearer: &str, thread: &str, draft: &str) -> String {
+    json_envelope(run_blocking(async {
+        let (bases, auth) = (candidate_bases(endpoint)?, bearer_header(bearer)?);
+        let id = validate_segment(thread, "invalid_thread_id")?;
+        let body: Value = serde_json::from_str(draft).map_err(|_| "invalid_bot_draft".to_owned())?;
+        let (_, status, bytes) = request_across_candidates(&bases, &auth, BotEndpointReq {
+            method: reqwest::Method::POST,
+            segments: &["threads", id, "bot"],
+            query: &[],
+            timeout: BOTS_MUTATE_TIMEOUT,
+            body: Some(&body),
+            retry_transient_get: false,
+        }).await?;
+        if !status.is_success() {
+            return Err(parse_error_code(&bytes, status, ScopeKind::Write));
+        }
+        let response: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_response".to_owned())?;
+        if response.get("ok") != Some(&Value::Bool(true)) {
+            return Err("invalid_response".into());
+        }
+        let bot_id = validate_segment(response["bot_id"].as_str().unwrap_or_default(), "invalid_response")?;
+        Ok(json!({ "ok": true, "bot_id": bot_id }))
+    }))
+}
+
+#[optimize(size)]
 pub fn toggle_remote_bot(endpoint: &str, bearer: &str, bot_id: &str, enabled: bool) -> String {
     json_envelope(run_blocking(async {
         let (bases, auth) = (candidate_bases(endpoint)?, bearer_header(bearer)?);
@@ -1193,6 +1219,19 @@ mod tests {
             }
         });
         (base, rx)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_bot_only_returns_id_and_posts_reviewed_fields_once() {
+        let (ep, mut rx) = spawn_mock_server(|_| http_json("200 OK",
+            &json!({"ok": true, "bot_id": "job-1", "prompt": "do not return"}))).await;
+        let draft = json!({"provider":"codex", "epoch":"e", "name":"job", "prompt":"reviewed"});
+        let result = create_chat_bot(&ep, "ncp_dev.secret", "source-1", &draft.to_string());
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), json!({"ok":true,"bot_id":"job-1"}));
+        let req = rx.recv().await.unwrap();
+        assert_eq!(req.request_line, "POST /api/remote/threads/source-1/bot HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req.body).unwrap(), draft);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

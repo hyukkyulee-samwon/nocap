@@ -1056,7 +1056,7 @@ fn source_snapshot() -> ThreadSnapshot {
         native_synced_at: None,
         native_synced_message_count: None,
         detached_from_native: false,
-        cli_sessions: vec![],
+        cli_sessions: vec![], checkout_root: None,
     };
     let message = ChatItem {
         id: "u1".into(),

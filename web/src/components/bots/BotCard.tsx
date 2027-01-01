@@ -1,3 +1,4 @@
+import { sourceOfBot } from './chatBot';
 import { memo, useCallback, useMemo, type ReactNode } from 'react';
 import {
   Clock,
@@ -331,6 +332,7 @@ export const BotCard = memo(function BotCard({
     };
   }, [accountName, accounts, protectedCapacity, spec.account_id, spec.gate, spec.provider, spec.model, usesApiCredit]);
 
+  const sourceThread = !privacy && !presentationMode && sourceOfBot(spec.id);
   const displayName = maskBotName(spec.name, index, presentationMode);
   const displayCwd = maskBotPath(spec.cwd, privacy, presentationMode);
   const scheduleSummary = formatScheduleSummary(spec.schedule, lang);
@@ -363,6 +365,9 @@ export const BotCard = memo(function BotCard({
                   <span><Countdown iso={deferredUntil} lang={lang} /></span>
                 </ToneChip>
               )}
+              {sourceThread && <button type="button" className="te-key rounded px-2 py-1 text-[11px]" onClick={() => window.__nocapOpenThread?.(sourceThread)}>
+                {t('원래 대화 열기', 'Open source chat')}
+              </button>}
               {bot.pending_needs_you_count > 0 && (
                 <button
                   type="button"

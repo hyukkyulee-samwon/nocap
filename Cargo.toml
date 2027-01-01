@@ -20,7 +20,7 @@ let_underscore_lock = "deny"
 
 [package]
 name = "nocap"
-version = "1.9.33"
+version = "1.9.34"
 edition.workspace = true
 rust-version.workspace = true
 description = "Local-first multi-account AI quota, Banked Reset expiry, and burn-priority advisor"

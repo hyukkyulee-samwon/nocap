@@ -150,6 +150,10 @@ export const api = {
   attachmentUrl,
   getHarnessThreads: () => request<HarnessThreadSummary[]>('/api/harness/threads'),
   createHarnessThread: (body: CreateHarnessThreadRequest & { command_id?: string }) => request<HarnessThreadSummary>('/api/harness/threads', post(body), SLOW),
+  turnReceipt: (id: string, cmd: string) => request<{status:'accepted'|'unconfirmed'|'rejected'|'unknown'; turn_id?:string}>(tp(id) + '/receipts/' + enc(cmd)),
+  threadChecks: (id: string) => request<{ ready:boolean; seq:number; epoch:string; checks:Record<string, {status:string; count:number}> }>(tp(id) + '/checks'),
+  sessionSnooze: (id: string, change?: { epoch: string; minutes: number; expected_until_ms: number }) =>
+    request<{ until_ms: number }>(tp(id) + '/snooze', change ? post(change) : undefined),
   getHarnessThread: (id: string, signal?: AbortSignal) => request<ThreadSnapshot>(tp(id), signal ? { signal } : undefined),
   closeHarnessThread: (id: string) => request<{ ok: boolean }>(tp(id), del()),
   getThreadRecovery: (id: string, signal?: AbortSignal) =>

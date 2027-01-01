@@ -127,6 +127,16 @@ fn find_non_bare_dot_git(canonical_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Determine the shared files, not the common Git directory. Checking the marker also
+/// works for linked worktrees and submodules and does not execute repository commands.
+/// Return only a prefix of the already visible path, never a symlink target.
+pub(super) fn checkout_root(cwd: &str) -> Option<String> {
+    let path = Path::new(cwd);
+    if !path.is_absolute() || !path.is_dir() { return None; }
+    let root = find_non_bare_dot_git(path)?;
+    root.parent()?.to_str().map(str::to_owned)
+}
+
 fn git_bin() -> &'static str {
     static BIN: OnceLock<&'static str> = OnceLock::new();
     BIN.get_or_init(|| if Path::new("/usr/bin/git").exists() { "/usr/bin/git" } else { "git" })
@@ -1548,6 +1558,21 @@ mod tests {
         }
         assert!(spawn_contended(&io::ErrorKind::WouldBlock.into()));
         assert!(matches!(run_git(Command::new("/nonexistent/git"), QUERY_TIMEOUT), Err(GitFail::Unavailable)));
+    }
+
+    #[test]
+    fn checkout_conflicts_follow_the_working_files_not_the_common_git_dir() {
+        let t = Temp::repo();
+        let subdir = t.0.join("subfolder");
+        fs::create_dir(&subdir).unwrap();
+        assert_eq!(checkout_root(&text(&subdir)).as_deref(), Some(t.path()));
+        let wt = create_worktree(t.path(), Some("separate checkout")).unwrap();
+        let sub = Path::new(&wt.path).join("subfolder");
+        fs::create_dir(&sub).unwrap();
+        assert_eq!(checkout_root(&text(&sub)).as_deref(), Some(wt.path.as_str()));
+        assert_ne!(checkout_root(&wt.path), checkout_root(t.path()));
+        assert_eq!(checkout_root("."), None);
+        assert_eq!(checkout_root(&text(&sub.join("missing"))), None);
     }
 
     #[test]

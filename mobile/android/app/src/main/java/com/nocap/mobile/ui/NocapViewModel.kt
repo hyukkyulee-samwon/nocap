@@ -137,6 +137,7 @@ data class SessionUi(
     /** The inbox is on screen. True at launch; opening a chat or a transcript clears it, Back restores it. */
     val homeVisible: Boolean = true,
     val newChatDraft: NewChatDraft? = null,
+    val pairedProfile: String? = null,
 ) {
     internal fun visibleThreadId(foreground: Boolean, selected: String?, focused: Boolean = true): String? =
         selected?.takeIf { foreground && focused && !openPairing && needsLiveSelection && it.isNotEmpty() }
@@ -162,7 +163,7 @@ data class SessionUi(
     internal fun effectiveAllowApprovals(uiState: MobileUiState) = uiState.allowApprovals ?: allowApprovals
 
     internal fun withPairing(device: PairingRecord, vaultError: String?) = copy(
-        paired = true, pairedDeviceId = device.deviceId, allowWrite = device.allowWrite, allowApprovals = device.allowApprovals,
+        paired = true, pairedDeviceId = device.deviceId, pairedProfile = device.profile, allowWrite = device.allowWrite, allowApprovals = device.allowApprovals,
         error = error?.takeUnless { it == vaultError },
     )
 
@@ -174,7 +175,7 @@ data class SessionUi(
     )
 
     internal fun replacingPairing(ack: CommandAckState?) = copy(
-        paired = false, pairedDeviceId = null, allowWrite = false, allowApprovals = false,
+        paired = false, pairedDeviceId = null, pairedProfile = null, allowWrite = false, allowApprovals = false,
         newChatDraft = newChatDraft?.takeUnless { ack?.ok == true && ack.commandId == it.attemptId },
     )
 
@@ -188,7 +189,7 @@ data class SessionUi(
     internal fun canSubmitPairing(shared: PairingRecord?, requested: PairingInvite, confirmed: Boolean): Boolean {
         if (!ready || busy) return false
         if (!confirmed) return !paired && shared == null
-        return paired && openPairing && replacement === requested && shared != null && shared.deviceId == pairedDeviceId
+        return paired && openPairing && replacement === requested && shared != null && shared.deviceId == pairedDeviceId && shared.profile == pairedProfile
     }
 }
 
@@ -758,13 +759,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     // Native state exposes only its last ack. Keep one mutation in flight and
     // retain its result for the originating form across navigation and rotation.
     private val commands = mutableStateMapOf<String, TrackedCommand>()
-    private val drafts = nocapApp.drafts
+    private val receiptChecks = mutableStateMapOf<String, ReceiptCheck>()
+    internal fun receiptStatus(id: String) = receiptChecks[id]?.status
+    private var draftProfile = device?.profile ?: LEGACY_PROFILE
+    private val drafts get() = nocapApp.draftsFor(draftProfile)
     private val followUps = mutableStateMapOf<String, NextTurnRequest>()
     internal var decliningFor by mutableStateOf<String?>(null)
         private set
-    private val uploadJobs = HashMap<String, Job>()
-    /** Set by a new pairing, which may be with another Mac: drafts for chats it does not list are dropped. */
-    private var draftsFromOldPairing = false
+    private val uploadJobs = mutableStateMapOf<String, Job>()
     private var activeOwner by mutableStateOf<String?>(null)
     private var ackTimeout: Job? = null
     private var snapshotTimeout: Job? = null
@@ -811,6 +813,18 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     internal fun consumeCommand(owner: String, id: String) {
         if (commands[owner]?.id == id && activeOwner != owner) commands.remove(owner)
     }
+
+    // Background computers expose an index only. The active computer owns the sole JNI
+    // connection, mutations, drafts and notification stream.
+    internal var computers by mutableStateOf<List<ComputerSummary>>(emptyList())
+        private set
+    internal val computerIndexes = mutableStateMapOf<String, ComputerIndex>()
+    internal val computerLoading = mutableStateMapOf<String, Boolean>()
+    internal val computerDenied = mutableStateMapOf<String, Boolean>()
+    internal var computerError by mutableStateOf(false)
+        private set
+    private var computerRefresh: Job? = null
+    private var pendingComputerSession: ComputerSession? = null
 
     init {
         runtime.screens.opened(
@@ -886,7 +900,19 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                     }
                     trackUnread(prior, next)
                 }
+                if (connected) device?.profile?.let { computerDenied.remove(it) }
                 if (next.connection.status == "auth_revoked") {
+                    device?.profile?.let { profile ->
+                        computerIndexes.remove(profile)
+                        computerDenied[profile] = true
+                    }
+                    nocapApp.alertNotifier.clearComputerAlerts()
+                    resetSessionSearchState()
+                    clearSessionWatches()
+                    rememberedSearchSessions.clear()
+                    tapes.clear()
+                    sessionTapes.clear()
+                    sessionState.update { it.copy(allowApprovals = false, allowWrite = false, unreadDoneIds = emptySet()) }
                     clearAllBankedResetReminders()
                     resetQuotasState()
                     bots.syncEnvironment(BotPermissions(online = false, allowWrite = false, allowApprovals = false), null)
@@ -960,6 +986,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 }
                 if (!connected || prior.epoch != next.epoch) {
                     createNavigation.cancelWait()
+                    receiptChecks.clear()
                     markUnconfirmed()
                 } else createNavigation.takeLive(next.threads, SystemClock.elapsedRealtime())?.let { (recent, id) ->
                     movePreviewDraft(recent, id)
@@ -973,17 +1000,19 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 // Land on a chat once per connection: the one the user left, else the first. After that the
                 // selection is the user's, so the start screen stays reachable while chats exist.
                 val hello = connected && (prior.connection.status != "connected" || prior.epoch != next.epoch)
-                if (hello && draftsFromOldPairing) {
-                    draftsFromOldPairing = false
-                    val chats = (next.threads.map { it.threadId } + next.recentSessions.map(::queueKey)).toSet()
-                    drafts.retain { it in chats || it.startsWith("preview:") }
-                }
                 val latestQuotaAlert = next.recentAlerts.lastOrNull { it.category == MobileAlertCategory.QuotaReset }?.id
                 val priorQuotaAlert = prior.recentAlerts.lastOrNull { it.category == MobileAlertCategory.QuotaReset }?.id
                 val quotaAlertArrived = latestQuotaAlert != null && latestQuotaAlert != priorQuotaAlert
                 val switched = next.activeSnapshot?.accountSwitched == true && prior.activeSnapshot?.accountSwitched != true
                 if (connected && (hello || next.cookOrder != prior.cookOrder || quotaAlertArrived || switched)) {
                     scheduleQuotasAutoRefresh(followUpAfterResetSync = quotaAlertArrived)
+                }
+                val destination = pendingComputerSession
+                if (connected && destination != null &&
+                    (destination.liveOn(device?.profile, next) != null || destination.recentOn(device?.profile, next) != null)) {
+                    pendingComputerSession = null
+                    navigateComputer(destination, next)
+                    return@collect
                 }
                 if (followThreadLink(next)) return@collect
                 val sideId = sideChat?.takeUnless { it.returning }?.threadId
@@ -1009,7 +1038,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
         restorePairing()
         viewModelScope.launch {
-            observeRestoredPairing(deviceState, session, { drafts.loaded }, ::attachPairing)
+            observeRestoredPairing(deviceState, session, { true }) { shared ->
+                viewModelScope.launch {
+                    loadDrafts(shared)
+                    if (shared.samePairing(device) && !session.value.paired) attachPairing(shared)
+                }
+            }
         }
     }
 
@@ -1025,9 +1059,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         viewModelScope.launch {
             try {
                 // Before any chat can be typed in, so that what is typed never competes with what was saved.
-                loadDrafts()
                 runtime.device?.takeIf { runtime.handle != 0L }?.let {
-                    attachPairing(it)
+                    loadDrafts(it)
+                    if (it.samePairing(runtime.device)) attachPairing(it)
                     return@launch
                 }
                 val device = try {
@@ -1043,6 +1077,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 vaultLoadFailed = false
                 // The service may have finished restoring while the UI was waiting for the vault.
                 val restored = runtime.device
+                (restored ?: device)?.let { loadDrafts(it) }
                 when {
                     runtime.ensureHandle() == 0L -> report(text(R.string.vm_core_failed))
                     restored != null -> attachPairing(restored)
@@ -1062,6 +1097,13 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     fun openPairing() {
         sessionState.update { it.copy(openPairing = true) }
         syncActiveForegroundThread()
+    }
+
+    internal fun openComputerAlert(profile: String, show: () -> Unit) {
+        viewModelScope.launch {
+            val ui = session.first { it.ready && !it.busy }
+            if (ui.pairedProfile == profile && device?.profile == profile && state.value.connection.status != "auth_revoked") show()
+        }
     }
 
     internal fun openThreadLink(link: ThreadLink) {
@@ -1133,6 +1175,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun cancelNavigation() {
+        pendingComputerSession = null
         dismissRelayHandoff()
         sideChat = null
         leaveCreate()
@@ -1209,6 +1252,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun attachPairing(device: PairingRecord) {
+        val old = saved.get<String>(KEY_PROFILE)
+        if (old != null && old != device.profile) {
+            cancelNavigation()
+            forgetNavigation()
+            cancelClose()
+        }
+        saved[KEY_PROFILE] = device.profile
+        refreshComputers(false)
         val vaultError = if (vaultLoadFailed) text(R.string.vm_vault_failed) else null
         vaultLoadFailed = false
         readPositions = getApplication<Application>().getSharedPreferences(
@@ -1228,6 +1279,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun retireHandle() {
+        nocapApp.alertNotifier.clearComputerAlerts()
         clearAllBankedResetReminders()
         clearPairingUi()
         runtime.retireHandle()
@@ -1243,6 +1295,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun clearPairingUi() {
+        receiptChecks.clear()
+        computerRefresh?.cancel()
+        computerLoading.clear()
+        pendingComputerSession = null
+        dismissedProblem = null
+        createNavigation.cancelWait()
         followUps.clear()
         decliningFor = null
         tapes.clear()
@@ -1398,7 +1456,146 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
-    fun pairAndConnect(invite: PairingInvite, deviceName: String, confirmed: Boolean = false) {
+    private fun rememberComputerIndex() {
+        val active = device ?: return
+        val ui = state.value
+        if (ui.connection.status == "connected") computerIndexes[active.profile] = computerIndex(active.profile, ui)
+    }
+
+    internal fun refreshComputers(fetchSessions: Boolean = true) {
+        computerRefresh?.cancel()
+        computerLoading.clear()
+        computerError = false
+        val active = device ?: return
+        if (fetchSessions) rememberComputerIndex()
+        computerRefresh = viewModelScope.launch {
+            try {
+                val list = vault.pairedComputers() ?: return@launch
+                if (!list.active.samePairing(active) || !active.samePairing(device)) return@launch
+                computers = list.records.map { ComputerSummary(it.profile, it.computerName) }
+                val retained = computers.map { it.id }.toSet()
+                computerIndexes.keys.retainAll(retained)
+                computerDenied.keys.retainAll(retained)
+                if (!fetchSessions) return@launch
+                for (other in list.records.drop(1)) {
+                    computerLoading[other.profile] = true
+                    launch {
+                        try {
+                            // Never mix a background computer's credentials with the active endpoint or a redirect.
+                            val reply = requestPairedHttpsJson(other, "GET", "/api/remote/bootstrap",
+                                connectTimeoutMs = 4_000, readTimeoutMs = 8_000)
+                            if (!active.samePairing(device)) return@launch
+                            val updated = if (reply.status == 200 && reply.json != null) computerBootstrap(other, reply.json) else null
+                            when {
+                                updated != null -> {
+                                    computerDenied.remove(other.profile)
+                                    computerIndexes[other.profile] = updated
+                                }
+                                computerAccessDenied(reply.status, reply.error) -> {
+                                    computerIndexes.remove(other.profile)
+                                    computerDenied[other.profile] = true
+                                }
+                            }
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Exception) {
+                            // Keep the last timestamped index. Switching still tries native fallback routes.
+                        } finally {
+                            if (isActive) computerLoading.remove(other.profile)
+                        }
+                    }
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                computerError = true
+            }
+        }
+    }
+
+    internal fun renameComputer(profile: String, name: String) {
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { vault.rename(profile, name) }
+                refreshComputers(false)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                computerError = true
+            }
+        }
+    }
+
+    private fun navigateComputer(row: ComputerSession, ui: MobileUiState) {
+        val profile = device?.profile
+        val thread = row.liveOn(profile, ui)
+        val recent = row.recentOn(profile, ui)
+        when {
+            thread != null && thread.pendingApprovalCount > 0uL -> reviewThread(thread.threadId)
+            thread != null -> selectThread(thread.threadId)
+            recent != null -> ui.threads.liveThreadFor(recent)?.let { selectThread(it.threadId) } ?: openSessionPreview(recent)
+            else -> report(tr("이 컴퓨터에서 세션을 찾을 수 없습니다.", "Session no longer available on this computer."))
+        }
+    }
+
+    internal fun canChangeComputer() = !session.value.busy && !runtime.screens.commandPending &&
+        uploadJobs.isEmpty() && followUps.isEmpty() && drafts.all.values.none { it.queueing }
+
+    internal fun selectComputer(profile: String, row: ComputerSession? = null) {
+        val active = device ?: return
+        if (row != null && row.profile != profile) return
+        if (profile == active.profile) {
+            if (row != null) navigateComputer(row, state.value) else showHome()
+            return
+        }
+        if (!canChangeComputer()) return
+        val current = runtime.screens.pairingGuard { deviceState.value }
+        sessionState.update { it.copy(busy = true) }
+        viewModelScope.launch {
+            try {
+                val next = withContext(Dispatchers.IO) { vault.select(profile, current) }
+                if (current()) enterComputer(next, row)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                report(text(R.string.vm_vault_failed))
+            } finally {
+                sessionState.update { it.copy(ready = true, busy = false) }
+            }
+        }
+    }
+
+    private suspend fun enterComputer(next: PairingRecord, row: ComputerSession? = null, forgetOld: Boolean = false) {
+        val previous = device
+        if (previous != null) {
+            if (!forgetOld) rememberComputerIndex()
+            cancelUploads()
+            requireUpload { it.uploading }
+            flushDrafts()
+            retireHandle()
+            if (forgetOld) {
+                computerIndexes.remove(previous.profile)
+                forgetDrafts()
+            }
+        }
+        forgetNavigation()
+        sessionState.value = SessionUi(busy = true)
+        loadDrafts(next)
+        check(runtime.ensureHandle() != 0L)
+        approvalNavigation.setForeground(foreground)
+        connect(next)
+        pendingComputerSession = row
+        if (row != null) viewModelScope.launch {
+            // The hello and the first archive index can arrive separately.
+            delay(15_000)
+            if (pendingComputerSession === row && next.samePairing(device)) {
+                pendingComputerSession = null
+                report(tr("세션을 확인할 수 없습니다. 목록을 다시 확인해 주세요.", "Session unavailable. Refresh the list and try again."))
+            }
+        }
+    }
+
+    fun pairAndConnect(invite: PairingInvite, deviceName: String, confirmed: Boolean = false, add: Boolean = true) {
         val ui = session.value
         val original = device
         // The service can restore a pairing while the scanner covers the activity.
@@ -1407,6 +1604,10 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 sessionState.update { it.copy(openPairing = true, replacement = invite) }
                 syncActiveForegroundThread()
             }
+            return
+        }
+        if (confirmed && !canChangeComputer()) {
+            report(tr("전송 또는 예약이 끝나면 다시 시도해 주세요.", "Finish the pending send or reservation first."))
             return
         }
         if (confirmed) cancelReplacement()
@@ -1427,10 +1628,13 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         sessionState.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
             try {
-                val existingBearer = original?.bearerToken
+                // A fresh pairing must never present another computer's credentials.
+                val replace = !add && original != null && address in original.allEndpoints()
+                val existingBearer = original?.takeIf { replace }?.bearerToken
                 val reply = withContext(Dispatchers.IO) {
                     val result = try {
-                        NativeCore.nativePairReplacing(address, inviteCode.trim(), deviceName.trim(), existingBearer.orEmpty())
+                        if (existingBearer == null) NativeCore.nativePair(address, inviteCode.trim(), deviceName.trim())
+                        else NativeCore.nativePairReplacing(address, inviteCode.trim(), deviceName.trim(), existingBearer)
                     } catch (_: UnsatisfiedLinkError) {
                         NativeCore.nativePair(address, inviteCode.trim(), deviceName.trim())
                     }
@@ -1445,32 +1649,17 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 if (submittedHash != null) alertPrefs.edit().putString("lastRedeemedPairUriHash", submittedHash).apply()
                 val device = PairingRecord(
                     address, reply.bearerToken, reply.deviceId, reply.allowWrite, reply.allowApprovals,
-                    endpoints = invite.alternateEndpoints,
+                    endpoints = invite.alternateEndpoints, profile = UUID.randomUUID().toString(),
                 )
-                withContext(Dispatchers.IO) { vault.save(device, current) }
+                withContext(Dispatchers.IO) { vault.save(device, current, add = !replace) }
                 if (!current()) return@launch
-                if (session.value.paired) {
-                    // A fresh store prevents cached transcripts crossing pairings to the same URL.
-                    // The saved selection is kept: re-pairing with the same Mac lands on the same chat.
-                    val ack = createAck
-                    retireHandle()
-                    sessionState.update { it.replacingPairing(ack) }
-                }
-                // The Mac behind the new pairing may not have what was uploaded over the old one.
-                cancelUploads()
-                requireUpload { it.error == null }
-                draftsFromOldPairing = true
-                check(runtime.ensureHandle() != 0L)
-                approvalNavigation.setForeground(foreground)
-                connect(device)
-                resumeSentTurns()
-                closeInvite()
+                enterComputer(device, forgetOld = replace)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
                 report(text(R.string.vm_pairing_failed))
             } finally {
-                sessionState.update { it.copy(busy = false) }
+                sessionState.update { it.copy(ready = true, busy = false) }
             }
         }
     }
@@ -1488,7 +1677,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                 if (device == null) {
                     retireHandle()
                     forgetDrafts()
-                    sessionState.update { it.copy(paired = false, pairedDeviceId = null, allowWrite = false, allowApprovals = false) }
+                    sessionState.update { it.copy(paired = false, pairedDeviceId = null, pairedProfile = null, allowWrite = false, allowApprovals = false) }
                     report(text(R.string.vm_pair_again))
                 } else connect(device)
             } catch (cancel: CancellationException) {
@@ -1503,21 +1692,28 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     fun logout() {
         if (session.value.busy) return
-        clearAllBankedResetReminders()
-        disconnect()
-        retireHandle()
-        forgetDrafts()
-        forgetNavigation()
-        sessionState.value = SessionUi(ready = true, busy = true)
+        val old = device ?: return
+        sessionState.update { it.copy(busy = true) }
         viewModelScope.launch {
             try {
-                withContext(NonCancellable + Dispatchers.IO) { vault.clear() }
+                val next = withContext(NonCancellable + Dispatchers.IO) { vault.removeActive(old) }
+                if (!old.samePairing(device)) return@launch
+                if (next != null) enterComputer(next, forgetOld = true) else {
+                    disconnect()
+                    retireHandle()
+                    forgetDrafts()
+                    forgetNavigation()
+                    computers = emptyList()
+                    computerIndexes.clear()
+                    computerDenied.clear()
+                    sessionState.value = SessionUi(ready = true)
+                }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
                 report(text(R.string.vm_vault_clear_failed))
             } finally {
-                sessionState.update { it.copy(busy = false) }
+                sessionState.update { it.copy(ready = true, busy = false) }
             }
         }
     }
@@ -1637,7 +1833,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private fun acknowledge(ack: CommandAckState): WsClientMsg? {
         val (owner, command) = commands.entries.find { it.value.id == ack.commandId } ?: return null
         if (owner == CREATE) saved.remove<String>(KEY_CREATE)
-        val answered = command.copy(ack = ack, uncertain = false, awaitingSnapshot = false)
+        val uncertain = !ack.ok && command.message.userTurn != null &&
+            ack.error in setOf("command_unconfirmed", "dispatch_cancelled", "rpc_timeout", "transport_closed")
+        val answered = command.copy(ack = ack, uncertain = uncertain, awaitingSnapshot = false)
         finish(owner, answered)
         if (owner == CLOSE) InboxRules.refusedEmptyClose(answered)?.let { saved[KEY_CONFIRM_CLOSE] = it }
         if (command.uncertain && session.value.error == command.ack?.error) clearError()
@@ -1676,14 +1874,61 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         report(error)
     }
 
-    /**
-     * Looks for unconfirmed turns in the transcript the Mac sent since. A delivered one counts as acknowledged.
-     * One that is missing goes back to the composer, but stays unconfirmed in case it shows up later.
-     */
+    internal fun recheckReceipt(id: String) {
+        approvalNavigation.refresh()
+        if (receiptChecks[id]?.status == ReceiptStatus.Checking) return
+        receiptChecks.remove(id)
+        settleSentTurns(state.value)
+    }
+
+    /** Read once per command and connection. A restored draft can never initiate a POST. */
+    private fun readReceipt(id: String, commandId: String) {
+        val paired = platformPairing() ?: return
+        val store = drafts
+        if (paired.profile != draftProfile) return
+        val check = ReceiptCheck(commandId, ReceiptStatus.Checking)
+        receiptChecks[id] = check
+        viewModelScope.launch {
+            val status = try {
+                val reply = requestPairedHttpsJson(paired, "GET",
+                    "/api/remote/threads/" + encodedPathSegment(id) + "/receipts/" + encodedPathSegment(commandId),
+                    connectTimeoutMs = 4_000, readTimeoutMs = 6_000)
+                ReceiptStatus.fromResponse(reply.status, (reply.json?.get("status") as? JsonPrimitive)?.content)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                ReceiptStatus.Unknown
+            }
+            if (!paired.samePairing(device) || store !== drafts || receiptChecks[id] !== check) return@launch
+            receiptChecks[id] = ReceiptCheck(commandId, status)
+            settleSentTurns(state.value)
+        }
+    }
+
+    /** A supported Mac reconciles by exact device and command. Preserve transcript matching for old Macs only. */
     private fun settleSentTurns(ui: MobileUiState) {
         for ((owner, command) in commands.toMap()) {
             val turn = command.message.userTurn ?: continue
             if (!command.uncertain) continue
+            val id = turn.threadId
+            if (ui.connection.status != "connected" || ui.threads.none { it.threadId == id }) continue
+            val check = receiptChecks[id]?.takeIf { it.commandId == command.id }
+            if (check == null) {
+                readReceipt(id, command.id)
+                if (command.awaitingSnapshot && canLoadSnapshot(ui, id)) startSnapshotTimeout()
+                continue
+            }
+            if (check.status == ReceiptStatus.Checking) continue
+            val resolved = command.receiptResult(check, tr("메시지가 접수되지 않았습니다.", "The Mac rejected this message."))
+            if (resolved != null) {
+                settle(owner, resolved)
+                if (session.value.error == command.ack?.error) clearError()
+                continue
+            }
+            if (check.status != ReceiptStatus.Legacy) {
+                if (command.awaitingSnapshot) settle(owner, command.copy(awaitingSnapshot = false))
+                continue
+            }
             val snapshot = SentTurnRules.currentSnapshot(ui, turn.threadId)
             if (snapshot == null) {
                 if (command.awaitingSnapshot && canLoadSnapshot(ui, turn.threadId)) startSnapshotTimeout()
@@ -1725,7 +1970,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     private fun submit(owner: String, prior: TrackedCommand? = commands[owner], build: (String) -> WsClientMsg): Boolean {
-        if (commandPending || prior?.awaitingSnapshot == true) return false
+        if (session.value.busy || commandPending || prior?.awaitingSnapshot == true || device?.profile != draftProfile) return false
         val id = prior?.retryId(build) ?: commandId()
         val message = build(id)
         // Screens share a draft and the native connection, but each tracks its own commands.
@@ -2097,7 +2342,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     ) = submit("composer:$threadId") { WsClientMsg.SendTurn(it, threadId, prompt, settings, attachments) }
 
     private fun attachmentsDir(): File =
-        File(getApplication<Application>().cacheDir, "attachments").apply { mkdirs() }
+        attachmentPath(getApplication<Application>().cacheDir, draftProfile).apply { mkdirs() }
 
     /** Where to record a memo for [stageAndUploadFile]. */
     internal fun newRecordingFile() = File(attachmentsDir(), "$STAGED${UUID.randomUUID()}.m4a")
@@ -2127,11 +2372,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private fun settleDraft(owner: String, command: TrackedCommand) {
         val ack = command.ack ?: return
         val turn = command.message.userTurn ?: return
+        if (!command.uncertain) receiptChecks.remove(turn.threadId)
         drafts[turn.threadId].settleTurn(command, turn.attachments) { text(R.string.attachment_error_again) }
         if (ack.ok) consumeCommand(owner, command.id)
     }
 
-    /** Follows up messages whose confirmation was lost with the app or the pairing: the chat's next snapshot shows if they arrived. */
+    /** Restore the exact command ID so a new app process can look it up without replaying it. */
     private fun resumeSentTurns() {
         for ((threadId, draft) in drafts.all) {
             val owner = "composer:$threadId"
@@ -2142,12 +2388,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         settleSentTurns(state.value)
     }
 
-    private suspend fun loadDrafts() {
+    private suspend fun loadDrafts(record: PairingRecord) {
+        draftProfile = record.profile
         if (drafts.load()) {
             requireUpload { it.uploading || it.expired(System.currentTimeMillis()) }
+            val directory = attachmentsDir()
             val kept = drafts.all.values.flatMap { it.attachments + it.sent?.attachments.orEmpty() }.mapTo(HashSet()) { it.localPath }
             withContext(Dispatchers.IO) {
-                attachmentsDir().listFiles { file -> file.name.startsWith(STAGED) && file.path !in kept }?.forEach(File::delete)
+                directory.listFiles { file -> file.name.startsWith(STAGED) && file.path !in kept }?.forEach(File::delete)
             }
         }
         resumeSentTurns()
@@ -2159,8 +2407,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private fun forgetDrafts() {
         cancelUploads()
         drafts.clear()
+        val directory = attachmentsDir()
         viewModelScope.launch {
-            withContext(NonCancellable + Dispatchers.IO) { attachmentsDir().listFiles()?.forEach(File::delete) }
+            withContext(NonCancellable + Dispatchers.IO) { directory.listFiles()?.forEach(File::delete) }
         }
     }
 
@@ -2386,13 +2635,17 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private suspend fun cachedAttachment(attachmentId: String): File? {
         if (!AttachmentRules.validId(attachmentId)) return null
-        return withContext(Dispatchers.IO) { File(attachmentsDir(), attachmentId).takeIf { it.isFile && it.length() > 0L } }
+        val owner = draftProfile
+        val file = File(attachmentsDir(), attachmentId)
+        return withContext(Dispatchers.IO) { file.takeIf { it.isFile && it.length() > 0L } }?.takeIf { owner == draftProfile }
     }
 
     suspend fun ensureAttachmentCached(attachmentId: String): File? {
         if (!AttachmentRules.validId(attachmentId)) return null
-        cachedAttachment(attachmentId)?.let { return it }
         val paired = restPairing() ?: return null
+        val destination = File(attachmentsDir(), attachmentId)
+        cachedAttachment(attachmentId)?.let { return it }
+        if (!paired.samePairing(device)) return null
         val reply = try {
             withContext(Dispatchers.IO) {
                 WireJson.decodeFromString<AttachmentDownloadReply>(
@@ -2400,7 +2653,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                         paired.endpoint,
                         paired.bearerToken,
                         attachmentId,
-                        File(attachmentsDir(), attachmentId).absolutePath,
+                        destination.absolutePath,
                     )
                 )
             }
@@ -2411,7 +2664,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         } catch (_: Exception) {
             return null
         }
-        return if (reply.ok) cachedAttachment(attachmentId) else null
+        return if (reply.ok && paired.samePairing(device)) cachedAttachment(attachmentId) else null
     }
 
     internal fun followUpFor(threadId: String) = followUps[threadId]
@@ -2550,6 +2803,12 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         }
     }
 
+    internal suspend fun completionChecks(threadId: String): JsonObject? {
+        val peer = platformPairing() ?: return null
+        val reply = requestPairedHttpsJson(peer, "GET", "/api/remote/threads/" + encodedPathSegment(threadId) + "/checks")
+        return reply.json?.takeIf { reply.error == null && peer.samePairing(device) }
+    }
+
     private data class PairedHttpsReply(
         val status: Int,
         val json: JsonObject?,
@@ -2558,6 +2817,26 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     // NativeCore exposes fixed quota/transcript methods only. Use the paired base path and the
     // same bearer + JSON contract over HTTPS. Never follow a redirect with pairing credentials.
+    internal suspend fun threadSnooze(thread: HarnessThreadSummary, minutes: Int? = null, expected: Long = 0L): Long? {
+        val ui = state.value
+        if (ui.connection.status != "connected" || ui.findLiveThread(thread.threadId)?.epoch != thread.epoch) return null
+        if (minutes != null && !sessionState.value.effectiveAllowWrite(ui)) return null
+        val paired = platformPairing() ?: return null
+        val body = minutes?.let {
+            JsonObject(mapOf("epoch" to JsonPrimitive(thread.epoch), "minutes" to JsonPrimitive(it),
+                "expected_until_ms" to JsonPrimitive(expected))).toString()
+        }
+        return try {
+            val reply = requestPairedHttpsJson(paired, if (body == null) "GET" else "POST",
+                "/api/remote/threads/" + encodedPathSegment(thread.threadId) + "/snooze", body,
+                connectTimeoutMs = 8_000, readTimeoutMs = 12_000)
+            if (!paired.samePairing(device) || reply.error != null || reply.status !in 200..299) null
+            else (reply.json?.get("until_ms") as? JsonPrimitive)?.content?.toLongOrNull()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) { null }
+    }
+
     private suspend fun requestPairedHttpsJson(
         paired: PairingRecord,
         method: String,
@@ -3413,6 +3692,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         const val CREATE = "create"
         const val SIDE_CREATE = "side_create"
         const val CLOSE = "close"
+        const val KEY_PROFILE = "pairedComputer"
         const val KEY_CONFIRM_CLOSE = "confirm_close"
         const val KEY_LINK = "link_thread"
         const val KEY_LINK_APPROVAL = "link_approval"

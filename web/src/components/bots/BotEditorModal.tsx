@@ -65,6 +65,7 @@ export interface BotEditorSeed {
   bot?: BotView;
   template?: BotTemplate;
   defaultCwd?: string;
+  fromChat?: boolean;
   /** Edits restored on top of the seed (Undo after a discard). The seed itself stays the baseline, so they still count as unsaved. */
   draft?: Partial<BotDraftForm>;
 }
@@ -704,13 +705,21 @@ export function BotEditorModal({
   // Debounced 250ms live Quota Gate simulation
   useEffect(() => {
     if (!open) return;
+    // The chat excerpt stays in the editor until the user explicitly checks or saves it.
+    if (seed?.fromChat) {
+      simAbortRef.current?.abort();
+      setSimLoading(false);
+      setSimResult(null);
+      setSimError(null);
+      return;
+    }
     const timer = window.setTimeout(() => {
       void runSimulation(draftRequest);
     }, 250);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [open, draftRequest, runSimulation]);
+  }, [open, draftRequest, runSimulation, seed]);
 
   useEffect(() => () => simAbortRef.current?.abort(), []);
 
@@ -865,6 +874,11 @@ export function BotEditorModal({
         </h2>
         <CloseButton onClick={() => requestClose()} label={txt.btnClose} disabled={saving} />
       </header>
+
+      {seed?.fromChat && <p className="px-5 pt-3 text-xs text-[var(--ink-secondary)]">
+        {t('최근 사용자 지시 한 건으로 시작합니다. 저장 전 민감한 내용을 지우고 실행 주기와 권한을 확인하세요.',
+           'Start with one recent instruction. Remove private details and check the schedule and permissions before saving.')}
+      </p>}
 
       {confirmDiscard && (
         <div role="alert" className="shrink-0 px-5 pt-3">

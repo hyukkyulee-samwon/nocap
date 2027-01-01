@@ -1213,7 +1213,7 @@ while read -r _; do :; done
             native_synced_at: None,
             native_synced_message_count: None,
             detached_from_native: false,
-            cli_sessions: vec![],
+            cli_sessions: vec![], checkout_root: None,
         };
         let message = |id: usize, role, text: String| ChatItem {
             id: id.to_string(),

@@ -25,6 +25,8 @@ internal data class PairingRecord(
     @SerialName("endpoints") val endpoints: List<String> = emptyList(),
     // Keep notification cursors and unread positions scoped to the original pairing across failover.
     val pairedEndpoint: String = endpoint,
+    val profile: String = LEGACY_PROFILE,
+    val label: String = "",
 ) {
     fun allEndpoints(): List<String> = (listOf(endpoint) + endpoints)
         .mapNotNull(PairingUriParser::validEndpointOrNull).distinct()
@@ -40,7 +42,7 @@ internal data class PairingRecord(
         return copy(endpoint = candidates.first(), endpoints = candidates.drop(1))
     }
 
-    fun samePairing(other: PairingRecord?) = deviceId == other?.deviceId && bearerToken == other.bearerToken
+    fun samePairing(other: PairingRecord?) = profile == other?.profile && deviceId == other.deviceId && bearerToken == other.bearerToken
 
     override fun toString() = "PairingRecord(redacted)"
 }
@@ -77,7 +79,9 @@ internal class KeystoreVault(context: Context) {
      * and re-pairing is the only way forward from there. Any other Keystore
      * failure may pass, so the record stays and [VaultUnavailableException] is thrown.
      */
-    fun load(): PairingRecord? = synchronized(lock) {
+    fun load(): PairingRecord? = computers()?.active
+
+    private fun computers(): PairedComputers? = synchronized(lock) {
         val encoded = preferences.getString("frame", null) ?: return null
         try {
             val keys = store()
@@ -89,10 +93,7 @@ internal class KeystoreVault(context: Context) {
             }
             val bytes = CipherFrame.decrypt(key, Base64.getDecoder().decode(encoded))
             try {
-                WireJson.decodeFromString<PairingRecord>(bytes.decodeToString()).also {
-                    PairingUriParser.validateEndpoint(it.endpoint)
-                    require(it.deviceId.isNotBlank() && it.bearerToken.isNotBlank())
-                }
+                PairedComputers.decode(bytes.decodeToString())
             } finally { bytes.fill(0) }
         } catch (failure: GeneralSecurityException) {
             if (!failure.isPermanent()) throw VaultUnavailableException(failure)
@@ -141,20 +142,50 @@ internal class KeystoreVault(context: Context) {
 
     suspend fun loadWithRetry(): PairingRecord? = withRetry(::load)
 
+    suspend fun pairedComputers(): PairedComputers? = withRetry(::computers)
+
     // Re-pairing and logout can finish while a background snapshot is waiting for the vault.
     suspend fun updateEndpoints(updated: PairingRecord) = withRetry {
         synchronized(lock) {
-            val stored = load() ?: return@synchronized
+            val list = computers() ?: return@synchronized
+            val stored = list.active
             if (!stored.samePairing(updated)) return@synchronized
             val merged = stored.copy(endpoint = updated.endpoint, endpoints = updated.endpoints)
-            if (stored != merged) save(merged)
+            if (stored != merged) write(list.replacing(merged))
         }
     }
 
-    fun save(device: PairingRecord, current: () -> Boolean = { true }) = synchronized(lock) {
-        // Check inside the same lock as clear(), even if the IO dispatcher ran us after logout.
+    fun save(device: PairingRecord, current: () -> Boolean = { true }, add: Boolean = false) = synchronized(lock) {
         if (!current()) return@synchronized
-        val bytes = WireJson.encodeToString(device).encodeToByteArray()
+        val list = computers()
+        write(when {
+            list == null -> PairedComputers(listOf(device))
+            add -> list.add(device)
+            else -> list.replacing(device)
+        })
+    }
+
+    fun select(profile: String, current: () -> Boolean): PairingRecord = synchronized(lock) {
+        check(current())
+        val next = checkNotNull(computers()).select(profile)
+        write(next)
+        next.active
+    }
+
+    fun rename(profile: String, name: String) = synchronized(lock) {
+        write(checkNotNull(computers()).named(profile, name))
+    }
+
+    fun removeActive(expected: PairingRecord): PairingRecord? = synchronized(lock) {
+        val list = computers() ?: return null
+        check(expected.samePairing(list.active))
+        val next = list.withoutActive()
+        if (next == null) clear() else write(next)
+        next?.active
+    }
+
+    private fun write(list: PairedComputers) {
+        val bytes = WireJson.encodeToString(list).encodeToByteArray()
         try {
             val encoded = Base64.getEncoder().encodeToString(seal(bytes))
             val previous = preferences.getString("frame", null)

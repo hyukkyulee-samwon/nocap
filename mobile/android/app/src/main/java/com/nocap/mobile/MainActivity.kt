@@ -41,6 +41,7 @@ internal fun shouldOpenPairLink(
 
 class MainActivity : ComponentActivity() {
     companion object {
+        const val EXTRA_COMPUTER = "computer_profile"
         const val EXTRA_THREAD_ID = "thread_id"
         const val EXTRA_APPROVAL_ID = "approval_id"
         const val EXTRA_THREAD_EPOCH = "thread_epoch"
@@ -91,7 +92,7 @@ class MainActivity : ComponentActivity() {
                 // Above the branches below, so a detour through the pairing screen returns to the studio as it was.
                 val screens = rememberSaveableStateHolder()
                 // A stopped screen can miss the whole unpaired interval. Each redemption gets a fresh device ID.
-                val studioKey = session.pairedDeviceId
+                val studioKey = session.pairedProfile ?: session.pairedDeviceId
                 DisposableEffect(studioKey) {
                     onDispose { if (studioKey != null) screens.removeState(studioKey) }
                 }
@@ -188,6 +189,12 @@ class MainActivity : ComponentActivity() {
         // task's root ACTION_VIEW intent without FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY.
         val replayed = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (!replayed) {
+            val profile = intent.getStringExtra(EXTRA_COMPUTER)
+            if (profile != null) {
+                val scoped = Intent(intent).apply { removeExtra(EXTRA_COMPUTER) }
+                studio.openComputerAlert(profile) { consumeLink(scoped, newIntent) }
+                return
+            }
             val targetTab = intent.getStringExtra(MobileAlertNotifier.EXTRA_TARGET_TAB)
             val viewUri = intent.dataString.takeIf { intent.action == Intent.ACTION_VIEW }
             val thread = ThreadLink.parse(intent.getStringExtra(EXTRA_THREAD_ID), intent.getStringExtra(EXTRA_APPROVAL_ID), viewUri,

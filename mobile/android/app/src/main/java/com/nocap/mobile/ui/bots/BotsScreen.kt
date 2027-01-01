@@ -140,6 +140,8 @@ fun BotsScreen(
     BotsScreen(
         controller = controller,
         permissions = permissions,
+        sourceIds = state.threads.filter { it.remoteShared }.mapTo(mutableSetOf()) { it.threadId },
+        openSource = studio::selectThread,
         privacy = privacy,
         listState = listState,
         modifier = modifier,
@@ -153,6 +155,8 @@ fun BotsScreen(
     privacy: Boolean = false,
     listState: LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier,
+    sourceIds: Set<String> = emptySet(),
+    openSource: (String) -> Unit = {},
 ) {
     val ui by controller.ui.collectAsStateWithLifecycle()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -321,6 +325,12 @@ fun BotsScreen(
                                     controller.toggleBot(bot.id, nextEnabled, msg)
                                 },
                             )
+                            val source = controller.sourceThreads[bot.id]
+                            if (!privacy && source != null && source in sourceIds) {
+                                TextButton(onClick = { openSource(source) }) {
+                                    Text(tr("원래 대화 열기", "Open source chat"))
+                                }
+                            }
                         }
                     }
                 }

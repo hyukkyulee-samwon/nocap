@@ -6,6 +6,7 @@ pub use api_agent::{NativeApiError, NativeApiModelRequest, NativeApiModelRespons
 mod claude;
 mod codex;
 pub mod commands;
+mod receipts;
 #[path = "../mobile_alerts.rs"]
 pub mod mobile_alerts;
 pub mod worktree;
@@ -2076,12 +2077,13 @@ impl Drop for Inner {
 pub struct HarnessManager {
     inner: Arc<Inner>,
     remote_scope: Option<RemoteScope>,
+    device: Option<Arc<str>>,
 }
 impl Default for HarnessManager {
     fn default() -> Self { Self::new() }
 }
 impl HarnessManager {
-    fn local(inner: Arc<Inner>) -> Self { Self { inner, remote_scope: None } }
+    fn local(inner: Arc<Inner>) -> Self { Self { inner, remote_scope: None, device: None } }
 
     pub fn new() -> Self {
         let resolve = |n: &str| cli_binary(Path::new(n)).unwrap_or_else(|| PathBuf::from(n));
@@ -2155,6 +2157,13 @@ impl HarnessManager {
 
     fn restore_persisted_threads(&self, path: &Path) {
         let (mut loaded, repair) = read_persisted_threads(path);
+        // Refresh older snapshots before taking the thread lock. Never touch disk during stream updates.
+        let mut roots = HashMap::new();
+        for snap in &mut loaded.threads {
+            snap.thread.checkout_root = snap.thread.cwd.as_deref().and_then(|cwd| {
+                roots.entry(cwd.to_owned()).or_insert_with(|| worktree::checkout_root(cwd)).clone()
+            });
+        }
         let mut threads = self.threads_mut();
         let mut candidates = Vec::new();
         for raw in loaded.threads {
@@ -2521,7 +2530,10 @@ impl HarnessManager {
 
     pub fn remote_only(&self) -> Self { self.with_remote_scope(false, false) }
     pub fn with_remote_scope(&self, write: bool, approvals: bool) -> Self {
-        Self { inner: self.inner.clone(), remote_scope: Some(RemoteScope { write, approvals }) }
+        Self { inner: self.inner.clone(), remote_scope: Some(RemoteScope { write, approvals }), device: self.device.clone() }
+    }
+    pub(crate) fn with_remote_device(&self, write: bool, approvals: bool, id: &str) -> Self {
+        Self { device: Some(id.into()), ..self.with_remote_scope(write, approvals) }
     }
     pub fn is_remote(&self) -> bool { self.remote_scope.is_some() }
     #[allow(dead_code)]
@@ -2671,6 +2683,16 @@ impl HarnessManager {
         }
     }
 
+    pub fn snoozed_native_session(&self, provider: Provider, session_id: &str, resume: Option<&str>) -> bool {
+        let raw = resume.unwrap_or(session_id);
+        let native = if provider == Provider::Codex { codex_thread_id(raw) } else { raw };
+        self.threads().values().any(|r| {
+            let t = &r.state.snapshot.thread;
+            ((t.provider == provider && !t.detached_from_native && t.thread_id == session_id) || owns_session(t, provider, native))
+                && self.mobile_alerts().snoozes.muted(&t.thread_id)
+        })
+    }
+
     pub fn has_native_session(&self, provider: Provider, session_id: &str, resume: Option<&str>) -> bool {
         let raw = resume.unwrap_or(session_id);
         let native = if provider == Provider::Codex { codex_thread_id(raw) } else { raw };
@@ -2769,6 +2791,30 @@ impl HarnessManager {
 
     fn summary(&self, id: &str) -> Result<HarnessThreadSummary> {
         self.threads().get(id).filter(|r| self.visible(r)).map(|r| r.state.snapshot.thread.clone()).ok_or_else(|| "thread_not_found".into())
+    }
+
+    pub fn thread_snooze(&self, id: &str, change: Option<(&str, u16, i64)>) -> Result<i64> {
+        let thread = self.summary(id)?;
+        let reminders = &self.mobile_alerts().snoozes;
+        let Some((epoch, minutes, expected)) = change else { return Ok(reminders.until(id)); };
+        self.require_write()?;
+        if thread.epoch != epoch { return Err("snooze_changed".into()); }
+        reminders.update(id, minutes, expected)
+    }
+
+    pub fn deliver_session_reminders(&self) {
+        let bus = self.mobile_alerts();
+        for id in bus.snoozes.claim_due(chrono::Utc::now().timestamp_millis()) {
+            let Ok(thread) = self.summary(&id) else { continue; };
+            if !bus.session_done_enabled() || bus.snoozes.muted(&id) { continue; }
+            let title = "세션 리마인더";
+            let body = "나중에 보기로 한 대화를 확인하세요.";
+            host::notify(title, body, &format!("open_thread:{id}"));
+            if thread.remote_shared {
+                bus.publish(chat_protocol::MobileAlertCategory::SessionDone, Some(thread.provider), title, body,
+                    chat_protocol::MobileAlertTarget::Thread { thread_id: id, thread_epoch: Some(thread.epoch), approval_id: None });
+            }
+        }
     }
 
     pub fn set_remote_shared(&self, id: &str, shared: bool) -> Result<HarnessThreadSummary> {
@@ -3073,7 +3119,7 @@ impl HarnessManager {
             self.schedule_persist();
         }
         if retired { self.queue_stale_close(id); }
-        if let Some((provider, title)) = finished && self.mobile_alerts().session_done_enabled() {
+        if let Some((provider, title)) = finished && self.mobile_alerts().session_done_enabled() && !self.mobile_alerts().snoozes.muted(id) {
             host::notify(&completion_title(provider), &clip(&title, 120), &format!("open_thread:{id}"));
         }
     }
@@ -3155,22 +3201,29 @@ impl HarnessManager {
         F: Future<Output = Result<Receipt>> + Send + 'static,
     {
         let fingerprint = args.to_string();
+        // A thread command (notably fork) is one operation across devices.
+        // Recheck visibility on replay instead of creating another child on a different device.
+        let key = if args[0] == "command" { format!("thread-command:{cmd}") } else { self.command_key(cmd) };
+        let ticket = match args[0].as_str() {
+            Some("send" | "steer") => self.reservation(&key, Some(id), &fingerprint),
+            _ => None,
+        };
         let rx = {
             let mut threads = self.threads_mut();
             let r = threads.get_mut(id).filter(|r| self.visible(r)).ok_or("thread_not_found")?;
             if !r.ready { return Err("thread_initializing".into()); }
-            let (rx, tx) = r.commands.reserve(cmd, fingerprint)?;
+            let (rx, tx) = r.commands.reserve(&key, fingerprint)?;
             if let Some(tx) = tx {
                 let (m, tid, epoch) = (self.clone(), id.to_owned(), r.state.snapshot.epoch.clone());
                 if r.job_tx().try_send(Box::pin(async move {
                     let res = match m.summary(&tid) {
-                        Ok(t) if t.epoch == epoch => job.await,
+                        Ok(t) if t.epoch == epoch => m.recorded(ticket, job).await,
                         Ok(_) => Err("thread_not_found".into()),
                         Err(e) => Err(e),
                     };
                     tx.send_replace(Some(res));
                 })).is_err() {
-                    r.commands.release(cmd);
+                    r.commands.release(&key);
                     return Err("command_queue_full".into());
                 }
             }
@@ -3233,7 +3286,8 @@ impl HarnessManager {
     ) -> Result<HarnessThreadSummary> {
         self.require_write()?;
         let CreateThreadReq { provider, cwd, resume_id, continue_from, settings, initial_prompt, create_worktree, command_id, wait_for_prompt, fork } = req;
-        let command_id = command_id.unwrap_or_else(uid);
+        let track = command_id.is_some() && !ephemeral;
+        let command_id = self.command_key(&command_id.unwrap_or_else(uid));
         let mut settings = settings.unwrap_or_else(|| ProviderSettings::default_for(provider));
         self.pin_remote_defaults(&mut settings);
         if settings.provider() != provider { return Err("settings_provider_mismatch".into()); }
@@ -3269,6 +3323,7 @@ impl HarnessManager {
         let isolate = create_worktree && resume_id.is_none();
         let scope = self.remote_scope.map(|s| (s.write, s.approvals));
         let args = json!([scope, provider, cwd, native, continue_from, settings, initial_prompt, isolate, parent_thread_id, remote_shared, wait_for_prompt, fork]).to_string();
+        let ticket = if track { self.reservation(&command_id, None, &args) } else { None };
         let (rx, tx) = lock(&self.inner.global_commands).reserve(&command_id, args)?;
         if let Some(tx) = tx {
             let m = self.clone();
@@ -3277,7 +3332,7 @@ impl HarnessManager {
             };
             tokio::spawn(async move {
                 let mut made = None;
-                let res = async {
+                let res = m.recorded(ticket, async {
                     if isolate {
                         let (path, root) = isolated_cwd(new.cwd.take(), new.prompt.clone()).await?;
                         made = Some(root);
@@ -3287,12 +3342,12 @@ impl HarnessManager {
                             Some(path)
                         };
                     }
-                    m.create(new, ephemeral).await
-                }.await;
+                    m.create(new, ephemeral).await.map(Box::new).map(Receipt::Created)
+                }).await;
                 if let (Err(_), Some(path)) = (&res, made) {
                     let _ = tokio::task::spawn_blocking(move || worktree::remove_worktree(&path)).await;
                 }
-                tx.send_replace(Some(res.map(Box::new).map(Receipt::Created)));
+                tx.send_replace(Some(res));
             });
         }
         match receipt(rx).await? {
@@ -3350,6 +3405,7 @@ impl HarnessManager {
         cwd: Option<String>, settings: ProviderSettings, model: Option<String>, remote_shared: bool,
     ) -> HarnessThreadSummary {
         HarnessThreadSummary {
+            checkout_root: cwd.as_deref().and_then(worktree::checkout_root),
             thread_id, native_resume_id, provider, title, cwd, status: ThreadRunStatus::Idle,
             active_turn_id: None, settings, pending_approval_count: 0, epoch: uid(), last_seq: 0,
             last_completed_seq: None, updated_at: now(), model, last_error: None, remote_shared,
@@ -3560,6 +3616,7 @@ impl HarnessManager {
 
     async fn close_command(&self, id: &str, cmd: &str, empty_epoch: Option<&str>) -> Result<()> {
         self.require_write()?;
+        let cmd = &self.command_key(cmd);
         let rx = {
             let mut commands = lock(&self.inner.global_commands);
             let (rx, tx) = commands.reserve(cmd, json!(["close", self.is_remote(), id, empty_epoch]).to_string())?;
@@ -4556,7 +4613,7 @@ impl HarnessManager {
             let mut threads = self.threads_mut();
             let r = threads.get_mut(id).filter(|r| self.visible(r)).ok_or("thread_not_found")?;
             self.authorize_turn(&r.state.snapshot.thread.settings)?;
-            r.commands.reserve(cmd, fingerprint)?
+            r.commands.reserve(&self.command_key(cmd), fingerprint)?
         };
         // Keep the answer across disconnects without occupying the turn/interrupt queue.
         if let Some(tx) = tx {
@@ -5560,7 +5617,7 @@ impl HarnessManager {
     async fn approval_command(&self, id: &str, resolution: ApprovalResolution, cmd: &str) -> Result<()> {
         self.require_approvals()?;
         let args = json!(["resolve", self.is_remote(), id, resolution]).to_string();
-        let (rx, tx) = lock(&self.inner.global_commands).reserve(cmd, args)?;
+        let (rx, tx) = lock(&self.inner.global_commands).reserve(&self.command_key(cmd), args)?;
         if let Some(tx) = tx {
             tx.send_replace(Some(self.resolve_owned_approval(id, resolution).map(Receipt::ApprovalResolved)));
         }
@@ -6156,6 +6213,28 @@ mod tests {
         assert_eq!(locate_cwd(Some("~/Library/Caches".into()), false, false, Some(&home)), Err("remote_cwd_not_allowed".into()));
         assert!(locate_cwd(Some("~".into()), false, false, Some(&home)).is_ok());
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn snooze_requires_write_scope_current_epoch_and_shared_thread() {
+        let manager = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let id = uid();
+        let mut thread = HarnessManager::new_summary(id.clone(), None, Provider::Codex, "Test".into(), None,
+            ProviderSettings::default_for(Provider::Codex), None, true);
+        thread.remote_shared = true;
+        let epoch = thread.epoch.clone();
+        manager.insert(thread, uid()).unwrap();
+        manager.threads_mut().get_mut(&id).unwrap().ready = true;
+        let reader = manager.remote_only();
+        let writer = manager.with_remote_scope(true, false);
+        assert_eq!(reader.thread_snooze(&id, None), Ok(0));
+        assert_eq!(reader.thread_snooze(&id, Some((&epoch, 15, 0))), Err("permission_denied".into()));
+        assert_eq!(writer.thread_snooze(&id, Some(("stale", 15, 0))), Err("snooze_changed".into()));
+        let until = writer.thread_snooze(&id, Some((&epoch, 15, 0))).unwrap();
+        assert_eq!(manager.thread_snooze(&id, None), Ok(until));
+        manager.set_remote_shared(&id, false).unwrap();
+        assert_eq!(reader.thread_snooze(&id, None), Err("thread_not_found".into()));
+        assert_eq!(writer.thread_snooze(&id, Some((&epoch, 0, until))), Err("thread_not_found".into()));
     }
 
     #[test]

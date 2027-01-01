@@ -50,7 +50,11 @@ struct History {
     alerts: VecDeque<(Instant, MobileAlert)>,
 }
 
+#[path = "session_snooze.rs"]
+mod session_snooze;
+
 pub struct MobileAlertBus {
+    pub snoozes: session_snooze::SessionSnoozes,
     stream_id: String,
     history: Mutex<History>,
     live: broadcast::Sender<MobileAlert>,
@@ -59,7 +63,7 @@ pub struct MobileAlertBus {
 
 impl Default for MobileAlertBus {
     fn default() -> Self {
-        Self { stream_id: Uuid::new_v4().to_string(), history: Mutex::default(), live: broadcast::channel(256).0, session_done: AtomicBool::new(true) }
+        Self { snoozes: Default::default(), stream_id: Uuid::new_v4().to_string(), history: Mutex::default(), live: broadcast::channel(256).0, session_done: AtomicBool::new(true) }
     }
 }
 
@@ -128,7 +132,7 @@ impl MobileAlertBus {
         }
         let (cat, title, body, approval_id) = match payload {
             HarnessEventPayload::TurnCompleted { turn_id, status, .. }
-                if status == "completed" && self.session_done_enabled() && alerted_turns.insert(turn_id.clone()) =>
+                if status == "completed" && self.session_done_enabled() && !self.snoozes.muted(&thread.thread_id) && alerted_turns.insert(turn_id.clone()) =>
             {
                 (MobileAlertCategory::SessionDone, "작업 완료", "응답이 완료되었습니다.", None)
             }
@@ -218,6 +222,13 @@ mod tests {
         assert_eq!(bus.recent_alerts(1)[0].category, MobileAlertCategory::ApprovalNeeded);
         assert_eq!(bus.recent_alerts(1)[0].approval_opened_seq, Some(11));
         bus.set_session_done_enabled(true);
+        let until = bus.snoozes.update("chat", 15, 0).unwrap();
+        bus.publish_thread_event(&thread, &mut seen, &done);
+        bus.publish_thread_event(&thread, &mut seen, &open);
+        assert_eq!(bus.head_cursor().seq, 2);
+        assert_eq!(bus.recent_alerts(1)[0].category, MobileAlertCategory::ApprovalNeeded);
+        bus.snoozes.update("chat", 0, until).unwrap();
+        bus.set_session_done_enabled(true);
         bus.publish_thread_event(&thread, &mut seen, &done);
         assert_eq!(bus.recent_alerts(1)[0].category, MobileAlertCategory::SessionDone);
     }
@@ -233,7 +244,7 @@ mod tests {
             last_completed_seq: None, updated_at: String::new(), model: None, last_error: None,
             api_credit_route: None, parent_thread_id: None, interrupted_reason: None,
             native_synced_at: None, native_synced_message_count: None, detached_from_native: false,
-            cli_sessions: vec![],
+            cli_sessions: vec![], checkout_root: None,
         };
         bus.publish_relay_suggested(&thread, Provider::Claude, "private");
         assert!(bus.recent_alerts(1).is_empty());

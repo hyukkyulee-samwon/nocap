@@ -266,6 +266,14 @@ impl RemoteAuthStore {
     }
 
     pub fn redeem_invite_with_options(&self, code: &str, device_name: &str, client_nonce: Option<&str>, replace: Option<(&str, &str)>) -> Result<PairedCredentials, AuthError> {
+        self.redeem_scoped(code, device_name, client_nonce, replace, false)
+    }
+
+    pub(super) fn redeem_viewer(&self, code: &str) -> Result<PairedCredentials, AuthError> {
+        self.redeem_scoped(code, "nocap read-only viewer", None, None, true)
+    }
+
+    fn redeem_scoped(&self, code: &str, device_name: &str, client_nonce: Option<&str>, replace: Option<(&str, &str)>, viewer: bool) -> Result<PairedCredentials, AuthError> {
         if client_nonce.is_some_and(|n| !(16..=128).contains(&n.len()) || !n.is_ascii()) { return Err(AuthError::Unauthorized); }
         let name = device_name.trim();
         if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) { return Err(AuthError::InvalidDeviceName); }
@@ -288,7 +296,7 @@ impl RemoteAuthStore {
         let device_id = random_id::<16>();
         let creds = PairedCredentials {
             bearer_token: match client_nonce { Some(n) => bearer(&device_id, n), None => format!("ncp_{device_id}.{}", random_id::<32>()) },
-            allow_write: invite.allow_write, allow_approvals: invite.allow_approvals, device_id: device_id.clone(),
+            allow_write: !viewer && invite.allow_write, allow_approvals: !viewer && invite.allow_approvals, device_id: device_id.clone(),
         };
         let replaced = replace.and_then(|(old_id, presented)| {
             let old = r.devices.get(old_id)?;

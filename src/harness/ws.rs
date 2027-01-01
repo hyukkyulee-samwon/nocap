@@ -213,7 +213,7 @@ pub async fn serve_ws_with_heartbeat(
     let acting = || match &scope {
         Some(s) => {
             let held = s().unwrap_or(RemoteScope { write: false, approvals: false });
-            manager.with_remote_scope(held.write, held.approvals)
+            manager.with_remote_device(held.write, held.approvals, device_id.as_deref().unwrap_or_default())
         }
         None => manager.clone(),
     };

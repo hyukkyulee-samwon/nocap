@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.*
 
 enum class BotsSubTab { Bots, NeedsYou }
 enum class BotSheetTab { Gate, Runs }
@@ -30,6 +31,7 @@ enum class BotSheetTab { Gate, Runs }
  * unit-tested across all 4 `(allowWrite, allowApprovals)` device scope combinations on the JVM.
  */
 interface BotsTransport {
+    fun createChatBot(endpoint: String, bearer: String, threadId: String, draft: String): String = """{"ok":false}"""
     fun fetchBots(endpoint: String, bearer: String): String
     fun fetchBotRuns(endpoint: String, bearer: String, botId: String, limit: Int): String
     fun dryRunBot(endpoint: String, bearer: String, botId: String): String
@@ -39,6 +41,9 @@ interface BotsTransport {
 }
 
 object NativeBotsTransport : BotsTransport {
+    override fun createChatBot(endpoint: String, bearer: String, threadId: String, draft: String): String =
+        NativeCore.nativeCreateChatBot(endpoint, bearer, threadId, draft)
+
     override fun fetchBots(endpoint: String, bearer: String): String =
         NativeCore.nativeFetchBots(endpoint, bearer)
 
@@ -242,6 +247,7 @@ class BotsController(
             // The first pairing seen has nothing to clear, and a tapped notification may already have set the focus.
             if (prevCreds != null) {
                 decisionNotes.clear()
+                sourceThreads.clear()
                 runsWantedForBotId = null
                 mutableUi.value = BotsUiState()
             }
@@ -611,6 +617,25 @@ class BotsController(
                 }
             }
         }
+        return true
+    }
+
+    internal val pairingGeneration get() = generation
+    internal val sourceThreads = mutableStateMapOf<String, String>()
+
+    internal suspend fun saveChatBot(form: ChatBotForm): Boolean {
+        val creds = credentials ?: return false
+        if (generation != form.generation || !permissions.canCreateChatBot || !form.valid) return false
+        val botId = decodeCall<String?>(null) {
+            val raw = transport.createChatBot(creds.endpointCandidates, creds.bearerToken, form.threadId, form.wire())
+            val response = WireJson.parseToJsonElement(raw).jsonObject
+            if (response["ok"]?.jsonPrimitive?.booleanOrNull == true)
+                response["bot_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            else null
+        } ?: return false
+        if (generation != form.generation) return false
+        sourceThreads[botId] = form.threadId
+        refresh(force = true)
         return true
     }
 

@@ -1,3 +1,4 @@
+import { finishReceipt, matchingReceipt, trackReceipt } from './pendingReceipts';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, HttpError } from '../../api';
 import type { ChatItem, CookOrderProjection, CreateHarnessThreadRequest, HarnessEvent, HarnessThreadSummary, PlanStep, ProviderCapabilities, ProviderKind, ProviderSettings, RemoteSessionDelta, RemoteSessionTranscript, ThreadSnapshot, WsClientMsg, WsServerMsg } from '../../types';
@@ -121,7 +122,38 @@ export function createCommands() {
   /** Unsent text that moves to another place takes its attempt along, even one that is still on its way. */
   const migrate = (from: string, to: string) => { for (const sent of uncertain) if (sent.scope === from) sent.scope = to; };
   async function run<T>(scope: string, intent: unknown, send: (id: string) => Promise<T>, route?: TurnRoute) {
-    const key = JSON.stringify(intent), sent = find(scope, key) ?? { id: newCommandId(), scope, intent: key, route };
+    const key = JSON.stringify(intent);
+    const thread = Array.isArray(intent) && intent[0] === 'turn' && typeof intent[1] === 'string' ? intent[1] : undefined;
+    const delivery = route && ('steer' in route || 'flattened' in route) ? route : undefined;
+    // composeTurn omits empty attachments, while a restored draft may return [].
+    const normalized = thread && Array.isArray(intent) && !intent[3]?.length
+      ? JSON.stringify(['turn', thread, intent[2], null]) : key;
+    const lookup = thread && delivery && typeof window !== 'undefined'
+      ? await matchingReceipt(thread, normalized) : undefined;
+    let prior = find(scope, key);
+    const restored = lookup?.previous;
+    if (thread && restored) {
+      // A command id alone cannot prevent replay on old servers or after ledger eviction.
+      // Confirm by GET, even if the thread changed from running to idle (or vice versa).
+      if (prior?.id !== restored.id) {
+        if (prior) uncertain.delete(prior);
+        prior = { id: restored.id, scope, intent: key, route: restored.route };
+        uncertain.add(prior);
+      }
+      const receipt = await api.turnReceipt(thread, restored.id).catch(() => undefined);
+      if (lookup?.previous !== restored || (receipt?.status !== 'accepted' && receipt?.status !== 'rejected')) {
+        throw Error('command_unconfirmed');
+      }
+      finishReceipt(restored.id, true);
+      for (const entry of uncertain) if (entry.id === restored.id) uncertain.delete(entry);
+      if (receipt.status === 'accepted') return { ok: true, thread_id: thread, turn_id: receipt.turn_id } as T;
+      // The server confirmed the previous operation never ran. This explicit retry may proceed.
+      prior = undefined;
+    }
+    const sent = prior ?? { id: newCommandId(), scope, intent: key, route };
+    if (thread && lookup && delivery) {
+      trackReceipt({ id: sent.id, thread, digest: lookup.digest, route: delivery, at: Date.now() });
+    }
     uncertain.add(sent);
     if (uncertain.size > 32) uncertain.delete(uncertain.keys().next().value!);
     try {
@@ -132,14 +164,25 @@ export function createCommands() {
         if (!(e instanceof TypeError) || (sent.route && ('steer' in sent.route || 'flattened' in sent.route))) throw e;
         res = await send(sent.id);
       }
+      finishReceipt(sent.id,true);
       if (uncertain.has(sent)) forget(sent.scope);
       return res;
     } catch (e) {
-      if (e instanceof HttpError && e.status < 500) uncertain.delete(sent);
+      // A provider transport failure also arrives as HTTP 400. Only preflight
+      // errors are definitive for a tracked request (see harness/receipts.rs).
+      const rejected = e instanceof HttpError && e.status < 500 && (lookup
+        ? /^(turn_active|turn_mismatch|thread_initializing|permission_denied|approval_scope_required|attachment_not_allowed|attachment_not_found|attachments_unsupported|too_many_attachments|settings_provider_mismatch)$/.test(e.message)
+          || /CODEX_ACTIVE_WRITER|already has an active writer|thread-store conflict/.test(e.message)
+        : e.message !== 'command_unconfirmed' && e.message !== 'command_id_conflict');
+      finishReceipt(sent.id,rejected);
+      if (rejected) uncertain.delete(sent);
       throw e;
     }
   }
-  return Object.assign(run, { forget, migrate, previous, pendingCreate });
+  return Object.assign(run, { forget, migrate, previous, pendingCreate,
+    receiptId:(scope:string,intent:unknown)=>find(scope,JSON.stringify(intent))?.id,
+    forgetId:(id:string)=>{for(const entry of uncertain) if(entry.id===id) uncertain.delete(entry);},
+  });
 }
 // Queues and drafts outlive the Sessions view. Their receipts must do the same.
 const pageCommands = createCommands();

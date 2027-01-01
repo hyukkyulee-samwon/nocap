@@ -15,7 +15,7 @@ import com.nocap.mobile.ui.MobileAlertNotifier
 import com.nocap.mobile.ui.MobileAlertRules
 import com.nocap.mobile.ui.NetworkRecovery
 import com.nocap.mobile.ui.networkRecovery
-import java.io.File
+import com.nocap.mobile.core.draftPath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -133,8 +133,11 @@ internal class OpenScreens {
     // without a retirement, and logout can take an initially empty runtime back to empty.
     fun pairingGuard(device: () -> PairingRecord?): () -> Boolean {
         val generation = pairingGeneration
-        val original = device()?.deviceId
-        return { generation == pairingGeneration && original == device()?.deviceId }
+        val original = device()
+        return {
+            val now = device()
+            generation == pairingGeneration && original?.deviceId == now?.deviceId && original?.profile == now?.profile
+        }
     }
 
     fun pairingRetiredBy(screen: Any) {
@@ -269,7 +272,7 @@ internal class ProcessCoreRuntime(private val app: NocapApplication) {
                             deviceId = paired.deviceId,
                             alertHead = next.alertHead,
                             recentAlerts = next.recentAlerts,
-                            activeVisibleThreadKey = visibleThread,
+                            activeVisibleThreadKey = visibleThread, profile = paired.profile,
                         )
                     }
                     app.alertNotifier.retractResolvedApprovals(next, paired.deviceId)
@@ -670,8 +673,10 @@ class NocapApplication : Application() {
     internal val coreRuntime by lazy { ProcessCoreRuntime(this) }
 
     /** Unsent messages. Device-to-device transfer would copy filesDir, but leaves noBackupFilesDir out. */
-    internal val drafts by lazy {
-        DraftStore(File(noBackupFilesDir, "drafts.json"), CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate))
+    private val draftScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val draftStores = mutableMapOf<String, DraftStore>()
+    internal fun draftsFor(profile: String) = draftStores.getOrPut(profile) {
+        DraftStore(draftPath(noBackupFilesDir, profile), draftScope)
     }
 
     override fun onCreate() {

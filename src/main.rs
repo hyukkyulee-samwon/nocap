@@ -25,8 +25,11 @@ macro_rules! cli_eprintln {
     }};
 }
 
+#[cfg(target_os = "macos")]
+mod desktop_server;
 mod advisor; mod analytics; mod api_credits; mod bots; mod chat_api; mod harness;
 mod local_isolation; mod mcp; mod models; mod news; mod notifier;
+mod peers;
 mod oauth; mod perks; mod providers; mod recap; mod recovery; mod relay; mod remote; mod routing; mod session_rich; mod sessions;
 mod setup; mod status; mod store; mod telegram; mod updater; mod vault;
 
@@ -980,6 +983,7 @@ async fn run_server() {
     };
     // Both Settings and the remote master switch save through Store::update_notifications.
     let alerts = harness_mgr.mobile_alerts().clone();
+    if let Some(dir) = store.store_path().parent() { alerts.snoozes.restore(dir.join("session-snoozes.json")); }
     store.bind_session_done(move |enabled| alerts.set_session_done_enabled(enabled));
     let store = Arc::new(store);
     let saved = Arc::clone(&store);
@@ -1095,18 +1099,29 @@ async fn run_server() {
         .layer(axum::middleware::from_fn(local_security_middleware));
 
     tracing::info!("nocap running at http://{addr}");
+    #[cfg(target_os = "macos")]
+    let desktop_stop = desktop_server::install();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             #[cfg(unix)]
-            {
+            let explicit_quit = {
                 use tokio::signal::unix::{SignalKind, signal};
                 let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {}, _ = wait_for_parent_exit() => {} }
-            }
+                #[cfg(target_os = "macos")]
+                let desktop_exit = desktop_server::wait_for_stop(desktop_stop, &shutdown_state);
+                #[cfg(not(target_os = "macos"))]
+                let desktop_exit = std::future::pending::<bool>();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => false,
+                    _ = term.recv() => false,
+                    _ = wait_for_parent_exit() => false,
+                    quit = desktop_exit => quit,
+                }
+            };
             #[cfg(not(unix))]
-            { let _ = tokio::signal::ctrl_c().await; }
-            if let Some(sup) = remote_supervisor { sup.abort(); let _ = sup.await; }
+            let explicit_quit = { let _ = tokio::signal::ctrl_c().await; false };
             shutdown_state.stopping.store(true, Ordering::Release);
+            if let Some(sup) = remote_supervisor { sup.abort(); let _ = sup.await; }
             shutdown_state.bots.shutdown();
             bots_scheduler.abort();
             let _ = bots_scheduler.await;
@@ -1118,7 +1133,11 @@ async fn run_server() {
                 tracing::warn!("Timed out waiting for bot runs to finish during shutdown");
             }
             let _ = tokio::time::timeout(Duration::from_secs(3), shutdown_state.login_writes.write()).await;
-            shutdown_state.remote.shutdown_for_process_exit().await;
+            if explicit_quit {
+                shutdown_state.remote.stop().await;
+            } else {
+                shutdown_state.remote.shutdown_for_process_exit().await;
+            }
             shutdown_state.harness.shutdown().await;
             // A request that still waits for a provider must not keep the old process alive.
             tokio::spawn(async { tokio::time::sleep(Duration::from_secs(2)).await; std::process::exit(0); });
@@ -1176,6 +1195,13 @@ fn spawn_background_tasks(state: &Arc<AppState>) {
         }
     });
     tokio::spawn(run_telegram_bot_loop(Arc::clone(state)));
+    let reminders = state.harness.clone();
+    tokio::spawn(async move {
+        loop {
+            reminders.deliver_session_reminders();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
     tokio::spawn(run_session_done_watcher(Arc::clone(state)));
 
     // 2. Auto-update check (15s after boot, then every 6h)
@@ -1475,6 +1501,7 @@ fn build_api_router(bots_mgr: Arc<bots::BotManager>) -> Router<Arc<AppState>> {
         .route("/harness/preview-image", post(chat_api::preview_image).layer(axum::extract::DefaultBodyLimit::max(16384)))
         .route("/harness/attachments/{id}", get(chat_api::desktop_harness::get_attachment))
         .route("/harness/threads", get(chat_api::get_harness_threads).post(chat_api::post_harness_thread))
+        .route("/harness/threads/{id}/receipts/{cmd}", get(chat_api::get_message_receipt))
         .route("/harness/threads/{id}", get(chat_api::get_harness_thread_snapshot).delete(chat_api::delete_harness_thread))
         .route("/harness/git-status", get(chat_api::get_harness_git_status))
         .route("/harness/git-diff", get(chat_api::get_harness_git_diff))
@@ -1490,6 +1517,8 @@ fn build_api_router(bots_mgr: Arc<bots::BotManager>) -> Router<Arc<AppState>> {
         .route("/harness/threads/{id}/interrupt", post(chat_api::post_harness_interrupt))
         .route("/harness/threads/{id}/command", post(chat_api::post_harness_thread_command))
         .route("/harness/threads/{id}/side-question", post(chat_api::post_harness_side_question))
+        .route("/harness/threads/{id}/snooze", get(chat_api::get_thread_snooze).post(chat_api::set_thread_snooze))
+        .route("/harness/threads/{id}/checks", get(chat_api::thread_checks))
         .route("/harness/threads/{id}/recovery", get(chat_api::get_harness_thread_recovery))
         .route("/harness/threads/{id}/recover", post(chat_api::post_harness_thread_recover))
         .route("/harness/threads/{id}/recovery/dismiss", post(chat_api::post_harness_thread_recovery_dismiss))
@@ -1497,6 +1526,7 @@ fn build_api_router(bots_mgr: Arc<bots::BotManager>) -> Router<Arc<AppState>> {
         .route("/harness/threads/{id}/switch", post(chat_api::post_harness_switch))
         .route("/harness/threads/{id}/detach", post(chat_api::post_harness_detach))
         .route("/harness/approvals/{approval_id}", post(chat_api::post_harness_approval))
+        .nest_service("/peers", peers::router())
         .route("/remote/status", get(chat_api::get_remote_status))
         .route("/remote/isolation", get(get_local_isolation))
         .route("/remote/isolation/action", post(post_local_isolation_action))
@@ -1819,7 +1849,11 @@ fn provider_auto_start_enabled(cfg: &AutoStart5hSettings, p: ProviderKind) -> bo
 
 async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let ui_ok = match state.web_dist.as_ref() { Some(d) => tokio::fs::try_exists(d.join("index.html")).await.unwrap_or(false), None => false };
-    Json(serde_json::json!({ "ok": true, "ui_ok": ui_ok, "active_work": has_active_work(&state), "app": "nocap", "version": updater::CURRENT_VERSION, "commit": updater::CURRENT_COMMIT, "pid": std::process::id() }))
+    #[cfg(target_os = "macos")]
+    let managed = desktop_server::managed();
+    #[cfg(not(target_os = "macos"))]
+    let managed = false;
+    Json(serde_json::json!({ "ok": true, "ui_ok": ui_ok, "desktop_server": managed, "active_work": has_active_work(&state), "app": "nocap", "version": updater::CURRENT_VERSION, "commit": updater::CURRENT_COMMIT, "pid": std::process::id() }))
 }
 
 #[derive(Deserialize)] struct IsolationActionReq { provider: String }
@@ -5133,6 +5167,7 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
                     let dup = last_notified.get(k).is_some_and(|(sa, su)| *su == summary.updated_at || (now - *sa).num_seconds() < 600);
                     if *active_ticks >= 4 && !dup && !pending_batch.iter().any(|(pk, _)| pk == k) {
                         let provider = chat_api::map_provider(summary.provider);
+                        if state.harness.snoozed_native_session(provider, &summary.id, summary.resume_id.as_deref()) { continue; }
                         if !state.harness.has_native_session(provider, &summary.id, summary.resume_id.as_deref()) {
                             state.harness.mobile_alerts().publish(chat_protocol::MobileAlertCategory::SessionDone, Some(provider), "작업 완료", "데스크톱 세션의 응답이 완료되었습니다.", chat_protocol::MobileAlertTarget::Inbox);
                         }
@@ -5147,7 +5182,8 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
         if pending_batch.is_empty() { pending_deadline = None; continue; }
         if !pending_deadline.is_some_and(|dl| Instant::now() >= dl) { continue; }
 
-        let ready: Vec<_> = pending_batch.drain(..).filter(|(k, _)| !now_active.contains_key(k))
+        let ready: Vec<_> = pending_batch.drain(..).filter(|(k, s)| !now_active.contains_key(k)
+            && !state.harness.snoozed_native_session(chat_api::map_provider(s.provider), &s.id, s.resume_id.as_deref()))
             .map(|(k, s)| { last_notified.insert(k, (now, s.updated_at)); s }).collect();
         pending_deadline = None;
         if ready.len() <= 3 {

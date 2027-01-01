@@ -41,7 +41,11 @@ pub trait RemoteBridge: Send + Sync + 'static {
     }
     fn toggle_notifications(&self, _: RemoteToggleNotificationsReq) -> BridgeFuture<'_, Result<RemoteActionReply, String>> { ready!(Err("unavailable".into())) }
     fn list_threads(&self) -> BridgeFuture<'_, Vec<HarnessThreadSummary>>;
+    fn thread_snooze(&self, _: AuthenticatedDevice, _: String, _: Option<SnoozeRequest>) -> BridgeFuture<'_, Result<i64, String>> { ready!(Err("unsupported".into())) }
     fn get_snapshot(&self, thread_id: String) -> BridgeFuture<'_, Option<ThreadSnapshot>>;
+    fn message_receipt(&self, _: AuthenticatedDevice, _: String, _: String) -> BridgeFuture<'_, Result<Value, String>> {
+        ready!(Err("thread_not_found".into()))
+    }
     fn recent_sessions(&self) -> BridgeFuture<'_, Vec<RemoteRecentSession>> { ready!(Vec::new()) }
     fn normalize_search_query(&self, q: &str) -> String { q.to_owned() }
     fn search_sessions(&self, q: RemoteSessionSearchQuery) -> BridgeFuture<'_, RemoteSessionSearchReply> {
@@ -95,6 +99,9 @@ pub trait RemoteBridge: Send + Sync + 'static {
         ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
     }
     fn remote_bot_run(&self, _device: AuthenticatedDevice, _bot_id: String) -> BridgeFuture<'_, Result<(StatusCode, Value), (StatusCode, Value)>> {
+        ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
+    }
+    fn remote_create_chat_bot(&self, _device: AuthenticatedDevice, _thread: String, _draft: ChatBotDraft) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
         ready!(Err((StatusCode::SERVICE_UNAVAILABLE, json!({"error": "gateway unavailable"}))))
     }
     fn remote_bot_toggle(&self, _device: AuthenticatedDevice, _bot_id: String, _enabled: bool) -> BridgeFuture<'_, Result<Value, (StatusCode, Value)>> {
@@ -195,6 +202,7 @@ pub(super) fn build_remote_router_with_receipts(auth: RemoteAuthStore, bridge: A
         .route("/api/remote/attachments", post(upload_attachment).layer(DefaultBodyLimit::max(ATTACHMENT_BODY_LIMIT)))
         .route("/api/remote/threads/{id}/steer", post(steer_turn))
         .route("/api/remote/threads/{id}/interrupt", post(interrupt_turn))
+        .route("/api/remote/threads/{id}/snooze", post(set_thread_snooze))
         .route("/api/remote/threads/{id}/recover", post(recover_thread))
         .route("/api/remote/threads/{id}/recovery/dismiss", post(dismiss_thread_recovery))
         .route("/api/remote/threads/{id}", delete(close_thread))
@@ -206,6 +214,7 @@ pub(super) fn build_remote_router_with_receipts(auth: RemoteAuthStore, bridge: A
         .route("/api/remote/relay/preview", post(relay_preview))
         .route("/api/remote/relay/execute", post(relay_execute))
         .route("/api/remote/sessions/{provider}/{id}/queue", post(queue_session_prompt))
+        .route("/api/remote/threads/{id}/bot", post(remote_create_chat_bot).layer(DefaultBodyLimit::max(64 * 1024)))
         .route("/api/remote/bots/{id}/run", post(remote_trigger_bot_run))
         .route("/api/remote/bots/{id}/toggle", post(remote_toggle_bot))
         .route_layer(middleware::from_fn(require_write));
@@ -223,6 +232,9 @@ pub(super) fn build_remote_router_with_receipts(auth: RemoteAuthStore, bridge: A
         .route("/api/remote/sessions/{provider}/{id}/swarm", get(session_swarm))
         .route("/api/remote/threads", get(list_threads))
         .route("/api/remote/threads/{id}", get(snapshot))
+        .route("/api/remote/threads/{id}/receipts/{cmd}", get(message_receipt))
+        .route("/api/remote/threads/{id}/snooze", get(get_thread_snooze))
+        .route("/api/remote/threads/{id}/checks", get(thread_checks))
         .route("/api/remote/threads/{id}/recovery", get(thread_recovery))
         .route("/api/remote/bots", get(remote_list_bots))
         .route("/api/remote/bots/needs-you", get(remote_list_bot_needs_you))
@@ -238,6 +250,7 @@ pub(super) fn build_remote_router_with_receipts(auth: RemoteAuthStore, bridge: A
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
     let pairing = Router::new()
         .route("/api/remote/pair", post(pair))
+        .route("/api/remote/pair/viewer", post(pair_viewer))
         .route_layer(middleware::from_fn_with_state(state.clone(), limit_pairing))
         .route_layer(middleware::from_fn(reject_origin));
     protected.merge(pairing)
@@ -342,6 +355,18 @@ struct Pair {
     #[serde(default)] client_nonce: Option<String>,
     #[serde(default)] replace_device_id: Option<String>,
     #[serde(default)] replace_proof: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ViewerInvite { code: String }
+
+async fn pair_viewer(State(s): S, Payload(p): Payload<ViewerInvite>) -> Response {
+    match tokio::task::spawn_blocking(move || s.auth.redeem_viewer(&p.code)).await {
+        Ok(Ok(issued)) => json(issued),
+        Ok(Err(AuthError::Unauthorized)) => unauthorized(),
+        _ => unavailable(),
+    }
 }
 
 async fn pair(State(s): S, Payload(p): Payload<Pair>) -> Response {
@@ -595,6 +620,20 @@ async fn queue_session_prompt(
 
 async fn list_threads(State(s): S) -> Json<Vec<HarnessThreadSummary>> { Json(shared_threads(&s).await) }
 
+async fn message_receipt(State(s): S, Extension(d): Device, Path((id, cmd)): Path<(String, String)>) -> Response {
+    match s.bridge.message_receipt(d, id, cmd).await {
+        Ok(receipt) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(receipt)).into_response(),
+        Err(e) => command_failed(&e),
+    }
+}
+
+async fn thread_checks(State(s): S, Path(id): Path<String>) -> Response {
+    match s.bridge.get_snapshot(id.clone()).await {
+        Some(snap) if snap.thread.remote_shared && snap.thread.thread_id == id => json(evidence::completion_evidence(&snap)),
+        _ => error(StatusCode::NOT_FOUND, "thread_not_found"),
+    }
+}
+
 async fn snapshot(State(s): S, Path(id): Path<String>) -> Response {
     match s.bridge.get_snapshot(id.clone()).await {
         Some(snap) if snap.thread.remote_shared && snap.thread.thread_id == id => json(snap),
@@ -626,6 +665,8 @@ fn command_failed(reason: &str) -> Response {
         "command_id_required" => error(C::BAD_REQUEST, "command_id_required"),
         "prompt_too_long" => error(C::BAD_REQUEST, "prompt_too_long"),
         "command_id_conflict" => error(C::CONFLICT, "command_id_conflict"),
+        "command_unconfirmed" => error(C::CONFLICT, "command_unconfirmed"),
+        "receipt_store_unavailable" => error(C::SERVICE_UNAVAILABLE, "receipt_store_unavailable"),
         "target_protected_capacity" => error(C::CONFLICT, "target_protected_capacity"),
         "target_banked_reset_required" => error(C::CONFLICT, "target_banked_reset_required"),
         "target_not_ready" => error(C::CONFLICT, "target_not_ready"),
@@ -721,6 +762,28 @@ async fn relay_execute(State(s): S, Extension(d): Device, Payload(p): Payload<Re
         Err(e) => command_failed(&e),
     }
 }
+#[derive(Deserialize)]
+pub struct SnoozeRequest {
+    pub epoch: String,
+    pub minutes: u16,
+    pub expected_until_ms: i64,
+}
+
+fn snooze_response(result: Result<i64, String>) -> Response {
+    match result {
+        Ok(until) => json(json!({ "until_ms": until })),
+        Err(e) if e == "snooze_changed" => error(StatusCode::CONFLICT, "snooze_changed"),
+        Err(e) if e == "invalid_snooze" => error(StatusCode::BAD_REQUEST, "invalid_snooze"),
+        Err(e) => command_failed(&e),
+    }
+}
+async fn get_thread_snooze(State(s): S, Extension(d): Device, Path(id): Path<String>) -> Response {
+    snooze_response(s.bridge.thread_snooze(d, id, None).await)
+}
+async fn set_thread_snooze(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<SnoozeRequest>) -> Response {
+    snooze_response(s.bridge.thread_snooze(d, id, Some(p)).await)
+}
+
 async fn thread_recovery(State(s): S, Path(id): Path<String>) -> Response {
     match s.bridge.thread_recovery(id.clone()).await {
         Ok(ctx) if ctx.thread_id == id => json(ctx),
@@ -779,6 +842,27 @@ async fn remote_trigger_bot_run(State(s): S, Extension(d): Device, Path(id): Pat
         Err((status, body)) => (status, Json(body)).into_response(),
     }
 }
+/// A phone can save a reviewed prompt in a shared chat. Paths, credentials, permissions
+/// and activation are deliberately absent from this wire format.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatBotDraft {
+    pub epoch: String,
+    pub provider: Provider,
+    pub name: String,
+    pub prompt: String,
+    pub every_mins: Option<u32>,
+    #[serde(default)]
+    pub match_daily_limit: bool,
+}
+
+async fn remote_create_chat_bot(
+    State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(draft): Payload<ChatBotDraft>,
+) -> Response {
+    if !d.allow_approvals { return error(StatusCode::FORBIDDEN, "approval access required"); }
+    bot_bridge_response(s.bridge.remote_create_chat_bot(d, id, draft).await)
+}
+
 async fn remote_toggle_bot(State(s): S, Extension(d): Device, Path(id): Path<String>, Payload(p): Payload<RemoteBotToggleReq>) -> Response {
     bot_bridge_response(s.bridge.remote_bot_toggle(d, id, p.enabled).await)
 }

@@ -43,6 +43,7 @@ object NativeCore {
     @JvmStatic external fun nativeFetchBotRuns(endpoint: String, bearer: String, botId: String, limit: Int): String
     @JvmStatic external fun nativeDryRunBot(endpoint: String, bearer: String, botId: String): String
     @JvmStatic external fun nativeTriggerBotRun(endpoint: String, bearer: String, botId: String): String
+    @JvmStatic external fun nativeCreateChatBot(endpoint: String, bearer: String, threadId: String, draft: String): String
     @JvmStatic external fun nativeToggleBot(endpoint: String, bearer: String, botId: String, enabled: Boolean): String
     @JvmStatic external fun nativeRespondNeedsYou(endpoint: String, bearer: String, itemId: String, actionId: String, note: String): String
     @JvmStatic external fun nativeUploadAttachment(endpoint: String, bearer: String, filePath: String, fileName: String, mime: String): String

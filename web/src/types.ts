@@ -417,7 +417,7 @@ export interface CliSession {
   last_seen_at?: string; last_seen_message_count?: number; detached?: boolean;
 }
 export interface HarnessThreadSummary {
-  thread_id: string; native_resume_id?: string; provider: ProviderKind; title: string; cwd?: string; status: ThreadRunStatus;
+  thread_id: string; native_resume_id?: string; provider: ProviderKind; title: string; cwd?: string; checkout_root?: string; status: ThreadRunStatus;
   active_turn_id?: string; settings: ProviderSettings; pending_approval_count: number; epoch: string; last_seq: number;
   last_completed_seq?: number; updated_at: string; model?: string; last_error?: string; remote_shared: boolean; api_credit_route?: ApiCreditRouteInfo;
   parent_thread_id?: string | null;

@@ -210,12 +210,21 @@ fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapVie
     }
 
     session.replacement?.let { invite ->
-        AlertDialog(onDismissRequest = studio::cancelReplacement, title = { Text(stringResource(R.string.replace_pairing_title)) },
-            text = { Text(stringResource(R.string.replace_pairing_body) + "\n\n" + invite.endpoint) },
+        val canReplace = invite.endpoint in studio.configuredEndpoints
+        AlertDialog(onDismissRequest = studio::cancelReplacement, title = { Text(tr("컴퓨터 추가", "Add computer")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(invite.endpoint)
+                    Text(tr("지금 컴퓨터는 저장해 두고 새 컴퓨터로 전환합니다.", "Keep this computer paired and switch to the new one."))
+                    if (canReplace) TextButton(enabled = editable && session.paired, onClick = {
+                        studio.pairAndConnect(invite, device, confirmed = true, add = false)
+                    }) { Text(tr("현재 연결과 초안 삭제 후 다시 페어링", "Replace current pairing and remove drafts")) }
+                }
+            },
             confirmButton = {
                 InstrumentKey(primary = true, enabled = editable && session.paired, onClick = {
                     studio.pairAndConnect(invite, device, confirmed = true)
-                }) { Text(stringResource(R.string.replace_pairing_action)) }
+                }) { Text(tr("추가", "Add")) }
             },
             dismissButton = { TextButton(onClick = studio::cancelReplacement) { Text(stringResource(R.string.cancel)) } })
     }
