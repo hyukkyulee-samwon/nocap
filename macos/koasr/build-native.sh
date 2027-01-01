@@ -43,6 +43,11 @@ fi
 
 # Embed Metal kernels. Map absolute paths out of ggml diagnostics for distribution.
 flags="-ffile-prefix-map=\"$src=transcribe.cpp\""
+# CMake can shorten /private/tmp to /tmp on macOS. Map both spellings
+# so ggml assertion messages do not disclose the build directory.
+case "$src" in
+    /private/tmp/*|/private/var/*) flags+=" -ffile-prefix-map=\"${src#/private}=transcribe.cpp\"" ;;
+esac
 "$cmake" -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
     -DCMAKE_C_FLAGS:STRING="$flags" -DCMAKE_CXX_FLAGS:STRING="$flags" \
@@ -51,7 +56,7 @@ flags="-ffile-prefix-map=\"$src=transcribe.cpp\""
     -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF -DGGML_OPENMP=OFF
 "$cmake" --build "$build" --parallel 6 --target transcribe
 xcrun clang++ -std=c++17 -Os -arch arm64 -mmacosx-version-min=13.0 \
-    -DTRANSCRIBE_STATIC -I"$src/include" -c "$here/native/KoASR.cpp" -o "$build/KoASR.o"
+    -ffile-prefix-map="$root=nocap" -DTRANSCRIBE_STATIC -I"$src/include" -c "$here/native/KoASR.cpp" -o "$build/KoASR.o"
 ggml="$build/ggml/src"
 xcrun libtool -static -no_warning_for_no_symbols -o "$build/libnocap_asr.a" \
     "$build/KoASR.o" "$build/src/libtranscribe.a" "$ggml/libggml.a" \

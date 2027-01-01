@@ -38,6 +38,11 @@ command -v cmake >/dev/null && command -v ninja >/dev/null || {
     echo "Install CMake 3.22.1 from Android SDK Tools or provide cmake and ninja on PATH." >&2; exit 1
 }
 flags="-ffile-prefix-map=\"$src=transcribe.cpp\""
+# CMake can shorten /private/tmp to /tmp on macOS. Map both spellings
+# so ggml assertion messages do not disclose the build directory.
+case "$src" in
+    /private/tmp/*|/private/var/*) flags+=" -ffile-prefix-map=\"${src#/private}=transcribe.cpp\"" ;;
+esac
 cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_static \
