@@ -438,6 +438,7 @@
     <string name="voice_permission_denied">Allow microphone access in app settings to dictate a prompt.</string>
     <string name="voice_input_unavailable">No speech recognition service is available on this device.</string>
     <string name="voice_input_error">Voice input stopped. Tap the microphone to try again.</string>
+    <string name="voice_review_required">Some words may be missing. Review the draft before sending.</string>
     <string name="voice_playback_error">Could not read this reply aloud. Check the speech engine and languages in device settings.</string>
     <string name="voice_code_omitted">Code block omitted.</string>
     <string name="allow_once">Allow once</string>
@@ -466,6 +467,18 @@
     <string name="composer_controls">More controls</string>
     <string name="voice_read_aloud">Read aloud</string>
     <string name="voice_auto_send">Auto-send dictation</string>
+    <string name="koasr_title">KoASR dictation</string>
+    <string name="koasr_description">After installation, Auto and Korean transcribe on this device. English uses Android speech recognition.</string>
+    <string name="koasr_source">Download from Hugging Face · KoASR Nano 450M by minpeter · Apache 2.0</string>
+    <string name="koasr_fallback">Until then, dictation uses Android speech recognition.</string>
+    <string name="koasr_download">Download · 503 MiB</string>
+    <string name="koasr_recheck">Verify installation</string>
+    <string name="koasr_installed">Installed · Verification will download the model again (503 MiB) if the file is damaged.</string>
+    <string name="koasr_verified">Installed and verified · 503 MiB</string>
+    <string name="koasr_progress">Downloading · %1$d%%</string>
+    <string name="koasr_cancel">Cancel download</string>
+    <string name="koasr_stopping">Canceling…</string>
+    <string name="koasr_error">Could not install the model. Check your internet connection and available storage, then try again.</string>
     <string name="voice_auto_badge">Auto-send</string>
     <string name="voice_review_badge">Review before sending</string>
     <string name="banner_offline">Offline · Draft saved</string>

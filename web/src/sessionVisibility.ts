@@ -1,4 +1,23 @@
 import type { NotificationHistoryItem } from './types';
+import type { SessionsNavigation } from './components/SessionsView';
+
+export type SessionNotificationRoute = Extract<SessionsNavigation, { kind: 'thread' | 'session' }> | { kind: 'sessions' } | { kind: 'lookup' };
+
+/** Native banners and history rows both carry the same identifiers. Never infer a chat from its title or prompt. */
+export function sessionNotificationRoute({ action, session_target: target }: Partial<Pick<NotificationHistoryItem, 'action' | 'session_target'>>): SessionNotificationRoute | undefined {
+  if (action?.startsWith('open_thread:')) {
+    const threadId = action.slice('open_thread:'.length).trim();
+    return threadId ? { kind: 'thread', threadId } : undefined;
+  }
+  if (action !== 'open_session_chat' && action !== 'open_sessions') return;
+  const sessionId = target?.session_id?.trim();
+  if (sessionId && target && ['codex', 'claude', 'antigravity'].includes(target.provider)) {
+    return { kind: 'session', provider: target.provider, sessionId, resumeId: target.resume_id?.trim() || undefined };
+  }
+  // Older native banners omit the target but keep the history UUID. Group
+  // notices can refer to several conversations without identifying one.
+  return action === 'open_session_chat' ? { kind: 'lookup' } : { kind: 'sessions' };
+}
 
 type Completion = Pick<NotificationHistoryItem, 'title' | 'action' | 'session_target'> & {
   created_at?: string;

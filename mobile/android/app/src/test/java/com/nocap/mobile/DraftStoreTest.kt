@@ -337,6 +337,31 @@ class DraftStoreTest {
         assertEquals("next", draft.text)
     }
 
+    @Test fun retryingAnEditedPromptRestoresTheUnconfirmedStateAfterRestart() {
+        for (move in listOf(false, true)) {
+            val key = "preview:codex:$move"
+            val first = open()
+            val draft = first[key]
+            draft.text = "same"
+            draft.beginQueue("same") { "original" }
+            draft.endQueue(unconfirmed = true)
+            draft.reviewQueue(checkNotNull(draft.unconfirmedQueue), draft, restore = true)
+            first.stop()
+            val next = open()
+            val edited = next[key]
+            assertNull(edited.unconfirmedQueue)
+            if (move) edited.moveTextTo(next["target"])
+            else {
+                assertEquals("original", edited.beginQueue("same") { error("Keep the original id") })
+                edited.endQueue(unconfirmed = true)
+            }
+            next.stop()
+            val restored = open()[key]
+            assertEquals("original", restored.unconfirmedQueue?.commandId)
+            assertFalse(restored.canFork)
+        }
+    }
+
     @Test fun aQueuedPromptKeepsItsIdUntilTheMacTookItOrItChanged() {
         var ids = 0
         val newId = { "id-${++ids}" }

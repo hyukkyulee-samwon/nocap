@@ -153,6 +153,7 @@ data class HarnessThreadSummary(
     @SerialName("interrupted_reason") val interruptedReason: String? = null,
     @SerialName("cli_sessions") val cliSessions: List<CliSessionLink> = emptyList(),
     @SerialName("checkout_root") val checkoutRoot: String? = null,
+    @SerialName("last_completed_turn_id") val lastCompletedTurnId: String? = null,
 ) {
     /**
      * Non-null when the thread's last turn was interrupted (by restart or transport close)

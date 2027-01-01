@@ -35,6 +35,30 @@ internal data class SlashSuggestion(
 )
 
 internal object ComposerRules {
+    enum class Stop { Dictation, AudioMemo, Task, None }
+
+    // A dictation finishing on the last partial can swap the button under a finger
+    // synchronously. Ignore a second tap even if the task button has reappeared.
+    class VoiceStopGuard {
+        private var nextTapMs = 0L
+
+        fun ready(nowMs: Long) = nowMs >= nextTapMs
+
+        fun finish(nowMs: Long): Boolean {
+            if (!ready(nowMs)) return false
+            nextTapMs = nowMs + 450L
+            return true
+        }
+    }
+
+    fun stopTarget(dictating: Boolean, recordingMemo: Boolean, running: Boolean) = when {
+        dictating -> Stop.Dictation
+        recordingMemo -> Stop.AudioMemo
+        running -> Stop.Task
+        else -> Stop.None
+    }
+
+
     @Suppress("UNUSED_PARAMETER") // The provider capability is authoritative.
     fun canSteer(provider: Provider, status: String, activeTurnId: String?, supportsSteer: Boolean): Boolean =
         supportsSteer && status in setOf("running", "needs_approval") && activeTurnId != null

@@ -10,8 +10,8 @@ export interface QueuedTurn {
   id: number; turn: ComposedTurn;
   /** Switch to plan mode before sending (`/plan <prompt>`). */
   plan?: boolean;
-  /** The thread's last cleanly completed turn when this was queued. A later one releases it; a stopped or failed turn does not. */
-  after: { epoch: string; seq: number };
+  /** Only a clean completion of the intended turn may release this request automatically. */
+  after: { epoch: string; seq: number; turn?: string };
   /** Sending failed: wait for "Send now". */
   held?: boolean;
   /** "Send now" while a turn was running: send as soon as the thread is idle, however that turn ended. */
@@ -38,7 +38,21 @@ function writeQueue(key: string, items: QueuedTurn[] | undefined) {
   queues = next; queueListeners.forEach(fn => fn());
   if (!openView) saveQueue(key);
 }
-export const queueBaseline = (t: HarnessThreadSummary): QueuedTurn['after'] => ({ epoch: t.epoch, seq: t.last_completed_seq ?? 0 });
+export const queueBaseline = (t: HarnessThreadSummary, turn = t.active_turn_id): QueuedTurn['after'] =>
+  ({ epoch: t.epoch, seq: t.last_completed_seq ?? 0, turn });
+
+// Capture the first observed ID even if an approval currently prevents steering.
+export function bindQueuedTurn(key: string, thread: HarnessThreadSummary) {
+  for (const item of queues[key] ?? []) {
+    if (!item.awaitingTurn || item.after.turn || item.sending || item.held || item.forced) continue;
+    if (thread.epoch !== item.after.epoch || (thread.last_completed_seq ?? 0) !== item.after.seq ||
+        (!thread.active_turn_id && !waitingApproval(thread) && thread.status !== 'running')) {
+      patchQueued(item.id, { awaitingTurn: false, held: true });
+    } else if (thread.active_turn_id) {
+      patchQueued(item.id, { after: queueBaseline(thread) });
+    }
+  }
+}
 export const enqueueTurn = (key: string, item: Omit<QueuedTurn, 'id'>) => writeQueue(key, [...(queues[key] ?? []), { ...item, id: ++nextQueuedId }]);
 /** Ids are unique across queues, so an entry is found even if its queue moved to another key meanwhile. */
 export function findQueued(id: number): { key: string; item: QueuedTurn } | undefined {
@@ -52,7 +66,7 @@ export function patchQueued(id: number, patch: Partial<QueuedTurn>, toFront = fa
 /** Drops an entry. With `after`, the rest of its queue now waits for the turn that entry just started. Entries on hold stay on hold. */
 export function removeQueued(id: number, after?: QueuedTurn['after']) {
   const hit = findQueued(id); if (!hit) return undefined;
-  writeQueue(hit.key, queues[hit.key].filter(q => q.id !== id).map(q => (after ? { ...q, after } : q)));
+  writeQueue(hit.key, queues[hit.key].filter(q => q.id !== id).map(q => (after ? { ...q, after, awaitingTurn: q.awaitingTurn && q.after.turn === after.turn } : q)));
   return hit.item;
 }
 export function migrateQueue(from: string, to: string) {
@@ -68,11 +82,14 @@ const queueText = (items: QueuedTurn[] | undefined) => (items ?? []).map(q => (q
 /** Only input submitted while waiting for the ID can join this running turn. */
 export const queueCanSteer = (head: QueuedTurn, thread: HarnessThreadSummary) =>
   !waitingApproval(thread) && !!head.awaitingTurn && !head.held && !head.forced && !!thread.active_turn_id
+  && (!head.after.turn || head.after.turn === thread.active_turn_id)
   && head.after.epoch === thread.epoch && head.after.seq === (thread.last_completed_seq ?? 0);
 
 /** Whether the head of a queue may go out now that its thread is idle. */
 export const queueReleased = (head: QueuedTurn, thread: HarnessThreadSummary) => !waitingApproval(thread) && (!!head.forced
-  || (!head.held && thread.status !== 'error' && !thread.interrupted_reason && !thread.last_error && thread.epoch === head.after.epoch && (thread.last_completed_seq ?? 0) > head.after.seq));
+  || (!head.held && thread.status !== 'error' && !thread.interrupted_reason && !thread.last_error &&
+    !!head.after.turn && thread.last_completed_turn_id === head.after.turn &&
+    thread.epoch === head.after.epoch && (thread.last_completed_seq ?? 0) > head.after.seq));
 
 const stripBtn = 'te-key inline-flex min-h-5 shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 py-px text-[11px] font-medium text-[var(--ink-secondary)] enabled:hover:text-[var(--ink)] disabled:cursor-default disabled:opacity-45';
 
@@ -104,66 +121,101 @@ export function QueuedPromptStrip({ items, active, steering, ko, privacy, readOn
 /* ---------- Unsent drafts that survive a reload ---------- */
 
 const DRAFTS_KEY = 'nocap-sessions-drafts-v1', MAX_DRAFTS = 60;
-/** `queued` holds prompts that were still queued: a reload brings them back as draft text, never as an automatic send. */
-interface StoredDraft { text: string; private?: boolean; queued?: string; owner?: string }
+/** Restored queue text is always draft-only. `queued` and `owner` are the legacy single-slot format. */
+interface StoredDraft { text: string; private?: boolean; queued?: string; owner?: string; byOwner?: Record<string, string> }
 type StoredDrafts = Record<string, StoredDraft>;
 
-// Queues outlive SessionsView. The browser releases this lock when the document goes away, even on a crash.
-const LOCK_PREFIX = 'nocap-queue:';
+// Keep each window's queue at its own storage key. Two windows can save simultaneously
+// without either replacing the other's queue, including when a pagehide flush races an edit.
+const LOCK_PREFIX = 'nocap-queue:', QUEUE_PREFIX = DRAFTS_KEY + ':queue:';
+const pageId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
 let queueLocks: LockManager | undefined;
-let pageId: string | undefined;
 try {
   queueLocks = navigator.locks;
-  if (queueLocks) {
-    const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-    void queueLocks.request(LOCK_PREFIX + id, () => {
-      pageId = id;
-      return new Promise<void>(() => {});
-    }).catch(() => { pageId = undefined; });
-  }
-} catch { /* Web Locks unavailable: keep the legacy reload behavior. */ }
+  void queueLocks?.request(LOCK_PREFIX + pageId, () => new Promise<void>(() => {}))
+    .catch(() => { queueLocks = undefined; });
+} catch { /* No Web Locks: recover as draft text, never automatically send. */ }
 
-const queueFields = (queued?: string, owner?: string) => queued ? { queued, owner } : {};
-const sameQueue = (a?: StoredDraft, b?: StoredDraft) => a?.queued === b?.queued && a?.owner === b?.owner;
+const queueFields = (queued?: string) => queued ? { byOwner: { [pageId]: queued } } : {};
+const sameQueue = (a?: StoredDraft, b?: StoredDraft) => a?.queued === b?.queued && a?.owner === b?.owner &&
+  JSON.stringify(a?.byOwner) === JSON.stringify(b?.byOwner);
 
 function readStoredDrafts(): StoredDrafts {
-  const out: StoredDrafts = {};
+  const out: StoredDrafts = Object.create(null);
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(DRAFTS_KEY) || '{}');
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) for (const [key, value] of Object.entries(raw)) {
       const d = value as Partial<StoredDraft> | null, text = typeof d?.text === 'string' ? d.text : '', queued = typeof d?.queued === 'string' ? d.queued : '';
       const owner = typeof d?.owner === 'string' ? d.owner : undefined;
-      // Old drafts did not distinguish ordinary typing from text entered entirely in privacy mode.
-      if (text || queued) out[key] = { text, private: !!text && d?.private !== false, ...queueFields(queued, owner) };
+      if (text || queued) out[key] = { text, private: !!text && d?.private !== false, ...(queued ? { queued, owner } : {}) };
     }
   } catch { /* unreadable storage: start empty */ }
   return out;
 }
 
-/** Applies only the fields changed here, and clears only what this window last saw, so two open windows do not erase each other's drafts. */
+function readOwnedQueues(disk: StoredDrafts) {
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(QUEUE_PREFIX)) continue;
+      const owner = key.slice(QUEUE_PREFIX.length);
+      try {
+        const rows = JSON.parse(localStorage.getItem(key) || '{}');
+        if (!rows || typeof rows !== 'object' || Array.isArray(rows)) continue;
+        for (const [chat, prompt] of Object.entries(rows)) {
+          if (typeof prompt !== 'string' || !prompt) continue;
+          const draft = disk[chat] ??= { text: '' };
+          (draft.byOwner ??= Object.create(null))[owner] = prompt;
+        }
+      } catch { /* A damaged record should not hide other windows' drafts. */ }
+    }
+  } catch { /* local storage unavailable */ }
+}
+
+/** Save ordinary typing and legacy queues separately from the per-window queues. */
 function writeStoredDrafts(prev: StoredDrafts, next: StoredDrafts) {
-  const same = (a?: StoredDraft, b?: StoredDraft) => a?.text === b?.text && !!a?.private === !!b?.private && sameQueue(a, b);
-  const gone = Object.keys(prev).filter(k => !next[k]), changed = Object.entries(next).filter(([k, d]) => !same(prev[k], d));
-  if (!gone.length && !changed.length) return;
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
+  const changed = [...keys].filter(k => prev[k]?.text !== next[k]?.text || !!prev[k]?.private !== !!next[k]?.private || !sameQueue(prev[k], next[k]));
+  if (!changed.length) return;
   const disk = readStoredDrafts();
-  for (const k of [...gone, ...changed.map(([key]) => key)]) {
+  let dirty = false;
+  const recovered = new Set<string>();
+  for (const k of changed) {
     const p = prev[k], n = next[k], d = disk[k];
+    for (const owner of Object.keys(p?.byOwner ?? {})) if (owner !== pageId) recovered.add(owner);
     const typed = (n?.text ?? '') !== (p?.text ?? '') || !!n?.private !== !!p?.private;
+    const clearLegacy = !!p?.queued && p.owner === d?.owner && p.queued === d?.queued && !n?.queued;
+    if (!typed && !clearLegacy) continue;
+    dirty = true;
     const text = typed && (n?.text || (d?.text ?? '') === (p?.text ?? '')) ? n : d;
-    const queue = !sameQueue(p, n) && (n?.queued || sameQueue(d, p)) ? n : d;
     delete disk[k];
-    if (text?.text || queue?.queued) disk[k] = { text: text?.text ?? '', ...(text?.text ? { private: !!text.private } : {}), ...queueFields(queue?.queued, queue?.owner) };
+    if (text?.text || (!clearLegacy && d?.queued)) disk[k] = {
+      text: text?.text ?? '', ...(text?.text ? { private: !!text.private } : {}),
+      ...(!clearLegacy && d?.queued ? { queued: d.queued, owner: d.owner } : {}),
+    };
   }
-  const entries = Object.entries(disk).slice(-MAX_DRAFTS);
-  try { if (entries.length) localStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(entries))); else localStorage.removeItem(DRAFTS_KEY); } catch { /* storage full or blocked */ }
+  try {
+    if (changed.some(k => prev[k]?.byOwner?.[pageId] !== next[k]?.byOwner?.[pageId])) {
+      const waiting = Object.entries(next).flatMap(([k, d]) => d.byOwner?.[pageId] ? [[k, d.byOwner[pageId]]] : []);
+      if (waiting.length) localStorage.setItem(QUEUE_PREFIX + pageId, JSON.stringify(Object.fromEntries(waiting.slice(-MAX_DRAFTS))));
+      else localStorage.removeItem(QUEUE_PREFIX + pageId);
+    }
+    if (dirty) {
+      const entries = Object.entries(disk).slice(-MAX_DRAFTS);
+      if (entries.length) localStorage.setItem(DRAFTS_KEY, JSON.stringify(Object.fromEntries(entries)));
+      else localStorage.removeItem(DRAFTS_KEY);
+    }
+    // Only remove abandoned owners after their messages have been saved as editable drafts.
+    for (const owner of recovered) localStorage.removeItem(QUEUE_PREFIX + owner);
+  } catch { /* storage full or blocked */ }
 }
 
 /** What this window last wrote or read. */
 let lastSaved: StoredDrafts = {};
 /** A queue that moves on while the Sessions view is closed: a prompt that went out must not come back as a draft. */
 function saveQueue(key: string) {
-  const { queued: _, owner: _owner, ...kept } = lastSaved[key] ?? { text: '' };
-  const next = { ...lastSaved, [key]: { ...kept, ...queueFields(queueText(queues[key]), pageId) } };
+  const { byOwner: _, ...kept } = lastSaved[key] ?? { text: '' };
+  const next = { ...lastSaved, [key]: { ...kept, ...queueFields(queueText(queues[key])) } };
   writeStoredDrafts(lastSaved, next); lastSaved = next;
 }
 
@@ -181,9 +233,12 @@ async function checkOwners(locks: LockManager, owners: string[]) {
 /** The stored drafts as this window's own last save: a prompt that only another window has queued is not this one's to clear. */
 function savedHere(): StoredDrafts {
   const disk = readStoredDrafts();
+  if (!queuesAreCurrent) readOwnedQueues(disk);
+  else for (const key of Object.keys(queues)) disk[key] ??= { text: '' };
   if (!queuesAreCurrent && queueLocks) {
     // Suspend the first Sessions render until ownership is known, then re-read storage in case a queue advanced.
-    const unchecked = Object.values(disk).flatMap(d => d.owner && !liveOwners.has(d.owner) ? [d.owner] : []);
+    const unchecked = Object.values(disk).flatMap(d => [d.owner, ...Object.keys(d.byOwner ?? {})])
+      .filter((id): id is string => !!id && !liveOwners.has(id));
     if (unchecked.length) {
       checkingOwners ??= checkOwners(queueLocks, unchecked).finally(() => { checkingOwners = undefined; });
       throw checkingOwners;
@@ -193,7 +248,10 @@ function savedHere(): StoredDrafts {
     if (queuesAreCurrent || (d.owner && liveOwners.get(d.owner))) {
       delete d.queued;
       delete d.owner;
-      if (queuesAreCurrent) Object.assign(d, queueFields(queueText(queues[key]), pageId));
+    }
+    if (queuesAreCurrent) Object.assign(d, queueFields(queueText(queues[key])));
+    else if (d.byOwner) {
+      for (const owner of Object.keys(d.byOwner)) if (owner === pageId || liveOwners.get(owner)) delete d.byOwner[owner];
     }
   }
   return disk;
@@ -202,7 +260,8 @@ function savedHere(): StoredDrafts {
 export function restoreDrafts(): { drafts: Record<string, string>; privateDrafts: Record<string, boolean> } {
   const drafts: Record<string, string> = {}, privateDrafts: Record<string, boolean> = {};
   for (const [key, d] of Object.entries(savedHere())) {
-    const lost = queuesAreCurrent ? '' : d.queued ?? '', text = [lost, d.text].filter(Boolean).join('\n\n');
+    const lost = queuesAreCurrent ? '' : [d.queued, ...Object.values(d.byOwner ?? {})].filter(Boolean).join('\n\n');
+    const text = [lost, d.text].filter(Boolean).join('\n\n');
     if (!text) continue;
     drafts[key] = text;
     // Queued prompts are always masked in privacy mode, so they stay masked once they are draft text.
@@ -242,7 +301,7 @@ export function usePersistedDrafts(drafts: Record<string, string>, privateDrafts
     const next: StoredDrafts = {};
     for (const key of new Set([...Object.keys(now.queued), ...Object.keys(now.drafts)])) {
       const text = now.drafts[key]?.trim() ? now.drafts[key] : '', waiting = queueText(now.queued[key]);
-      if (text || waiting) next[key] = { text, ...(now.privateDrafts[key] ? { private: true } : {}), ...queueFields(waiting, pageId) };
+      if (text || waiting) next[key] = { text, ...(now.privateDrafts[key] ? { private: true } : {}), ...queueFields(waiting) };
     }
     writeStoredDrafts(saved.current ?? {}, next); saved.current = lastSaved = next;
   }, []);

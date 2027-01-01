@@ -74,6 +74,15 @@ class PairedComputersTest {
         assertTrue(rows.all { it.profile == b.profile })
     }
 
+    @Test fun incompleteBootstrapKeepsTheLastKnownIndexExceptForADifferentPairing() {
+        val partial = buildJsonObject { putJsonObject("device") { put("device_id", b.deviceId) } }
+        assertNull(computerBootstrap(b, partial))
+        assertFalse(computerAccessDenied(200, null, b.deviceId, partial.computerDeviceId()))
+        assertFalse(computerAccessDenied(200, null))
+        assertFalse(computerAccessDenied(200, null, b.deviceId, null))
+        assertTrue(computerAccessDenied(200, null, b.deviceId, "other"))
+    }
+
     @Test fun staleCredentialsNeverReuseTheLastIndexOrApprovalScope() {
         assertTrue(computerAccessDenied(401, null))
         assertTrue(computerAccessDenied(403, "forbidden"))

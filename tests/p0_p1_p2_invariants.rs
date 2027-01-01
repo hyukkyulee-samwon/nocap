@@ -370,7 +370,7 @@ fn base_snapshot(id: &str, provider: Provider, shared: bool, cwd: Option<String>
         pending_approval_count: 0,
         epoch: "ep-fixture".into(),
         last_seq: 4,
-        last_completed_seq: None,
+        last_completed_seq: None, last_completed_turn_id: None,
         updated_at: "2026-12-19T12:00:00Z".into(),
         model: None,
         last_error: None,

@@ -22,6 +22,9 @@ import com.nocap.mobile.core.AlertCursor
 import com.nocap.mobile.core.MobileAlert
 import com.nocap.mobile.core.MobileAlertCategory
 import com.nocap.mobile.core.MobileUiState
+import com.nocap.mobile.core.PairingRecord
+import com.nocap.mobile.core.Provider
+import com.nocap.mobile.core.RemoteRecentSession
 import com.nocap.mobile.core.WireJson
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -53,6 +56,33 @@ internal fun MobileAlertSettings.withAlertSwitches(notifyDone: Boolean?, notifyR
     notifyQuotaReset = notifyReset ?: notifyQuotaReset,
     backgroundKeepAlive = keepAlive ?: backgroundKeepAlive,
 )
+
+internal fun SessionUi.matchesAlertPairing(current: PairingRecord?, profile: String, deviceId: String?): Boolean =
+    paired && pairedProfile == profile && current != null && current.profile == profile &&
+        (deviceId == null || (current.deviceId == deviceId && pairedDeviceId == deviceId))
+
+/** A native desktop session has its own ID namespace and is never a harness thread link. */
+internal data class DesktopCompletion(val provider: Provider, val sessionId: String) {
+    companion object {
+        fun from(alert: MobileAlert): DesktopCompletion? {
+            if (alert.category != MobileAlertCategory.SessionDone || alert.target.kind != "inbox") return null
+            return parse(alert.provider?.wireName, alert.sessionId)
+        }
+
+        fun parse(providerName: String?, id: String?): DesktopCompletion? {
+            val provider = Provider.entries.firstOrNull { it.wireName == providerName } ?: return null
+            if (id.isNullOrBlank() || !id.matches(Regex("[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}"))) return null
+            return DesktopCompletion(provider, id)
+        }
+    }
+
+    // The first index may arrive later, or a session may have aged out of the recent list.
+    // Fetch only the exact transcript in that case. Its ID is not necessarily a CLI resume ID.
+    fun preview(recents: List<RemoteRecentSession>): RemoteRecentSession =
+        recents.firstOrNull { it.providerKind == provider && it.id == sessionId }
+            ?: RemoteRecentSession(id = sessionId, provider = provider.wireName, title = provider.label,
+                resumeId = "", cliResumable = false)
+}
 
 object MobileAlertRules {
     private const val DEFAULT_FRESHNESS_MS = 30 * 60 * 1000L
@@ -340,10 +370,13 @@ class MobileAlertNotifier(context: Context) {
         postedApprovals.clear()
     }
 
-    private fun tapIntent(alert: MobileAlert, profile: String?): PendingIntent {
+    private fun tapIntent(alert: MobileAlert, profile: String?, deviceId: String): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             action = ACTION_OPEN_ALERT
             putExtra(MainActivity.EXTRA_COMPUTER, profile)
+            if (alert.category == MobileAlertCategory.SessionDone && (alert.target.kind == "thread" || alert.target.kind == "inbox")) {
+                putExtra(MainActivity.EXTRA_ALERT_DEVICE, deviceId)
+            }
             data = Uri.parse("nocap://alert").buildUpon()
                 .appendPath(alert.streamId).appendPath(alert.seq.toString()).build()
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -354,7 +387,13 @@ class MobileAlertNotifier(context: Context) {
                     putExtra(MainActivity.EXTRA_THREAD_EPOCH, alert.target.threadEpoch)
                     putExtra(MainActivity.EXTRA_APPROVAL_OPENED_SEQ, alert.approvalOpenedSeq?.toString())
                 }
-                "quotas", "inbox" -> putExtra(EXTRA_TARGET_TAB, alert.target.kind)
+                "quotas", "inbox" -> {
+                    putExtra(EXTRA_TARGET_TAB, alert.target.kind)
+                    DesktopCompletion.from(alert)?.let {
+                        putExtra(MainActivity.EXTRA_DESKTOP_PROVIDER, it.provider.wireName)
+                        putExtra(MainActivity.EXTRA_DESKTOP_SESSION, it.sessionId)
+                    }
+                }
                 "bots" -> {
                     putExtra(EXTRA_TARGET_TAB, alert.target.kind)
                     putExtra(MainActivity.EXTRA_BOT_ID, alert.target.botId)
@@ -432,7 +471,7 @@ class MobileAlertNotifier(context: Context) {
             .setWhen(alert.createdAtMs)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(tapIntent(alert, profile))
+            .setContentIntent(tapIntent(alert, profile, deviceId))
             .build()
         NotificationManagerCompat.from(context).notify(tag, ALERT_ID, notification)
         if (link != null) postedApprovals[tag] = link

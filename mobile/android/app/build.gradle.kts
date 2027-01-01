@@ -11,6 +11,8 @@ plugins {
 
 val preferredNdk = "27.1.12297006"
 val generatedLibraries = layout.buildDirectory.dir("generated/rustJniLibs")
+val koAsrLibraries = layout.buildDirectory.dir("generated/koasrJniLibs")
+val koAsrAssets = layout.buildDirectory.dir("generated/koasrAssets")
 
 val localProperties = Properties().apply {
     val file = rootProject.file("local.properties")
@@ -35,8 +37,8 @@ android {
         applicationId = "com.nocap.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.9.34"
+        versionCode = 10
+        versionName = "1.9.35-beta.1"
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -44,7 +46,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -52,6 +54,8 @@ android {
         }
     }
     sourceSets["main"].jniLibs.srcDir(files(generatedLibraries).builtBy("buildRustCore"))
+    sourceSets["main"].jniLibs.srcDir(files(koAsrLibraries).builtBy("buildKoAsr"))
+    sourceSets["main"].assets.srcDir(files(koAsrAssets).builtBy("buildKoAsr"))
     packaging { jniLibs { useLegacyPackaging = false } }
 }
 
@@ -121,3 +125,15 @@ val buildRustCore = tasks.register<BuildRustCore>("buildRustCore") {
     outputs.upToDateWhen { false }
 }
 tasks.named("preBuild") { dependsOn(buildRustCore) }
+
+val buildKoAsr = tasks.register<Exec>("buildKoAsr") {
+    val script = rootProject.file("koasr/build-native.sh")
+    val shared = rootProject.file("../../macos/koasr/native")
+    inputs.file(rootProject.file("../../docs/licenses/KoASR-Model-Licenses.txt"))
+    inputs.files(script, script.resolveSibling("KoAsrJni.cpp"), shared.resolve("KoASR.cpp"), shared.resolve("KoASR.h"))
+    inputs.property("ndkVersion", selectedNdk.name)
+    outputs.dirs(koAsrLibraries, koAsrAssets)
+    commandLine("bash", script.absolutePath, selectedNdk.absolutePath, sdkLocation,
+        koAsrLibraries.get().dir("arm64-v8a").asFile.absolutePath, koAsrAssets.get().asFile.absolutePath)
+}
+tasks.named("preBuild") { dependsOn(buildKoAsr) }

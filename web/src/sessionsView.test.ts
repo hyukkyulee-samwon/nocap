@@ -6,7 +6,7 @@ import { defaultSettingsFor } from './components/studio/ProviderControlsBar';
 import SessionsView, {
   activeLocalIds, appendComposerText, archiveTurnRequest, branchOptions, buildProviderCredits, cliContinuation, composerSubmission, copyLatestReply, createPendingSideDrafts, exportSavedChat, exportStarted, latestReply, movedChatKey,
   applySideDraftResult, createSideDraftMemory, createSideSessionStore, createSideThreadStore, mergedText, pickedCliRequest, sidePanelAfter, takesOverTyping,
-  createDeepLinkJump, failoverDismissed, isCliSessionDiverged, isThreadOf, takeBackQueued,
+  createDeepLinkJump, destinationPane, failoverDismissed, isCliSessionDiverged, isThreadOf, linkedSessionThread, resolveSessionLink, takeBackQueued,
   migrateDraft, migrateSideSession, launchDraftKey, newChatPrompt, quotaOf, restoreSideDraft, searchResultCount, sessionCookOrder, sideContext, sideThreadIdsAfter, turnDiff, worktreeError,
 } from './components/SessionsView';
 import { createAttachmentStore, sidePromotion } from './components/studio/ComposerExtras';
@@ -173,6 +173,55 @@ describe('composer attachments', () => {
     store.clearSent([parked]); store.migrate('a', 'live:a');
     expect(store.read('a')).toEqual([]);
     expect(store.read('live:a').map(c => c.id)).toEqual([later]);
+  });
+});
+
+describe('notification destinations', () => {
+  const target = { kind: 'session', provider: 'codex', sessionId: 'rollout-1', resumeId: 'native-1' } as const;
+  const archive = { provider: 'codex', id: 'rollout-1', resume_id: 'native-1', title: 'Shared name' } as SessionSummary;
+  const other = { ...archive, provider: 'claude' as const };
+  const duplicate = { ...archive, id: 'rollout-2', resume_id: 'native-2' };
+  const known = (...sessions: SessionSummary[]) => new Map(sessions.map(s => [s.provider + ':' + s.id, s]));
+  const absent = async () => { throw Error('session not found'); };
+  test('the provider and exact archive id win over titles and resume aliases', async () => {
+    const sessions = known(other, duplicate, { ...archive, id: 'old' }, archive);
+    expect(await resolveSessionLink(target, sessions, absent)).toBe(archive);
+    expect(await resolveSessionLink({ ...target, provider: 'claude' }, sessions, absent)).toBe(other);
+  });
+  test('a session outside the recent list loads by ID and verifies the returned identity', async () => {
+    const sessions = known(other, duplicate);
+    const calls: string[][] = [];
+    const result = await resolveSessionLink(target, sessions, async (provider, id) => {
+      calls.push([provider, id]); return { summary: archive };
+    });
+    expect(result).toBe(archive);
+    expect(calls).toEqual([['codex', 'rollout-1']]);
+    for (const summary of [other, duplicate]) {
+      expect(await resolveSessionLink(target, sessions, async () => ({ summary }))).toBe(undefined);
+    }
+  });
+  test('a moved archive can use its unique native ID but never an ambiguous alias', async () => {
+    const moved = { ...archive, id: 'new' };
+    expect(await resolveSessionLink(target, known(other, duplicate, moved), absent)).toBe(moved);
+    expect(await resolveSessionLink(target, known(moved, { ...moved, id: 'fork' }), absent)).toBe(undefined);
+    expect(await resolveSessionLink(target, known(other, duplicate), absent)).toBe(undefined);
+  });
+  test('the live session remains reachable when its file is gone without matching a disconnected fork', () => {
+    const live = { provider: 'codex', thread_id: 'writer', native_resume_id: 'native-1' } as HarnessThreadSummary;
+    const unrelated = [{ ...live, provider: 'claude' as const }, { ...live, thread_id: 'fork', detached_from_native: true }];
+    expect(linkedSessionThread(target, undefined, unrelated)).toBe(undefined);
+    expect(linkedSessionThread(target, undefined, [...unrelated, live])).toBe(live);
+    expect(linkedSessionThread(target, undefined, [live, { ...live, thread_id: 'another' }])).toBe(undefined);
+    expect(linkedSessionThread(target, archive, [live])).toBe(live);
+  });
+  test('an open secondary pane is focused even when narrow, but a closed split stays closed', () => {
+    const panes = { primaryKey: 'claude:rollout-1', secondaryKey: 'codex:rollout-1', focus: 'a' as const, splitOpen: true };
+    const links = new Map([['codex:rollout-1', { thread_id: 'writer' }]]);
+    expect(destinationPane(panes, 'codex:rollout-1', links)).toBe('b');
+    expect(destinationPane(panes, 'live:writer', links)).toBe('b');
+    expect(destinationPane(panes, 'live:writer', new Map(), 'codex:rollout-1')).toBe('b');
+    expect(destinationPane({ ...panes, splitOpen: false }, 'live:writer', links)).toBe('a');
+    expect(destinationPane({ ...panes, focus: 'b' }, 'claude:rollout-1', links)).toBe('a');
   });
 });
 

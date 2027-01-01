@@ -35,7 +35,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AudioFile
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -93,6 +92,16 @@ import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+
+/** Capture the target and draft when a voice send is requested. Both can change during decoding. */
+internal data class VoiceSendTarget(
+    val threadId: String, val epoch: String, val turn: String?, val lastCompleted: ULong?,
+    val settings: ProviderSettings, val turnSettings: ProviderSettings?,
+    val typed: String, val attachmentIds: List<String>,
+) {
+    fun canSend(current: VoiceSendTarget, confirmed: Boolean, autoSend: Boolean, explicit: Boolean) =
+        confirmed && (autoSend || explicit) && this == current
+}
 
 /** Shown in place of the composer when the pairing has no chat permission. */
 @Composable
@@ -293,16 +302,21 @@ internal fun Composer(
         }
     }
 
-    // A recognition result can outlive several recompositions (including a change of turn or write access).
-    val finishDictation by rememberUpdatedState<(String?, String, Boolean) -> Unit> { startedTurn, spoken, isFinal ->
+    fun voiceTarget() = VoiceSendTarget(thread.threadId, thread.epoch, turn, thread.lastCompletedSeq,
+        settings, turnSettings, value.text, draft.attachments.map { it.localId })
+
+    // A null queue means Stop (follow the auto-send preference). Send and Queue explicitly request delivery.
+    val finishDictation by rememberUpdatedState<(VoiceSendTarget, String, Boolean, Boolean?) -> Unit> { target, spoken, isFinal, queue ->
+        val send = target.canSend(voiceTarget(), isFinal, studio.voiceAutoSend, explicit = queue != null)
         val text = VoiceText.mergeTranscript(value.text, spoken)
         value = TextFieldValue(text, TextRange(text.length))
-        // Keep partial text or a draft whose turn changed for review, rather than sending it automatically.
-        if (isFinal && studio.voiceAutoSend && canDictate && !studio.commandPending && startedTurn == turn &&
-            ComposerRules.dispatch(text, provider) == ChatCommand.Send) submit(text)
+        if (send && canDictate && !studio.commandPending && ComposerRules.dispatch(text, provider) == ChatCommand.Send)
+            submit(text, queue == true)
     }
     DisposableEffect(voice) { onDispose { voice.cancelListening() } }
     val dictating = voice.inputActive
+    val voiceStopGuard = remember(voice) { ComposerRules.VoiceStopGuard() }
+    var finishingSpeech by remember(voice, dictating) { mutableStateOf(false) }
     // Dictation is only ever previewed here. The draft itself is written once, when it ends and the field
     // is read-only, so a Hangul syllable still being composed is never rewritten under the keyboard.
     val fieldValue = if (voice.isListening && voice.partialText.isNotEmpty()) {
@@ -311,12 +325,21 @@ internal fun Composer(
     } else value
     val effectiveText = fieldValue.text
     val effectiveAction = remember(effectiveText, provider) { ComposerRules.dispatch(effectiveText, provider) }
-    val submitEnabled = canSubmitFor(effectiveText, effectiveAction)
+    val submitEnabled = !finishingSpeech && canSubmitFor(effectiveText, effectiveAction)
     val showSteerAttachmentsHint = canSteer && usable && !settlingLastSend && draft.sent == null && attachments.isNotEmpty() &&
         remember(effectiveText, attachments, permissions, thread.threadId, turnSettings) {
             ComposerRules.showSteerAttachmentsHint(effectiveText, attachments, permissions, thread.threadId, turnSettings)
         }
     fun submitDisplayedText(queue: Boolean = false) {
+        if (finishingSpeech) return
+        if (voice.usingKoAsr) {
+            // The preview can lag the microphone. Drain the last audio before sending or queuing.
+            if (!voiceStopGuard.finish(SystemClock.uptimeMillis())) return
+            val target = voiceTarget()
+            finishingSpeech = true
+            voice.stopListening { spoken, isFinal -> finishDictation(target, spoken, isFinal, queue) }
+            return
+        }
         if (voice.inputActive) {
             val textNow = if (voice.partialText.isNotEmpty()) {
                 VoiceText.mergeTranscript(value.text, voice.partialText)
@@ -435,11 +458,13 @@ internal fun Composer(
         )
     }
     val sending = idle || canSteer || approvalTurn || effectiveAction != ChatCommand.Send
-    val showStop = !idle && turn != null
+    val stopTarget = ComposerRules.stopTarget(dictating, recordingMemo, !idle && turn != null)
+    // Dictation uses the microphone slot. A recorded attachment has its own stop-and-attach button.
+    val showTaskStop = stopTarget == ComposerRules.Stop.Task
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 10.dp).padding(top = 4.dp, bottom = 8.dp)) {
         val dock = ComposerRules.dock(maxWidth.value - 12, LocalDensity.current.fontScale,
             imeVisible || effectiveText.isNotEmpty() || dictating || attachments.isNotEmpty() || recordingMemo || palette,
-            showStop, sending)
+            showTaskStop, sending)
         val previewHeight = dock.previewHeight(maxHeight.value - 8)
         Surface(shape = RoundedCornerShape(if (dock.inline) 28.dp else 22.dp), color = skin.composer, contentColor = skin.ink,
             shadowElevation = skin.composerElevation,
@@ -456,7 +481,8 @@ internal fun Composer(
                     }
                 } else suggestionsBar()
                 if (dictating) Box(Modifier.padding(start = 16.dp, top = 8.dp)) {
-                    Pill(stringResource(if (studio.voiceAutoSend) R.string.voice_auto_badge else R.string.voice_review_badge),
+                    val mode = stringResource(if (studio.voiceAutoSend) R.string.voice_auto_badge else R.string.voice_review_badge)
+                    Pill(if (voice.usingKoAsr) "KoASR · $mode" else mode,
                         if (studio.voiceAutoSend) amber() else skin.accentInk)
                 }
                 if (voice.isListening) {
@@ -464,7 +490,8 @@ internal fun Composer(
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         LiveVoiceWaveform(voice, skin.accent)
                         val languageLabel = stringResource(R.string.voice_lang_switch)
-                        Surface(onClick = voice::cycleLanguage, modifier = Modifier.semantics { contentDescription = languageLabel },
+                        Surface(onClick = voice::cycleLanguage, enabled = !finishingSpeech,
+                            modifier = Modifier.semantics { contentDescription = languageLabel },
                             shape = CircleShape, color = skin.chip, contentColor = skin.ink, border = BorderStroke(1.dp, skin.chipBorder)) {
                             Text(stringResource(when (voice.language) {
                                 VoiceLanguage.Auto -> R.string.voice_lang_auto
@@ -478,19 +505,11 @@ internal fun Composer(
                             Spacer(Modifier.width(4.dp))
                             Text(stringResource(R.string.cancel))
                         }
-                        TextButton(onClick = {
-                            if (studio.voiceAutoSend) voice.stopListening() else voice.commitNow()
-                        }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(stringResource(R.string.voice_done))
-                        }
                     }
-                    // Dictation carries on across pauses, so say how it ends until the first words appear.
-                    if (voice.partialText.isEmpty()) Text(stringResource(R.string.voice_tap_done), Modifier.padding(horizontal = 16.dp),
+                    if (voice.partialText.isEmpty() && !finishingSpeech) Text(stringResource(R.string.voice_listening), Modifier.padding(horizontal = 16.dp),
                         color = skin.inkMuted, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (recordingMemo) {
+                if (stopTarget == ComposerRules.Stop.AudioMemo) {
                     AudioMemoRecorderBar(
                         elapsedSec = recordingElapsedSec,
                         skin = skin,
@@ -606,37 +625,58 @@ internal fun Composer(
                             permissions = permissions, onChange = onSettings)
                     }
                     val actions: @Composable () -> Unit = {
-                        val micLabel = stringResource(when {
-                            voice.isListening -> R.string.voice_finish_input
-                            canSteer -> R.string.voice_dictate_steer
-                            else -> R.string.voice_dictate
-                        })
-                        VoiceTooltip(micLabel) {
-                            val micEnabled = voice.isListening || (canDictate && !dictating)
-                            IconButton(
-                                onClick = {
-                                    if (voice.isListening) voice.stopListening()
-                                    else voice.startListening(biasHints = buildList {
-                                        add(provider.label)
-                                        capability?.models?.forEach {
-                                            add(it.displayName)
-                                            add(it.id)
+                        if (stopTarget == ComposerRules.Stop.Dictation) {
+                            val label = stringResource(R.string.voice_finish_input)
+                            VoiceTooltip(label) {
+                                FilledTonalIconButton(
+                                    enabled = voice.isListening && !finishingSpeech,
+                                    shape = skin.sendShape,
+                                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                    ),
+                                    onClick = {
+                                        if (voice.isListening && !finishingSpeech && voiceStopGuard.finish(SystemClock.uptimeMillis())) {
+                                            // Let Android correct the final word. finishDictation respects the auto-send preference.
+                                            finishingSpeech = true
+                                            voice.stopListening()
                                         }
-                                    }) { spoken, isFinal -> finishDictation(turn, spoken, isFinal) }
-                                },
-                                enabled = micEnabled,
-                            ) {
-                                Icon(if (voice.isListening) Icons.Default.Stop else Icons.Default.Mic, micLabel, tint = when {
-                                    voice.isListening -> MaterialTheme.colorScheme.error
-                                    micEnabled -> skin.accentInk
-                                    else -> skin.inkMuted.copy(alpha = .5f)
-                                })
+                                    },
+                                ) {
+                                    if (finishingSpeech) CircularProgressIndicator(
+                                        Modifier.size(18.dp).semantics { contentDescription = label }, strokeWidth = 2.dp,
+                                        color = LocalContentColor.current)
+                                    else Icon(Icons.Default.Stop, label, Modifier.size(20.dp))
+                                }
+                            }
+                        } else {
+                            val micLabel = stringResource(if (canSteer) R.string.voice_dictate_steer else R.string.voice_dictate)
+                            VoiceTooltip(micLabel) {
+                                IconButton(
+                                    onClick = {
+                                        if (voiceStopGuard.ready(SystemClock.uptimeMillis())) {
+                                            val target = voiceTarget()
+                                            voice.startListening(biasHints = buildList {
+                                                add(provider.label)
+                                                capability?.models?.forEach {
+                                                    add(it.displayName)
+                                                    add(it.id)
+                                                }
+                                            }) { spoken, isFinal -> finishDictation(target, spoken, isFinal, null) }
+                                        }
+                                    },
+                                    enabled = canDictate,
+                                ) {
+                                    Icon(Icons.Default.Mic, micLabel, tint = if (canDictate) skin.accentInk else skin.inkMuted.copy(alpha = .5f))
+                                }
                             }
                         }
-                        if (!idle && turn != null) {
+                        if (showTaskStop && turn != null) {
                             ComposerButton(skin, Icons.Default.Stop, stringResource(R.string.stop), quiet = sending,
                                 enabled = canWrite && capability?.supportsInterrupt == true && thread.status != "stopping") {
-                                studio.interruptTurn(thread.threadId, turn)
+                                if (!voice.inputActive && !recordingMemo && voiceStopGuard.ready(SystemClock.uptimeMillis())) {
+                                    studio.interruptTurn(thread.threadId, turn)
+                                }
                             }
                         }
                         if (sending) {

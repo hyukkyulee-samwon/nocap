@@ -119,6 +119,12 @@ pub struct UpdateStatus {
 }
 
 impl UpdateStatus {
+    // A locally built app may retain the checkout path. Only a source install
+    // tracks main or rebuilds from it when no matching archive is available.
+    fn source_repo(&self) -> Option<&str> {
+        self.repo_dir.as_deref().filter(|_| self.install_mode == "git_repo")
+    }
+
     fn notification_version(&self) -> String {
         if self.update_kind.as_deref() == Some("commit") {
             self.latest_commit.clone().unwrap_or_else(|| "latest".into())
@@ -182,6 +188,16 @@ fn detect_app_bundle() -> Option<PathBuf> {
     apps.is_dir().then_some(apps)
 }
 
+fn install_mode(exe: Option<&Path>, app: Option<&Path>, repo: Option<&Path>) -> &'static str {
+    match (exe, app, repo) {
+        // A separate /Applications install must not turn a checkout's CLI into a bundled app.
+        (Some(exe), Some(app), Some(repo)) if exe.starts_with(repo) && !exe.starts_with(app) => "git_repo",
+        (_, Some(_), _) => "app_bundle",
+        (_, _, Some(_)) => "git_repo",
+        _ => "binary",
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum PreId { Num(u64), Str(String) }
 
@@ -238,6 +254,27 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
 #[optimize(size)]
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
     matches!((parse_semver(latest), parse_semver(current)), (Some(l), Some(c)) if l > c)
+}
+
+fn beta_major(version: &SemVer) -> Option<u64> {
+    matches!(version.pre.as_slice(), [PreId::Str(label), PreId::Num(_)] if label == "beta")
+        .then_some(version.major)
+}
+
+// GitHub's latest endpoint excludes prereleases. The old 1.x series also sorts
+// above every 0.x beta, so choose the channel before comparing versions.
+fn select_release(response: &Value, beta: Option<u64>) -> Option<&Value> {
+    let version = |release: &Value| parse_semver(release.get("tag_name")?.as_str()?);
+    if beta.is_none() {
+        return (response["draft"] != true && response["prerelease"] != true && version(response)?.pre.is_empty())
+            .then_some(response);
+    }
+    response.as_array()?.iter()
+        .filter(|release| release["draft"] != true && release["prerelease"] == true)
+        .filter_map(|release| Some((version(release)?, release)))
+        .filter(|(version, _)| beta_major(version) == beta)
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, release)| release)
 }
 
 #[optimize(size)]
@@ -302,14 +339,12 @@ fn parse_release_tag_from_url(location: &str) -> Option<String> {
     (!tag.is_empty()).then(|| tag.to_owned())
 }
 
-#[cfg(test)]
 #[optimize(size)]
-fn release_from_redirect(location: &str) -> Option<(String, String, String, String)> {
-    let github = GithubOrigin::default();
+fn release_from_redirect(github: &GithubOrigin, location: &str) -> Option<(String, String, String, String)> {
     let releases = github.releases_url();
     let tag = parse_release_tag_from_url(location)?;
     let ver = tag.trim_prefix(['v', 'V']).to_owned();
-    parse_semver(&ver)?;
+    if !parse_semver(&ver)?.pre.is_empty() { return None; }
     let base = format!("{releases}/download/{tag}");
     Some((ver, format!("{releases}/tag/{tag}"), format!("{base}/{}", default_macos_asset_name()), format!("{base}/SHA256SUMS")))
 }
@@ -317,11 +352,7 @@ fn release_from_redirect(location: &str) -> Option<(String, String, String, Stri
 async fn fetch_latest_release_via_redirect(github: &GithubOrigin, ua: &str) -> Option<(String, String, String, String)> {
     let releases = github.releases_url();
     let resp = no_redirect_http().head(format!("{releases}/latest")).header(header::USER_AGENT, ua).send().await.ok()?;
-    let tag = parse_release_tag_from_url(resp.headers().get(header::LOCATION)?.to_str().ok()?)?;
-    let ver = tag.trim_prefix(['v', 'V']).to_owned();
-    parse_semver(&ver)?;
-    let base = format!("{releases}/download/{tag}");
-    Some((ver, format!("{releases}/tag/{tag}"), format!("{base}/{}", default_macos_asset_name()), format!("{base}/SHA256SUMS")))
+    release_from_redirect(github, resp.headers().get(header::LOCATION)?.to_str().ok()?)
 }
 
 #[optimize(size)]
@@ -458,7 +489,7 @@ impl UpdateManager {
 
     fn with_prefs(prefs: UpdaterPrefs) -> Self {
         let (repo, app) = (detect_repo_dir(), detect_app_bundle());
-        let install_mode = if app.is_some() { "app_bundle" } else if repo.is_some() { "git_repo" } else { "binary" };
+        let install_mode = install_mode(std::env::current_exe().ok().as_deref(), app.as_deref(), repo.as_deref());
         let github = GithubOrigin::default();
         Self {
             inner: StdMutex::new(UpdateStatus {
@@ -522,30 +553,35 @@ impl UpdateManager {
     }
 
     pub async fn check_for_updates(&self, http: &Client, force: bool) -> UpdateStatus {
-        {
+        let (current_version, repo_dir) = {
             let cur = self.state();
             if !force && cur.checked_at.is_some_and(|t| (Utc::now() - t).num_minutes() < 30) {
                 return cur.clone();
             }
-        }
-        let ua = format!("nocap/{CURRENT_VERSION}");
+            (cur.current_version.clone(), cur.source_repo().map(str::to_owned))
+        };
+        let beta = parse_semver(&current_version).as_ref().and_then(beta_major);
+        let endpoint = if beta.is_some() { "releases?per_page=100" } else { "releases/latest" };
+        let ua = format!("nocap/{current_version}");
         let (mut latest_version, mut release_notes, mut download_url, mut checksums_url, mut last_error, mut rate_limited) = (None, None, None, None, None, false);
         let mut release_url = Some(self.github.releases_url());
         let mut commit_error = None;
 
-        match fetch_github_json_cached(http, &self.github.api_url("releases/latest"), &ua, 8).await {
-            Ok(val) => {
-                latest_version = val.get("tag_name").and_then(Value::as_str).map(|s| s.trim().trim_prefix(['v', 'V']).to_owned());
-                release_notes = val.get("body").and_then(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-                if let Some(u) = val.get("html_url").and_then(Value::as_str) { release_url = Some(u.to_owned()); }
-                if let Some(a) = val.get("assets").and_then(Value::as_array) {
-                    download_url = select_macos_asset_url(a);
-                    checksums_url = select_checksums_asset_url(a);
+        match fetch_github_json_cached(http, &self.github.api_url(endpoint), &ua, 8).await {
+            Ok(response) => {
+                if let Some(val) = select_release(&response, beta) {
+                    latest_version = val.get("tag_name").and_then(Value::as_str).map(|s| s.trim().trim_prefix(['v', 'V']).to_owned());
+                    release_notes = val.get("body").and_then(Value::as_str).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                    if let Some(u) = val.get("html_url").and_then(Value::as_str) { release_url = Some(u.to_owned()); }
+                    if let Some(a) = val.get("assets").and_then(Value::as_array) {
+                        download_url = select_macos_asset_url(a);
+                        checksums_url = select_checksums_asset_url(a);
+                    }
                 }
             }
             Err((rl, err_msg)) => {
                 rate_limited = rl;
-                if let Some((v, r, d, sums)) = fetch_latest_release_via_redirect(&self.github, &ua).await {
+                if beta.is_none() && let Some((v, r, d, sums)) = fetch_latest_release_via_redirect(&self.github, &ua).await {
                     (latest_version, release_url, download_url, checksums_url) = (Some(v), Some(r), Some(d), Some(sums));
                     commit_error = Some(err_msg);
                 } else {
@@ -557,8 +593,7 @@ impl UpdateManager {
         // Falling back to it means a zip is never installed unverified: without that file, the update fails.
         let checksums_url = checksums_url.or_else(|| download_url.as_ref().map(|zip| format!("{zip}.sha256")));
 
-        let has_rel = latest_version.as_deref().is_some_and(|lv| is_newer_version(lv, CURRENT_VERSION));
-        let repo_dir = self.state().repo_dir.clone();
+        let has_rel = latest_version.as_deref().is_some_and(|lv| is_newer_version(lv, &current_version));
         let (mut latest_commit, mut has_commit) = (None, false);
         if !rate_limited && !has_rel && let Some(ref rd) = repo_dir && CURRENT_COMMIT != "unknown"
             && let Ok(val) = fetch_github_json_cached(http, &self.github.api_url("commits/main"), &ua, 6).await
@@ -668,8 +703,8 @@ impl UpdateManager {
         if let (Some(url), Some("release")) = (st.download_url.as_deref(), st.update_kind.as_deref()) {
             let sums_url = st.checksums_url.as_deref().ok_or("Refusing update without SHA256SUMS checksum manifest")?;
             self.install_from_release_zip(http, url, sums_url, automatic).await
-        } else if let Some(repo) = st.repo_dir {
-            self.install_from_git_repo(&repo).await.map(Some)
+        } else if let Some(repo) = st.source_repo() {
+            self.install_from_git_repo(repo).await.map(Some)
         } else {
             Err("No downloadable release asset or local git repository found".into())
         }
@@ -1261,7 +1296,8 @@ mod tests {
         ];
         assert_eq!(select_macos_asset_url(&assets[..1]), None);
         assert_eq!(select_macos_asset_url(&assets).as_deref(), Some("universal"));
-        let (version, _, zip, sums) = release_from_redirect("/releases/tag/v9.0.0?source=latest").unwrap();
+        let (version, _, zip, sums) = release_from_redirect(&GithubOrigin::default(), "/releases/tag/v9.0.0?source=latest").unwrap();
+        assert!(release_from_redirect(&GithubOrigin::default(), "/releases/tag/v9.0.0-beta.1").is_none());
         let base = format!("https://github.com/{GITHUB_REPO}/releases/download/v9.0.0");
         assert_eq!(version, "9.0.0");
         assert_eq!(zip, format!("{base}/{}", default_macos_asset_name()));
@@ -1429,8 +1465,110 @@ mod tests {
         let app = axum::Router::new().fallback(move |uri: axum::http::Uri| answer(base.clone(), uri.path().to_owned()));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut mgr = release_manager();
+        // Existing fixtures exercise stable releases independently of the build's channel.
+        mgr.state().current_version = "1.9.34".into();
         mgr.github = GithubOrigin { api: format!("{web}/api"), web };
         Arc::new(mgr)
+    }
+
+    #[tokio::test]
+    async fn beta_uses_only_published_betas_in_the_same_major_and_orders_them_numerically() {
+        for major in [0, 1] {
+            let mgr = manager_on_fake_github(move |web, path| async move {
+                assert!(path.ends_with("/releases"));
+                let tag = format!("v{major}.9.35-beta.10");
+                let file = |name: &str| serde_json::json!({
+                    "name": name, "browser_download_url": format!("{web}/{GITHUB_REPO}/releases/download/{tag}/{name}")
+                });
+                axum::Json(serde_json::json!([
+                    {"tag_name": "v1.9.34", "prerelease": false},
+                    {"tag_name": "v2.0.0-beta.1", "prerelease": true},
+                    {"tag_name": format!("v{major}.9.35-beta.11"), "prerelease": true, "draft": true},
+                    {"tag_name": format!("v{major}.9.35-beta.12"), "prerelease": false},
+                    {"tag_name": format!("v{major}.9.35-rc.1"), "prerelease": true},
+                    {"tag_name": format!("v{major}.9.35-beta.2"), "prerelease": true},
+                    {"tag_name": tag, "prerelease": true, "assets": [file(default_macos_asset_name()), file("SHA256SUMS")]},
+                    {"tag_name": format!("v{major}.9.35-beta.3"), "prerelease": true}
+                ])).into_response()
+            }).await;
+            mgr.state().current_version = format!("{major}.9.35-beta.2");
+            let client = Client::new();
+            let st = mgr.check_for_updates(&client, true).await;
+            let latest = format!("{major}.9.35-beta.10");
+            assert_eq!(st.latest_version.as_deref(), Some(latest.as_str()));
+            assert!(mgr.should_auto_install(&st));
+            let base = format!("{}/download/v{latest}", mgr.github.releases_url());
+            assert_eq!(st.download_url, Some(format!("{base}/{}", default_macos_asset_name())));
+            assert_eq!(st.checksums_url, Some(format!("{base}/SHA256SUMS")));
+            mgr.state().current_version = latest;
+            assert!(!mgr.check_for_updates(&client, true).await.update_available);
+        }
+    }
+
+    #[tokio::test]
+    async fn beta_never_falls_back_to_the_old_stable_release() {
+        for limited in [false, true] {
+            let mgr = manager_on_fake_github(move |_, path| async move {
+                if path.ends_with("/releases") {
+                    if limited { return StatusCode::FORBIDDEN.into_response(); }
+                    return axum::Json(serde_json::json!([{"tag_name": "v1.9.34", "prerelease": false}])).into_response();
+                }
+                (StatusCode::FOUND, [(header::LOCATION, "/releases/tag/v1.9.34")]).into_response()
+            }).await;
+            mgr.state().current_version = "0.9.35-beta.1".into();
+            let st = mgr.check_for_updates(&Client::new(), true).await;
+            assert_eq!(st.last_error.is_some(), limited);
+            assert!(!st.update_available && st.latest_version.is_none() && st.download_url.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn stable_never_switches_to_a_beta_tag_even_if_marked_latest() {
+        let mgr = manager_on_fake_github(|_, path| async move {
+            assert!(path.ends_with("/releases/latest"));
+            axum::Json(serde_json::json!({"tag_name": "v1.9.35-beta.1", "prerelease": false})).into_response()
+        }).await;
+        let st = mgr.check_for_updates(&Client::new(), true).await;
+        assert!(!st.update_available && st.latest_version.is_none() && st.last_error.is_none());
+    }
+
+    #[test]
+    fn local_bundle_and_checkout_cli_have_distinct_update_modes() {
+        let repo = Some(Path::new("/repo"));
+        let installed = Some(Path::new("/Applications/nocap.app"));
+        let local = Some(Path::new("/repo/nocap.app"));
+        assert_eq!(install_mode(Some(Path::new("/repo/nocap.app/Contents/Resources/nocap-server")), local, repo), "app_bundle");
+        assert_eq!(install_mode(Some(Path::new("/Applications/nocap.app/Contents/Resources/nocap-server")), installed, repo), "app_bundle");
+        assert_eq!(install_mode(Some(Path::new("/repo/target/release/nocap")), installed, repo), "git_repo");
+    }
+
+    #[tokio::test]
+    async fn local_app_never_advertises_a_main_commit_as_a_product_update() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let requested = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&requested);
+        let mgr = manager_on_fake_github(move |_, path| {
+            let observed = Arc::clone(&observed);
+            async move {
+                if path.ends_with("/commits/main") {
+                    observed.store(true, Ordering::Relaxed);
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                if path.ends_with("/releases/latest") {
+                    return axum::Json(serde_json::json!({"tag_name": "v1.9.34"})).into_response();
+                }
+                axum::Json(serde_json::json!([{"tag_name": "v1.9.35-beta.1", "prerelease": true}])).into_response()
+            }
+        }).await;
+        mgr.state().install_mode = "app_bundle".into();
+        mgr.state().repo_dir = Some("/repo".into());
+        for current in ["1.9.34", "1.9.35-beta.1"] {
+            mgr.state().current_version = current.into();
+            let st = mgr.check_for_updates(&Client::new(), true).await;
+            assert_eq!(st.latest_version.as_deref(), Some(current));
+            assert!(!st.update_available && st.update_kind.is_none() && st.latest_commit.is_none());
+            assert!(st.last_error.is_none() && !requested.load(Ordering::Relaxed));
+        }
     }
 
     #[tokio::test]
@@ -1476,6 +1614,7 @@ mod tests {
                 };
                 (status, axum::Json(body)).into_response()
             }).await;
+            mgr.state().install_mode = "git_repo".into();
             mgr.state().repo_dir = Some("/nonexistent".into());
             assert_eq!(mgr.apply_update(&Client::new()).await.unwrap_err(), expected);
             assert_eq!(mgr.status().await.last_error.as_deref(), Some(expected).filter(|e| e.starts_with("GitHub")));

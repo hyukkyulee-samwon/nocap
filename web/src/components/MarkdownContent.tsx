@@ -1,8 +1,10 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy } from 'lucide-react';
-import { BrokenImage, ImageLightbox } from './ImageLightbox';
+import { MarkdownImage } from './LocalImagePreview';
+
+export { isLocalPreview } from './LocalImagePreview';
 
 interface Props { text: string; compact?: boolean; ko?: boolean }
 
@@ -247,61 +249,6 @@ function CodeBlock({ className, children, ko }: { className?: string; children?:
         <code>{codeText}</code>
       </pre>
     </div>
-  );
-}
-
-// A Mac file path is not a route on the dashboard. Keep attachment URLs and
-// network images on their normal paths, including the external-image consent gate.
-export function isLocalPreview(src: string): boolean {
-  const path = src.replace(/^file:\/\//, '');
-  return /^\/(?![\/\\]|api\/|assets\/)/.test(path) && /\.(?:png|jpe?g|webp|gif)$/i.test(path);
-}
-
-function MarkdownImage({ src: source, alt = '', title, ko }: { src: string; alt?: string; title?: string; ko: boolean }) {
-  const [loaded, setLoaded] = useState(false), [failed, setFailed] = useState(false), [zoomed, setZoomed] = useState(false);
-  const local = isLocalPreview(source);
-  const [preview, setPreview] = useState<string>();
-  useEffect(() => {
-    if (!local) return;
-    const controller = new AbortController();
-    let url: string | undefined;
-    void fetch('/api/harness/preview-image', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ src: source }),
-      signal: controller.signal, redirect: 'error',
-    }).then(async res => {
-      if (!res.ok || !res.headers.get('content-type')?.startsWith('image/')) throw Error('image_unavailable');
-      const blob = await res.blob();
-      if (!controller.signal.aborted) {
-        url = URL.createObjectURL(blob);
-        setPreview(url);
-      }
-    }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
-    return () => { controller.abort(); if (url) URL.revokeObjectURL(url); };
-  }, [local, source]);
-  if (failed) return <BrokenImage name={alt || undefined} ko={ko} attachment={false} />;
-  const src = local ? preview : source;
-  if (!src) return <span aria-busy="true" className="text-xs text-[var(--ink-muted)]">{alt}</span>;
-  const remote = /^[\x00-\x20]*(?:https?:|[/\\]{2})/i.test(src.replace(/[\t\r\n]/g, ''));
-  if (remote && !loaded) {
-    return (
-      <button type="button" className="rounded border border-[var(--border)] px-2 py-1 text-[var(--ink-secondary)]"
-        onClick={e => { e.preventDefault(); e.stopPropagation(); setLoaded(true); }}>
-        {ko ? '외부 이미지 불러오기' : 'Load external image'}{alt && ` · ${alt}`}
-      </button>
-    );
-  }
-  // An image inside a link keeps acting as that link.
-  const open = (e: MouseEvent<HTMLImageElement> | KeyboardEvent<HTMLImageElement>) => {
-    if (e.currentTarget.closest('a')) return;
-    e.preventDefault(); e.stopPropagation(); setZoomed(true);
-  };
-  return (
-    <>
-      <img src={src} alt={alt} title={title} referrerPolicy="no-referrer" role="button" tabIndex={0} className="cursor-zoom-in"
-        aria-label={`${alt ? `${alt} · ` : ''}${ko ? '클릭하여 확대' : 'Click to expand'}`}
-        onClick={open} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') open(e); }} onError={() => { setZoomed(false); setFailed(true); }} />
-      {zoomed && <ImageLightbox items={[{ src, name: alt || title || (ko ? '이미지' : 'Image') }]} ko={ko} onClose={() => setZoomed(false)} />}
-    </>
   );
 }
 

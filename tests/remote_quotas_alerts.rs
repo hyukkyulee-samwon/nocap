@@ -38,7 +38,7 @@ fn thread(id: &str, shared: bool) -> HarnessThreadSummary {
         settings: ProviderSettings::default_for(Provider::Claude),
         pending_approval_count: 0,
         last_seq: 0,
-        last_completed_seq: None,
+        last_completed_seq: None, last_completed_turn_id: None,
         updated_at: "now".into(),
         model: None,
         last_error: None,

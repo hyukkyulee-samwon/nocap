@@ -1045,7 +1045,7 @@ fn source_snapshot() -> ThreadSnapshot {
         pending_approval_count: 0,
         epoch: "ep-fixture".into(),
         last_seq: 1,
-        last_completed_seq: None,
+        last_completed_seq: None, last_completed_turn_id: None,
         updated_at: "2026-12-25T12:00:00Z".into(),
         model: None,
         last_error: None,

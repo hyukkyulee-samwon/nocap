@@ -3,6 +3,7 @@ import ApplicationServices
 @preconcurrency import AVFoundation
 import CryptoKit
 import Network
+import os
 @preconcurrency import Speech
 import SwiftUI
 import UserNotifications
@@ -11,6 +12,28 @@ import WebKit
 // MARK: - API Models & Helpers
 
 struct TRNotificationSessionTarget: Decodable { let provider, session_id: String; let resume_id, cwd, bundle_id, deep_link_url, claude_profile_dir: String? }
+// In-app navigation needs only identifiers. Keep native app launch details
+// (project folders, profile paths and deep links) out of the WebKit bridge.
+struct TRWebSessionTarget: Encodable, Equatable {
+    let provider, session_id: String
+    let resume_id: String?
+
+    init?(provider: String, sessionID: String, resumeID: String?) {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:")
+        func validID(_ id: String) -> Bool {
+            !id.isEmpty && id.count <= 128 && id != "." && id != ".." && id.unicodeScalars.allSatisfy(allowed.contains)
+        }
+        guard ["codex", "claude", "antigravity"].contains(provider), validID(sessionID) else { return nil }
+        self.provider = provider
+        session_id = sessionID
+        resume_id = resumeID.flatMap { validID($0) ? $0 : nil }
+    }
+}
+struct TRLiveNotification: Encodable {
+    let id, title, body, action: String
+    let created_at_ms: String?
+    let session_target: TRWebSessionTarget?
+}
 struct TRPendingNotification: Decodable {
     struct ResetNotice: Decodable { let id: String; let outcome: Bool }
     let id, title, body, action: String
@@ -397,6 +420,12 @@ private struct DesktopServerIdentity {
 
     var record: [String: String] { ["process": process, "file": file] }
 
+    static func matchesExecutable(pid: pid_t, binary: URL) -> Bool {
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard pid > 1, proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
+        return URL(fileURLWithPath: String(cString: path)).resolvingSymlinksInPath().path == binary.resolvingSymlinksInPath().path
+    }
+
     func hasReplacedBinary(_ saved: [String: Any]?) -> Bool {
         guard let old = saved?["file"] as? String else { return false }
         return saved?["process"] as? String == process && old != file
@@ -407,6 +436,18 @@ private struct NocapHealth: Decodable {
     let app: String; let ok: Bool; let pid: Int32; let version: String?; let ui_ok: Bool?
     let active_work, desktop_server: Bool?
     var runningWork: Bool { active_work == true }
+
+    // The GUI that started this server may have exited before its first ready
+    // probe. Adopt only the actual bundled executable, never an attached CLI.
+    func rememberBundledServer(at binary: URL, defaults: UserDefaults = .standard) {
+        guard desktop_server == true, let identity = DesktopServerIdentity(pid: pid, binary: binary) else { return }
+        let saved = defaults.dictionary(forKey: DesktopServerIdentity.key)
+        // Even after an atomic update, keep the original file ID for this
+        // process so the next idle probe can complete the pending handoff.
+        if saved?["process"] as? String == identity.process, saved?["file"] is String { return }
+        guard DesktopServerIdentity.matchesExecutable(pid: pid, binary: binary) else { return }
+        defaults.set(identity.record, forKey: DesktopServerIdentity.key)
+    }
 
     // An attached CLI or an old server without the capability must not receive desktop control signals.
     func mayStop(expected: pid_t, updating: Bool?, owned: Bool) -> Bool {
@@ -2589,9 +2630,16 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler {
     private weak var webView: WKWebView?
     private var engine: AVAudioEngine?, configObserver: NSObjectProtocol?
     private var requestId: String?, sessionId = 0, latestTranscript = ""
-    private var hasActiveTranscriber = false, hasTap = false, isStopping = false, extendedStopOnce = false, finishAutoSend = false
+    private var hasActiveTranscriber = false, hasTap = false, isStopping = false, finishAutoSend = false
+    private var initialStopDeadline: DispatchTime?
     private var recognizer: SFSpeechRecognizer?, request: SFSpeechAudioBufferRecognitionRequest?, task: SFSpeechRecognitionTask?
     private var analyzerCleanup: ((Bool) -> Void)?, silenceTimer, stopDeadline: DispatchWorkItem?
+#if NOCAP_KOASR
+    private var localRecording: KoASRRecording?
+    private var localLease: UUID?
+    private var localTask: Task<Void, Never>?
+    private var skipLocalOnce = false
+#endif
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, NocapEndpoint.isLocalOrigin(message.frameInfo.securityOrigin),
@@ -2641,9 +2689,12 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler {
         latestTranscript = text
         emitRecognition(["type": "result", "text": text, "isFinal": isFinal])
         if isFinal { finishTranscript(); return }
-        if changed {
-            if isStopping && !extendedStopOnce { extendedStopOnce = true; scheduleStopDeadline(afterMs: 140) }
-            else { resetSilenceTimer() }
+        if changed && isStopping, let deadline = initialStopDeadline {
+            initialStopDeadline = nil
+            // A partial arriving early cannot shorten the original 260 ms wait.
+            scheduleStopDeadline(at: max(deadline, .now() + .milliseconds(140)))
+        } else if changed && !isStopping {
+            resetSilenceTimer()
         }
     }
 
@@ -2651,18 +2702,80 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler {
         Task { @MainActor [weak self] in
             guard self?.sessionId == sid else { return }
             let micAllowed = await AVCaptureDevice.requestAccess(for: .audio)
-            guard let self, self.sessionId == sid else { return }
+            guard let self, self.sessionId == sid, !self.isStopping else { return }
             guard micAllowed else { self.finish(["type": "error", "code": "not-allowed"]); return }
+#if NOCAP_KOASR
+            // A verified local model owns the entire Korean/bilingual request.
+            // The system recognizer never gets a second copy of this audio.
+            if lang == "ko-KR" {
+                let useLocal = !self.skipLocalOnce
+                self.skipLocalOnce = false
+                if useLocal {
+                    let lease = await KoASRDecoder.shared.beginRecording()
+                    guard self.sessionId == sid, !self.isStopping else {
+                        if let lease { await KoASRDecoder.shared.endRecording(lease) }
+                        return
+                    }
+                    if let lease {
+                        self.localLease = lease
+                        self.beginLocalRecognition(sid)
+                        return
+                    }
+                }
+            }
+#endif
             if #available(macOS 26.0, *), SpeechTranscriber.isAvailable { await self.beginSpeechAnalyzer(lang, sid); return }
             var status = SFSpeechRecognizer.authorizationStatus()
             if status == .notDetermined {
                 status = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { @Sendable s in c.resume(returning: s) } }
             }
-            guard self.sessionId == sid else { return }
+            guard self.sessionId == sid, !self.isStopping else { return }
             guard status == .authorized else { self.finish(["type": "error", "code": "not-allowed"]); return }
             self.beginLegacyRecognition(lang, sid)
         }
     }
+
+#if NOCAP_KOASR
+    private func beginLocalRecognition(_ sid: Int) {
+        let recording = KoASRRecording()
+        let lastSample = OSAllocatedUnfairLock(initialState: TimeInterval.zero)
+        let report = meterHandler(sid: sid)
+        let tap = recording.makeTap { buffer in
+            lastSample.withLock { Self.sampleMeter(buffer, lastSample: &$0, report: report) }
+        }
+        guard startAudioEngine(sid: sid, tapBlock: tap) else { return }
+        localRecording = recording
+        hasActiveTranscriber = true
+        localTask = Task { @MainActor [weak self] in
+            do {
+                let transcript = try await recording.transcribe(decode: { samples in
+                    try await KoASRDecoder.shared.decode(samples)
+                }) { [weak self] text in
+                    guard let self, self.sessionId == sid else { return }
+                    self.latestTranscript = text
+                    self.emitRecognition(["type": "result", "text": text, "isFinal": false])
+                }
+                guard let self, self.sessionId == sid, self.isStopping else { return }
+                self.latestTranscript = transcript.text
+                self.finishTranscript(needsReview: transcript.needsReview)
+            } catch KoASRError.unconfirmed {
+                guard let self, self.sessionId == sid, !Task.isCancelled else { return }
+                self.finish(["type": "error", "code": "dictation-interrupted"])
+            } catch {
+                guard let self, self.sessionId == sid, !Task.isCancelled else { return }
+                self.failLocalRecognition()
+            }
+        }
+        emitRecognition(["type": "listening", "engine": "koasr"])
+    }
+
+    private func failLocalRecognition() {
+        // A failure in mid-utterance is never a successful send. Preserve the
+        // visible draft and use system speech on the next microphone press.
+        skipLocalOnce = true
+        finish(["type": "error", "code": "local-recognition-failed"])
+    }
+#endif
 
     @available(macOS 26.0, *)
     private nonisolated static func analyzerTap(targetFormat: AVAudioFormat?, continuation: AsyncStream<AnalyzerInput>.Continuation,
@@ -2697,18 +2810,24 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler {
     @available(macOS 26.0, *)
     private func beginSpeechAnalyzer(_ lang: String, _ sid: Int) async {
         var locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: lang))
+        guard sessionId == sid, !isStopping else { return }
         if locale == nil { locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) }
+        guard sessionId == sid, !isStopping else { return }
         guard let locale else { beginLegacyRecognition(lang, sid); return }
-        guard sessionId == sid else { return }
         let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
         if await AssetInventory.status(forModules: [transcriber]) != .installed {
-            do { if let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) { try await req.downloadAndInstall() } }
-            catch { if sessionId == sid { finish(["type": "error", "code": "unavailable"]) }; return }
+            guard sessionId == sid, !isStopping else { return }
+            do {
+                if let req = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                    guard sessionId == sid, !isStopping else { return }
+                    try await req.downloadAndInstall()
+                }
+            } catch { if sessionId == sid, !isStopping { finish(["type": "error", "code": "unavailable"]) }; return }
         }
-        guard sessionId == sid else { return }
+        guard sessionId == sid, !isStopping else { return }
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
-        guard sessionId == sid else { return }
+        guard sessionId == sid, !isStopping else { return }
         let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
         let resultsTask = Task { @MainActor [weak self] in
             var committed = ""
@@ -2734,8 +2853,10 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler {
             else { resultsTask.cancel(); Task { await analyzer.cancelAndFinishNow() } }
         }
         hasActiveTranscriber = true
-        do { try await analyzer.start(inputSequence: stream) } catch { if sessionId == sid { finish(["type": "error", "code": "recognition-failed"]) }; return }
-        guard sessionId == sid, startAudioEngine(sid: sid, tapBlock: Self.analyzerTap(targetFormat: targetFormat, continuation: continuation, report: meterHandler(sid: sid))) else { return }
+        do { try await analyzer.start(inputSequence: stream) }
+        catch { if sessionId == sid, !isStopping { finish(["type": "error", "code": "recognition-failed"]) }; return }
+        guard sessionId == sid, !isStopping,
+              startAudioEngine(sid: sid, tapBlock: Self.analyzerTap(targetFormat: targetFormat, continuation: continuation, report: meterHandler(sid: sid))) else { return }
         emitRecognition(["type": "listening"])
     }
 
@@ -2744,12 +2865,19 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func startAudioEngine(sid: Int, tapBlock: @escaping AVAudioNodeTapBlock) -> Bool {
+        guard sessionId == sid, !isStopping else { return false }
         let eng = AVAudioEngine(); engine = eng
         let input = eng.inputNode, format = input.outputFormat(forBus: 0)
         guard format.channelCount > 0, format.sampleRate > 0 else { finish(["type": "error", "code": "audio-capture"]); return false }
         configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: eng, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.sessionId == sid else { return }
+#if NOCAP_KOASR
+                if self.localRecording != nil {
+                    self.finish(["type": "error", "code": "audio-capture"])
+                    return
+                }
+#endif
                 if self.isStopping || !self.latestTranscript.isEmpty { self.finishTranscript() } else { self.finish(["type": "error", "code": "audio-capture"]) }
             }
         }
@@ -2758,6 +2886,7 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler {
     }
 
     private func beginLegacyRecognition(_ lang: String, _ sid: Int) {
+        guard sessionId == sid, !isStopping else { return }
         guard let rec = SFSpeechRecognizer(locale: Locale(identifier: lang)) ?? SFSpeechRecognizer(), rec.isAvailable else {
             finish(["type": "error", "code": "unavailable"]); return
         }
@@ -2785,19 +2914,19 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler {
         }
     }
 
-    private func scheduleSessionWork(_ slot: ReferenceWritableKeyPath<NocapVoiceBridge, DispatchWorkItem?>, after: DispatchTimeInterval, _ action: @escaping (NocapVoiceBridge) -> Void) {
+    private func scheduleSessionWork(_ slot: ReferenceWritableKeyPath<NocapVoiceBridge, DispatchWorkItem?>, at deadline: DispatchTime, _ action: @escaping (NocapVoiceBridge) -> Void) {
         self[keyPath: slot]?.cancel()
         let sid = sessionId
         let item = DispatchWorkItem { [weak self] in if let self, self.sessionId == sid { action(self) } }
         self[keyPath: slot] = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + after, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: deadline, execute: item)
     }
     private func resetSilenceTimer() {
         silenceTimer?.cancel()
         guard finishAutoSend, !isStopping, !latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        scheduleSessionWork(\.silenceTimer, after: .milliseconds(1400)) { $0.stopAndCommit(autoSend: true) }
+        scheduleSessionWork(\.silenceTimer, at: .now() + .milliseconds(1400)) { $0.stopAndCommit(autoSend: true) }
     }
-    private func scheduleStopDeadline(afterMs: Int) { scheduleSessionWork(\.stopDeadline, after: .milliseconds(afterMs)) { $0.finishTranscript() } }
+    private func scheduleStopDeadline(at deadline: DispatchTime) { scheduleSessionWork(\.stopDeadline, at: deadline) { $0.finishTranscript() } }
     private func stopInput(gracefulAnalyzer: Bool) {
         if let obs = configObserver { NotificationCenter.default.removeObserver(obs); configObserver = nil }
         if let eng = engine {
@@ -2808,17 +2937,38 @@ final class NocapVoiceBridge: NSObject, WKScriptMessageHandler {
     }
     private func stopAndCommit(autoSend: Bool) {
         guard !isStopping else { return }
-        isStopping = true; extendedStopOnce = false; finishAutoSend = autoSend
+        isStopping = true; finishAutoSend = autoSend
         silenceTimer?.cancel(); stopInput(gracefulAnalyzer: true)
+#if NOCAP_KOASR
+        if let localRecording {
+            localRecording.finish()
+            scheduleSessionWork(\.stopDeadline, at: .now() + .seconds(5)) { $0.failLocalRecognition() }
+            return
+        }
+#endif
         guard hasActiveTranscriber else { finishTranscript(); return }
-        scheduleStopDeadline(afterMs: 260)
+        let deadline = DispatchTime.now() + .milliseconds(260)
+        initialStopDeadline = deadline
+        scheduleStopDeadline(at: deadline)
     }
-    private func finishTranscript() { finish(["type": "end", "text": latestTranscript, "autoSend": finishAutoSend]) }
+    private func finishTranscript(needsReview: Bool = false) {
+        finish(["type": "end", "text": latestTranscript, "autoSend": finishAutoSend && !needsReview, "needsReview": needsReview])
+    }
     private func finish(_ event: [String: Any]) { emitRecognition(event); clearRecognition() }
     private func clearRecognition() {
         sessionId += 1; requestId = nil; silenceTimer?.cancel(); silenceTimer = nil; stopDeadline?.cancel(); stopDeadline = nil
         stopInput(gracefulAnalyzer: false); analyzerCleanup = nil; hasActiveTranscriber = false
-        task?.cancel(); task = nil; request = nil; recognizer = nil; latestTranscript = ""; isStopping = false; extendedStopOnce = false
+#if NOCAP_KOASR
+        localTask?.cancel()
+        localTask = nil
+        localRecording?.finish()
+        localRecording = nil
+        if let lease = localLease {
+            localLease = nil
+            Task { await KoASRDecoder.shared.endRecording(lease) }
+        }
+#endif
+        task?.cancel(); task = nil; request = nil; recognizer = nil; latestTranscript = ""; isStopping = false; initialStopDeadline = nil
     }
     func stopAll() { if requestId != nil { finish(["type": "cancelled"]) } }
 }
@@ -3138,6 +3288,7 @@ final class WebNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate,
 
 enum PendingWebAction: Equatable {
     case openThread(String), switchAccount(String), newChat, commandPalette, reopenClosedSession, pairing, sessions, notifications, settings(String, checkUpdate: Bool)
+    case openSession(TRWebSessionTarget)
     case bots(tab: String, id: String?)
     private func lit(_ s: String) -> String { String(decoding: try! JSONEncoder().encode(s), as: UTF8.self) }
     var script: String {
@@ -3151,6 +3302,7 @@ enum PendingWebAction: Equatable {
         }
         let (h, a): (String, String) = switch self {
         case .openThread(let id): ("__nocapOpenThread", lit(id))
+        case .openSession(let target): ("__nocapOpenSession", "\(lit(target.provider)), \(lit(target.session_id)), \(target.resume_id.map(lit) ?? "undefined")")
         case .switchAccount(let id): ("__nocapSwitchAccount", lit(id))
         case .newChat: ("__nocapNewChat", "")
         case .commandPalette: ("__nocapOpenCommandPalette", "")
@@ -3177,6 +3329,48 @@ private struct WebActionQueue {
         return true
     }
     mutating func retryReady() { inFlight = false }
+}
+
+// Native banners are scheduled once. Only the page delivery is retried,
+// with the current privacy setting and a short lifetime across reloads.
+private struct WebNotificationQueue {
+    private struct Entry {
+        let item: TRPendingNotification
+        let expires: Date
+        var attempts = 0
+    }
+    private var pending = [Entry]()
+    private var inFlight = Set<String>()
+
+    mutating func append(_ items: [TRPendingNotification], now: Date = Date()) {
+        pending.removeAll { entry in
+            entry.expires <= now || items.contains { $0.supersedesResetReminder(entry.item) }
+        }
+        var known = Set(pending.map(\.item.id))
+        for item in items where known.insert(item.id).inserted {
+            let created = item.created_at_ms.map { Date(timeIntervalSince1970: Double($0) / 1000) } ?? now
+            let expires = min(created, now).addingTimeInterval(120)
+            if expires > now { pending.append(Entry(item: item, expires: expires)) }
+        }
+        let keep = Set(TRPendingNotification.currentNotices(pending.map(\.item)).suffix(12).map(\.id))
+        pending.removeAll { !keep.contains($0.item.id) }
+    }
+
+    mutating func beginDelivery(now: Date = Date()) -> [TRPendingNotification] {
+        guard inFlight.isEmpty else { return [] }
+        pending.removeAll { $0.expires <= now || $0.attempts >= 12 }
+        for i in pending.indices {
+            pending[i].attempts += 1
+            inFlight.insert(pending[i].item.id)
+        }
+        return pending.map(\.item)
+    }
+
+    mutating func finishDelivery(handled: Bool) {
+        let sent = inFlight
+        if handled { pending.removeAll { sent.contains($0.item.id) } }
+        inFlight.removeAll()
+    }
 }
 
 // The queue is polled every few seconds. Focus may change several times
@@ -3216,13 +3410,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var notificationTimer, billingSyncTimer, apiCreditSyncTimer: Timer?, notificationInterval: TimeInterval = 0
     private var workspaceObservers: [NSObjectProtocol] = []
     private var isDrainingNotifications = false, isSystemAsleep = false, isScreenAsleep = false, isSessionLocked = false
-    private var deferredNotifications: [TRPendingNotification] = []
+    private var deferredNotifications = WebNotificationQueue()
     private var viewing = ViewedSessionHistory()
     private var activeSyncs: [String: BillingSyncController] = [:], lastSilentSync: [String: Date] = [:]
     private var silentSyncQueue: [SilentSyncJob] = [], activeSilentSyncKey: String?
     private var suppressReopenUntil = Date.distantPast, pendingActions = WebActionQueue()
     private var pendingReopenWorkItem: DispatchWorkItem?, pendingFocusWorkItems: [DispatchWorkItem] = [], sleepAssertion: NSObjectProtocol?
-    private lazy var cachedBundleVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    // Backend health reports the full Cargo version, including any prerelease suffix.
+    private lazy var cachedBundleVersion = (Bundle.main.object(forInfoDictionaryKey: "NocapVersion") as? String)
+        ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
     private static let apiCreditPairedKey = "nocap.apiCreditWebSyncPairedAccounts", pageZoomKey = "nocap.pageZoom", windowAutosave = "nocap.main"
 
     private var canUseUserNotifications: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
@@ -3234,12 +3430,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
     private var isSuspended: Bool { isSystemAsleep || isScreenAsleep || isSessionLocked }
 
+#if NOCAP_KOASR
+    private var speechWarmth = KoASRDecoder.Warmth()
+    private var speechRevision: UInt64 = 0
+    private var speechMemorySource: DispatchSourceMemoryPressure?
+
+    private func observeSpeechMemoryPressure() {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self, let event = self.speechMemorySource?.data else { return }
+            self.refreshSpeechWarmth(memoryPressure: !event.intersection([.warning, .critical]).isEmpty)
+        }
+        speechMemorySource = source
+        source.activate()
+    }
+
+    // A menu-bar launch or opening the popover alone must not load the model.
+    // Only prepare the decoder. Audio input stays behind the explicit Start action.
+    private func refreshSpeechWarmth(opening: Bool = false, memoryPressure: Bool? = nil) {
+        let visible = opening || (!NSApp.isHidden && mainWindow?.isVisible == true && mainWindow?.isMiniaturized == false)
+        let next = KoASRDecoder.Warmth(koreanWindow: visible && !isSuspended && prefersKorean,
+                                      memoryPressure: memoryPressure ?? speechWarmth.memoryPressure)
+        guard next != speechWarmth else { return }
+        speechWarmth = next
+        speechRevision += 1
+        let revision = speechRevision
+        Task(priority: .utility) { await KoASRDecoder.shared.updateWarmth(next, revision: revision) }
+    }
+
+    func applicationDidHide(_ n: Notification) { refreshSpeechWarmth() }
+    func applicationDidUnhide(_ n: Notification) { refreshSpeechWarmth() }
+#endif
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let background = CommandLine.arguments.contains("--background"), others = otherInstances()
         guard Self.acceptLaunch(background: background, others: others, terminate: { $0.terminate() }) else {
             NSApp.terminate(nil); return
         }
         setupMainMenu(); setupNativeNotifications(); setupStatusBar(); observeWorkspaceLifecycle()
+#if NOCAP_KOASR
+        observeSpeechMemoryPressure()
+#endif
         store.onStatusChange = { [weak self] in self?.updateStatusBar() }
         store.onConnectionLost = { [weak self] in
             guard let self else { return }
@@ -3331,6 +3562,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     private func refreshAdaptivePolling(immediateIfStale: Bool = false) {
+#if NOCAP_KOASR
+        refreshSpeechWarmth()
+#endif
         viewing.record(viewedSessions)
         store.setPollingCadence(desiredPollCadence(), immediateIfStale: immediateIfStale)
         let target = resolvedNotificationDrainInterval(isSystemAsleep: isSystemAsleep, isScreenAsleep: isScreenAsleep,
@@ -3497,26 +3731,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 guard let self else { return }
                 self.isDrainingNotifications = false
                 if !items.isEmpty { self.deliverNotifications(TRPendingNotification.currentNotices(items)) }
-                if !self.isSuspended && !self.deferredNotifications.isEmpty {
-                    self.forwardLiveNotificationsToWebView(self.deferredNotifications)
-                    self.deferredNotifications.removeAll()
-                }
+                self.forwardLiveNotificationsToWebView()
             }
         }.resume()
     }
 
     static func notificationBatch(_ items: [TRPendingNotification], privacyMode: Bool, accounts: [TRAccount]? = nil)
-        -> (requests: [UNNotificationRequest], live: [[String: String]]) {
-        var requests: [UNNotificationRequest] = [], live: [[String: String]] = []
+        -> (requests: [UNNotificationRequest], live: [TRLiveNotification]) {
+        var requests: [UNNotificationRequest] = [], live: [TRLiveNotification] = []
         let latestOpenSessions = items.last(where: { $0.action == "open_sessions" })?.id
         for item in items {
             let (title, body) = item.displayText(privacyMode: privacyMode, accounts: accounts)
             let action = item.isAutomaticSwitch ? "open_account_switching" : item.action
             // The page strips the account line again in privacy mode.
             let liveBody = privacyMode && item.isAutomaticSwitch ? "\n" + body : body
-            var entry = ["id": item.id, "title": title, "body": liveBody, "action": action]
-            if let time = item.created_at_ms, !item.completionKeys.isEmpty { entry["created_at_ms"] = String(time) }
-            live.append(entry)
+            let target = action == "open_session_chat" ? item.session_target.flatMap {
+                TRWebSessionTarget(provider: $0.provider, sessionID: $0.session_id, resumeID: $0.resume_id)
+            } : nil
+            live.append(TRLiveNotification(id: item.id, title: title, body: liveBody, action: action,
+                created_at_ms: item.completionKeys.isEmpty ? nil : item.created_at_ms.map(String.init), session_target: target))
             guard item.action != "open_sessions" || item.id == latestOpenSessions else { continue }
 
             let c = UNMutableNotificationContent()
@@ -3548,7 +3781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         return webDelegate.visibleSessionKeys
     }
 
-    private func notificationBatch(_ items: [TRPendingNotification]) -> (requests: [UNNotificationRequest], live: [[String: String]]) {
+    private func notificationBatch(_ items: [TRPendingNotification]) -> (requests: [UNNotificationRequest], live: [TRLiveNotification]) {
         Self.notificationBatch(items, privacyMode: UserDefaults.standard.object(forKey: "nocap-privacy") as? Bool ?? true, accounts: store.dashboard?.accounts)
     }
 
@@ -3568,19 +3801,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             center.getDeliveredNotifications { center.removeDeliveredNotifications(withIdentifiers: $0.map(\.request).filter(obsolete).map(\.identifier)) }
         }
         for request in batch.requests { center.add(request, withCompletionHandler: nil) }
-        deferredNotifications.removeAll { reminder in items.contains { $0.supersedesResetReminder(reminder) } }
-        deferredNotifications = TRPendingNotification.currentNotices(deferredNotifications + items)
-        if isSuspended && deferredNotifications.count > 12 { deferredNotifications.removeFirst(deferredNotifications.count - 12) }
+        deferredNotifications.append(items)
         if items.contains(where: \.isAutomaticSwitch) { store.refreshAfterStudioChange() }
         else { store.refresh(forceBackend: false) }
         if items.contains(where: \.isBotAction) { store.fetchBotActivity() }
     }
 
-    private func forwardLiveNotificationsToWebView(_ items: [TRPendingNotification]) {
-        let batch = notificationBatch(items)
-        if let webView, let url = webView.url, NocapEndpoint.isLocalURL(url),
-           let data = try? JSONEncoder().encode(batch.live), let json = String(data: data, encoding: .utf8) {
-            webView.evaluateJavaScript("window.__nocapOnLiveNotifications && window.__nocapOnLiveNotifications(\(json))", completionHandler: nil)
+    static func liveNotificationScript(_ live: [TRLiveNotification]) -> String? {
+        guard let data = try? JSONEncoder().encode(live), let json = String(data: data, encoding: .utf8) else { return nil }
+        return "typeof window.__nocapOnLiveNotifications === 'function' ? (window.__nocapOnLiveNotifications(\(json)), true) : false"
+    }
+
+    private func forwardLiveNotificationsToWebView() {
+        guard !isSuspended, let webView, !webView.isLoading,
+              let url = webView.url, NocapEndpoint.isLocalURL(url) else { return }
+        let items = deferredNotifications.beginDelivery()
+        guard !items.isEmpty else { return }
+        guard let script = Self.liveNotificationScript(notificationBatch(items).live) else {
+            deferredNotifications.finishDelivery(handled: false)
+            return
+        }
+        webView.evaluateJavaScript(script) { [weak self] result, _ in
+            self?.deferredNotifications.finishDelivery(handled: (result as? Bool) == true)
         }
     }
 
@@ -3619,12 +3861,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             else if let tid = Self.threadID(fromAction: action) { self.enqueueWebAction(.openThread(tid)); done() }
             else if let botAction = Self.botWebAction(fromAction: action) { self.enqueueWebAction(botAction); done() }
             else if aid == "OPEN_BOTS" { self.enqueueWebAction(.bots(tab: "bots", id: nil)); done() }
-            else if action == "open_sessions" || aid == "OPEN_IN_NOCAP" { self.enqueueWebAction(.sessions); done() }
+            else if aid == "OPEN_IN_NOCAP" { self.enqueueWebAction(Self.sessionWebAction(info)); done() }
+            else if action == "open_sessions" { self.enqueueWebAction(.sessions); done() }
             else { self.openDashboardWindow(); done() }
         }
     }
 
     private static let tidChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:")
+    static func sessionWebAction(_ info: [AnyHashable: Any]) -> PendingWebAction {
+        guard info["action"] as? String == "open_session_chat", let provider = info["provider"] as? String,
+              let sessionID = info["session_id"] as? String,
+              let target = TRWebSessionTarget(provider: provider, sessionID: sessionID, resumeID: info["resume_id"] as? String)
+        else { return .sessions }
+        return .openSession(target)
+    }
     private static let botIdChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
     private static func sanitizedBotTargetID(_ raw: Substring?) -> String? {
         guard let raw else { return nil }
@@ -3782,6 +4032,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func applicationWillTerminate(_ n: Notification) {
+#if NOCAP_KOASR
+        speechMemorySource?.cancel()
+        speechMemorySource = nil
+#endif
         // The server owns agent processes and phone connections. Closing the UI detaches only.
         backendStateLock.lock(); isTerminating = true; backendProcess = nil; backendStateLock.unlock()
         pathMonitor.cancel()
@@ -3936,6 +4190,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     private func openDashboardWindow() {
         suppressReopenUntil = .distantPast; pendingReopenWorkItem?.cancel(); pendingReopenWorkItem = nil
+#if NOCAP_KOASR
+        refreshSpeechWarmth(opening: true)
+#endif
         if let win = mainWindow {
             win.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
             if let wv = webView, wv.url.map(NocapEndpoint.isLocalURL) != true, !wv.isLoading { webDelegate.loadDashboard(in: wv) }
@@ -3953,13 +4210,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             guard let self else { done(.down); return }
             self.backendQueue.async { let h = self.probeBackendHealth(); DispatchQueue.main.async { done(h) } }
         }
-        webDelegate.onDashboardFinished = { [weak self] in self?.runWebHook() }
+        webDelegate.onDashboardFinished = { [weak self] in
+            self?.runWebHook()
+            self?.forwardLiveNotificationsToWebView()
+        }
         webDelegate.onViewedSessionsChanged = { [weak self] in
             guard let self else { return }
             self.viewing.record(self.viewedSessions)
         }
         webDelegate.onSyncRequested = { [weak self] in self?.store.refresh(forceBackend: false); self?.store.refreshKeepAwakeSignals(); self?.drainPendingNotifications() }
         webDelegate.onLanguageChanged = { [weak self] in
+#if NOCAP_KOASR
+            self?.refreshSpeechWarmth()
+#endif
             self?.setupMainMenu()
             self?.updateNotificationCategories()
             self?.updateStatusBar()
@@ -4087,7 +4350,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         if status.ui_ok == false { return .stale(pid: status.pid) }
         let root = syncGet(NocapEndpoint.base, timeout: timeout)
-        return (root.status == 200 && (root.data?.count ?? 0) > 50) ? .ready : .stale(pid: status.pid)
+        guard root.status == 200, (root.data?.count ?? 0) > 50 else { return .stale(pid: status.pid) }
+        if let binary = Bundle.main.resourceURL?.appendingPathComponent("nocap-server") {
+            status.rememberBundledServer(at: binary)
+        }
+        return .ready
     }
 
     private func replacedBundledServer(_ pid: pid_t) -> Bool {
@@ -4099,9 +4366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private func ownsBundledServer(_ pid: pid_t) -> Bool {
         guard pid > 1, let res = Bundle.main.resourceURL else { return false }
         if replacedBundledServer(pid) { return true }
-        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
-        return URL(fileURLWithPath: String(cString: path)).resolvingSymlinksInPath().path == res.appendingPathComponent("nocap-server").resolvingSymlinksInPath().path
+        return DesktopServerIdentity.matchesExecutable(pid: pid, binary: res.appendingPathComponent("nocap-server"))
     }
 
     private func stopIdleServerLocked(expected pid: pid_t, handoff: Bool = false) -> Bool {
@@ -4187,21 +4452,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
         for _ in 0..<30 where !shouldAbortBackendWork() {
             if !proc.isRunning { return }
-            if probeBackendHealth(timeout: 0.2) == .ready {
-                let elected = syncGet(NocapEndpoint.api("health"), timeout: 0.5)
-                if elected.status == 200, let server = elected.data.flatMap(NocapHealth.verified),
-                   server.pid == proc.processIdentifier, server.desktop_server == true, proc.isRunning,
-                   let identity = DesktopServerIdentity(pid: server.pid, binary: bin) {
-                    UserDefaults.standard.set(identity.record, forKey: DesktopServerIdentity.key)
-                }
-                return
-            }
+            if probeBackendHealth(timeout: 0.2) == .ready { return }
             Thread.sleep(forTimeInterval: 0.1)
         }
     }
 }
 
 #if NOCAP_SHELL_TESTS || NOCAP_TEST
+import JavaScriptCore
+
+private func testLiveDelivery(_ notice: TRPendingNotification, next: TRPendingNotification) {
+    let now = Date(timeIntervalSince1970: 1)
+    var queue = WebNotificationQueue()
+    let js = JSContext()!
+    js.evaluateScript("var window = {}; var received = []")
+    queue.append([notice], now: now)
+    let first = queue.beginDelivery(now: now)
+    let missing = AppDelegate.liveNotificationScript(AppDelegate.notificationBatch(first, privacyMode: false).live)!
+    precondition(js.evaluateScript(missing)?.toBool() == false)
+    precondition(queue.beginDelivery(now: now).isEmpty)
+    queue.finishDelivery(handled: false)
+
+    js.evaluateScript("window.__nocapOnLiveNotifications = items => received.push(...items)")
+    let retry = queue.beginDelivery(now: now)
+    let script = AppDelegate.liveNotificationScript(AppDelegate.notificationBatch(retry, privacyMode: true).live)!
+    precondition(!script.contains("Private Project") && !script.contains("secret-link"))
+    precondition(js.evaluateScript(script)?.toBool() == true)
+    precondition(js.evaluateScript("received.length === 1 && received[0].id === '8' && received[0].session_target.session_id === 'fixture' && received[0].session_target.resume_id === 'native'")?.toBool() == true)
+    queue.append([next], now: now)
+    queue.finishDelivery(handled: true)
+    precondition(queue.beginDelivery(now: now).map(\.id) == [next.id])
+    queue.finishDelivery(handled: true)
+    precondition(queue.beginDelivery(now: now).isEmpty)
+
+    queue.append([notice], now: now)
+    precondition(queue.beginDelivery(now: now.addingTimeInterval(121)).isEmpty)
+    queue.append([notice], now: now)
+    for _ in 0..<12 {
+        precondition(queue.beginDelivery(now: now).count == 1)
+        queue.finishDelivery(handled: false)
+    }
+    precondition(queue.beginDelivery(now: now).isEmpty)
+}
+
 private func testMixer() throws {
     let decoder = JSONDecoder()
     let store = RadarStore()
@@ -4742,7 +5035,7 @@ private func testNativeShell() throws {
     let botBatch = AppDelegate.notificationBatch(botNotices, privacyMode: true)
     precondition(botBatch.requests.map(\.content.threadIdentifier) == ["nocap.bots", "nocap.bots", "nocap.bots"])
     precondition(botBatch.requests.allSatisfy { $0.content.categoryIdentifier == "NOCAP_BOTS" })
-    precondition(botBatch.requests[0].content.title == "Needs You" && !botBatch.live[0]["body"]!.contains("Worktree"))
+    precondition(botBatch.requests[0].content.title == "Needs You" && !botBatch.live[0].body.contains("Worktree"))
     precondition(AppDelegate.notificationBatch(botNotices, privacyMode: false).requests[0].content.title == "Needs You · dev@example.org")
 
     // Privacy mode hides what the popover hides: opening prompts, commands, projects, account names and home folders.
@@ -4766,7 +5059,7 @@ private func testNativeShell() throws {
     viewing.record(["live:a", "claude:s"], at: 10)
     let foregroundBatch = AppDelegate.notificationBatch(mixedNotices.filter(viewing.shouldDeliver), privacyMode: true)
     precondition(foregroundBatch.requests.map(\.identifier) == ["waiting", "other"])
-    precondition(foregroundBatch.live.compactMap { $0["id"] } == ["waiting", "other"])
+    precondition(foregroundBatch.live.map(\.id) == ["waiting", "other"])
     precondition(AppDelegate.notificationBatch(mixedNotices, privacyMode: false).requests.count == 4)
     viewing.record(["codex:s"], at: 12)
     precondition(mixedNotices.filter(viewing.shouldDeliver).count == 4)
@@ -4784,7 +5077,7 @@ private func testNativeShell() throws {
     let delayedBatch = AppDelegate.notificationBatch(delayed.filter(viewing.shouldDeliver), privacyMode: true)
     precondition(delayedBatch.requests.map(\.identifier) == ["away"])
     precondition(delayedBatch.requests[0].content.userInfo["completionKeys"] == nil)
-    precondition(delayedBatch.live.first?["created_at_ms"] == "35")
+    precondition(delayedBatch.live.first?.created_at_ms == "35")
     viewing.record([], at: 50)
     precondition(delayed.filter(viewing.shouldDeliver).map(\.id) == ["away"])
     let atlas = try ["Atlas", "Client Atlas", "Codex"].map { label in
@@ -4805,27 +5098,27 @@ private func testNativeShell() throws {
     precondition(switches[1].switchProvider == "codex")
     precondition(current.map(\.id) == ["s", "a", "l"] && current.allSatisfy { $0.threadIdentifier == "nocap.system" })
     let hidden = AppDelegate.notificationBatch(current, privacyMode: true, accounts: []).live
-    precondition(hidden[0]["body"] == "Click to open." && hidden[1]["title"] == switches[1].title && hidden[1]["body"] == "\nClick to open.")
-    precondition(hidden[2]["action"] == "open_account_switching" && hidden[2]["title"] == "Automatic account switching")
+    precondition(hidden[0].body == "Click to open." && hidden[1].title == switches[1].title && hidden[1].body == "\nClick to open.")
+    precondition(hidden[2].action == "open_account_switching" && hidden[2].title == "Automatic account switching")
     for note in ["Restart the Codex app and open terminals to use the new account.", "Codex가 백그라운드에서 다시 시작하고 있어요."] {
         let body = switches[1].body + "\n" + note
         let notice = TRPendingNotification(id: "private", title: switches[1].title, body: body,
                                            action: "open_account_switching", created_at_ms: nil, session_target: nil, reset: nil)
         let batch = AppDelegate.notificationBatch([notice], privacyMode: true)
-        precondition(batch.requests[0].content.body == note && batch.live[0]["body"] == "\n" + note)
-        precondition(AppDelegate.notificationBatch([notice], privacyMode: false).live[0]["body"] == body)
+        precondition(batch.requests[0].content.body == note && batch.live[0].body == "\n" + note)
+        precondition(AppDelegate.notificationBatch([notice], privacyMode: false).live[0].body == body)
     }
     precondition(PendingWebAction.settings("autoFailover", checkUpdate: false).script.contains("autoFailover"))
     let early = AppDelegate.notificationBatch(privateNotices, privacyMode: true)
     precondition(!early.requests.contains { ($0.content.title + $0.content.body).contains("Atlas") })
-    precondition(!early.live.contains { ($0["title"]! + $0["body"]!).contains("Atlas") })
+    precondition(!early.live.contains { ($0.title + $0.body).contains("Atlas") })
     precondition(early.requests[2].content.categoryIdentifier == "NOCAP_FAILOVER")
     for label in ["Atlas @ Work", "Atlas (alice@example.org)"] {
         precondition(maskedAccountText([(label, "codex")], "Reset · \(label)") == "Reset · C Account")
     }
     let visible = AppDelegate.notificationBatch(privateNotices, privacyMode: false, accounts: atlas).live
-    for (item, notice) in zip(visible, privateNotices) where notice.id != "p3" { precondition(item["body"] == notice.body) }
-    precondition(visible[2]["body"] == "Click to open.")
+    for (item, notice) in zip(visible, privateNotices) where notice.id != "p3" { precondition(item.body == notice.body) }
+    precondition(visible[2].body == "Click to open.")
     precondition(nativeDisplayText("Update target is not writable: /Users/alex/Private Project/nocap.app", maskEmails: true) == "Update target is not writable: ~/•••")
 
     let resetBatch = try JSONDecoder().decode([TRPendingNotification].self, from: Data(#"""
@@ -4848,7 +5141,10 @@ private func testNativeShell() throws {
         {"id":"5","title":"Sessions","body":"","action":"open_sessions"},
         {"id":"6","title":"Sessions","body":"","action":"open_sessions"},
         {"id":"7","title":"Thread","body":"","action":"open_thread:abc"},
-        {"id":"8","title":"Chat","body":"","action":"open_session_chat","session_target":{"provider":"codex","session_id":"fixture"}}
+        {"id":"8","title":"✅ Done · Private Project","body":"Private Project prompt","created_at_ms":68,"action":"open_session_chat","session_target":{
+            "provider":"codex","session_id":"fixture","resume_id":"native","cwd":"/tmp/Private Project","bundle_id":"native.app",
+            "deep_link_url":"codex://secret-link","claude_profile_dir":"/tmp/profile"
+        }}
     ]
     """#.utf8))
     let batch = AppDelegate.notificationBatch(notices, privacyMode: true, accounts: [])
@@ -4857,9 +5153,22 @@ private func testNativeShell() throws {
     precondition(batch.requests[0].trigger == nil && batch.requests[4].identifier == "6")
     precondition((batch.requests[1].trigger as? UNTimeIntervalNotificationTrigger)?.timeInterval == 0.8)
     precondition((batch.requests[2].trigger as? UNTimeIntervalNotificationTrigger)?.timeInterval == 1.6)
-    precondition(batch.live.count == notices.count && batch.live.last?.count == 4)
-    precondition(batch.live[0] == ["id": "1", "title": "리셋권 · a***@example.org", "body": "Reset b***@example.org", "action": "open_dashboard"])
-    precondition(batch.requests[0].content.title == batch.live[0]["title"] && batch.requests[0].content.body == batch.live[0]["body"])
+    let payload = try JSONEncoder().encode(batch.live)
+    let liveEntries = try JSONSerialization.jsonObject(with: payload) as! [[String: Any]]
+    precondition(liveEntries.count == notices.count)
+    precondition(liveEntries[0] as? [String: String] == ["id": "1", "title": "리셋권 · a***@example.org", "body": "Reset b***@example.org", "action": "open_dashboard"])
+    precondition(batch.requests[0].content.title == batch.live[0].title && batch.requests[0].content.body == batch.live[0].body)
+    precondition(liveEntries[6]["action"] as? String == "open_thread:abc" && liveEntries[6]["session_target"] == nil)
+    precondition(liveEntries[7]["session_target"] as? [String: String] == ["provider":"codex", "session_id":"fixture", "resume_id":"native"])
+    precondition(liveEntries[7]["created_at_ms"] as? String == "68")
+    precondition(!String(decoding: payload, as: UTF8.self).contains("Private Project"))
+    let sessionInfo = batch.requests.last!.content.userInfo
+    precondition(sessionInfo["deep_link_url"] as? String == "codex://secret-link")
+    precondition(AppDelegate.sessionWebAction(sessionInfo).script.contains(#"__nocapOpenSession("codex", "fixture", "native")"#))
+    precondition(AppDelegate.sessionWebAction(["action":"open_session_chat", "provider":"claude", "session_id":"chat"]).script.contains(#"__nocapOpenSession("claude", "chat", undefined)"#))
+    precondition(AppDelegate.sessionWebAction(["action":"open_session_chat", "provider":"other", "session_id":"chat"]) == .sessions)
+    precondition(AppDelegate.sessionWebAction(["action":"open_session_chat", "provider":"codex", "session_id":"/tmp/secret"]) == .sessions)
+    testLiveDelivery(notices[7], next: notices[6])
 
     let fm = FileManager.default, dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try fm.createDirectory(at: dir, withIntermediateDirectories: false); defer { try? fm.removeItem(at: dir) }
@@ -4983,6 +5292,24 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--test-serve
     exit(0)
 }
 private func testDetachedBackend() throws {
+    let suite = "nocap.shell.adoption.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let key = DesktopServerIdentity.key
+    let binary = URL(fileURLWithPath: CommandLine.arguments[0])
+    let current = DesktopServerIdentity(pid: getpid(), binary: binary)!
+    let attached = NocapHealth(app: "nocap", ok: true, pid: getpid(), version: nil, ui_ok: true, active_work: false, desktop_server: false)
+    attached.rememberBundledServer(at: binary, defaults: defaults)
+    let reconnected = NocapHealth(app: "nocap", ok: true, pid: getpid(), version: nil, ui_ok: true, active_work: true, desktop_server: true)
+    reconnected.rememberBundledServer(at: URL(fileURLWithPath: "/bin/sh"), defaults: defaults)
+    precondition(defaults.dictionary(forKey: key) == nil)
+    reconnected.rememberBundledServer(at: binary, defaults: defaults)
+    precondition(defaults.dictionary(forKey: key) as? [String: String] == current.record)
+    precondition(!reconnected.mayStop(expected: getpid(), updating: false, owned: true))
+    defaults.set(["process": current.process, "file": "before-swap"], forKey: key)
+    reconnected.rememberBundledServer(at: binary, defaults: defaults)
+    precondition(current.hasReplacedBinary(defaults.dictionary(forKey: key)))
+
     let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: marker) }
     try Data("old".utf8).write(to: marker)

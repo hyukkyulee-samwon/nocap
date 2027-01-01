@@ -209,6 +209,8 @@ wire! {
         #[serde(default, skip_serializing_if = "Option::is_none")] pub checkout_root: Option<String>,
         pub settings: ProviderSettings, #[serde(default)] pub pending_approval_count: usize,
         pub epoch: String, pub last_seq: u64, pub last_completed_seq: Option<u64>, pub updated_at: String,
+        /// Identifies which successful completion advanced the sequence, including after missed events.
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub last_completed_turn_id: Option<String>,
         pub model: Option<String>, pub last_error: Option<String>, #[serde(default)] pub remote_shared: bool,
         pub api_credit_route: Option<ApiCreditRouteInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")] pub parent_thread_id: Option<String>,
@@ -544,6 +546,8 @@ wire! {
         pub stream_id: String, pub seq: u64, pub id: String, pub created_at_ms: i64,
         pub category: MobileAlertCategory, pub provider: Option<Provider>,
         pub title: String, pub body: String, pub target: MobileAlertTarget,
+        /// Optional desktop archive identity. Older phones continue to handle this as an inbox alert.
+        #[serde(default, skip_serializing_if = "Option::is_none")] pub session_id: Option<String>,
         /// Thread sequence of ApprovalOpened, independent of the alert stream sequence.
         pub approval_opened_seq: Option<u64>,
     }
@@ -1079,6 +1083,7 @@ impl OrderedThreadState {
                 };
                 if terminal == "completed" {
                     thread.last_completed_seq = Some(seq);
+                    thread.last_completed_turn_id = Some(turn_id);
                     if thread.settings.api_credit_account_id().is_none() {
                         thread.native_synced_at = Some(timestamp);
                         thread.native_synced_message_count = None;
@@ -1215,7 +1220,7 @@ mod tests {
                 thread_id: thread_id.into(), native_resume_id: None, provider: Provider::Codex,
                 title: "Test".into(), cwd: Some("/tmp".into()), status: ThreadRunStatus::Idle,
                 active_turn_id: None, settings: ProviderSettings::default_for(Provider::Codex),
-                pending_approval_count: 0, epoch: epoch.into(), last_seq: 0, last_completed_seq: None,
+                pending_approval_count: 0, epoch: epoch.into(), last_seq: 0, last_completed_seq: None, last_completed_turn_id: None,
                 updated_at: "2026-12-05T00:00:00Z".into(), model: None, last_error: None,
                 remote_shared: false, api_credit_route: None, parent_thread_id: None,
                 interrupted_reason: None, native_synced_at: None, native_synced_message_count: None,
@@ -1402,6 +1407,24 @@ mod tests {
 
     fn complete(state: &mut OrderedThreadState, turn: &str, status: &str) {
         apply_next(state, HarnessEventPayload::TurnCompleted { turn_id: turn.into(), status: status.into(), error: None });
+    }
+
+    #[test]
+    fn only_a_successful_current_turn_advances_the_completion_identity() {
+        let mut state = OrderedThreadState::from_snapshot(empty_snapshot("t", "epoch"));
+        start(&mut state, "a");
+        complete(&mut state, "a", "completed");
+        let seq = state.snapshot.thread.last_completed_seq;
+        assert_eq!(state.snapshot.thread.last_completed_turn_id.as_deref(), Some("a"));
+        start(&mut state, "b");
+        complete(&mut state, "b", "interrupted");
+        start(&mut state, "c");
+        complete(&mut state, "late", "completed");
+        assert_eq!(state.snapshot.thread.last_completed_seq, seq);
+        assert_eq!(state.snapshot.thread.last_completed_turn_id.as_deref(), Some("a"));
+        complete(&mut state, "c", "completed");
+        assert!(state.snapshot.thread.last_completed_seq > seq);
+        assert_eq!(state.snapshot.thread.last_completed_turn_id.as_deref(), Some("c"));
     }
 
     fn open_approval(state: &mut OrderedThreadState, id: &str, turn: Option<&str>) {

@@ -104,7 +104,7 @@ fun PairingScreen(session: SessionUi, connectionStatus: String, studio: NocapVie
             .padding(horizontal = 20.dp, vertical = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 HardwareLed(tokens.signalOrange)
-                InstrumentLabel("nocap  /  Mac link")
+                InstrumentLabel(if (betaBuild) "nocap  /  ${tr("베타", "Beta")}  /  Mac link" else "nocap  /  Mac link")
             }
             Text(stringResource(R.string.pairing_title), style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.SemiBold, color = tokens.ink)

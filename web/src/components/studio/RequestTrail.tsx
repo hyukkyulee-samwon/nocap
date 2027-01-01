@@ -21,7 +21,7 @@ export default function RequestTrail({ thread, items, ko, refresh, forget, priva
     text: '', status: 'uncertain' as const, receiptId: pending.id, seen: new Set<string>(), turn: undefined,
   } : undefined, [pending]);
   const issue = missing.find(d => deliveryStatus(d) !== 'accepted')
-    ?? restored ?? missing.find(d => d.status === 'uncertain');
+    ?? restored ?? log.find(d => d.status === 'uncertain' && d.receiptId && deliveryStatus(d) === 'accepted' && pendingFor(thread.thread_id).some(p => p.id === d.receiptId));
   const status = issue && deliveryStatus(issue);
   const [lookup, setLookup] = useState(0);
   useEffect(() => {
@@ -31,7 +31,7 @@ export default function RequestTrail({ thread, items, ko, refresh, forget, priva
     api.turnReceipt(thread.thread_id, id).then(r => {
       if (!live) return;
       if (r.status === 'accepted' || r.status === 'rejected') {
-        confirmDelivery(thread, id, r.status);
+        confirmDelivery(thread, id, r.status, r.turn_id);
       } else {
         setResult({ entry: issue, message: ko ? '접수 여부가 불분명해 재전송을 보류했습니다.' : 'Delivery unconfirmed. Resend paused.' });
       }
@@ -40,9 +40,13 @@ export default function RequestTrail({ thread, items, ko, refresh, forget, priva
     });
     return () => { live = false; };
   }, [thread.thread_id, issue, status, lookup, ko]);
+  const showOriginal = issue?.text && !missing.includes(issue) && !recorded.some(m =>
+    (!issue.turn || m.turn_id === issue.turn) && !issue.seen.has(m.id) && m.text.trim() === issue.text.trim());
   const latest = issue ?? missing.at(-1) ?? recorded.at(-1);
   const count = recorded.length + missing.length;
-  if (!latest || (!issue && !missing.length && count <= 1 && !thread.parent_thread_id)) return null;
+  // A single instruction is already at hand while work starts. Keep it
+  // reachable above the composer once the answer has pushed it off screen.
+  if (!latest || (thread.status !== 'idle' && !issue && !missing.length && count <= 1 && !thread.parent_thread_id)) return null;
   const target = privacy ? '' : (thread.parent_thread_id ? (ko ? '분기 · ' : 'Fork · ') : '') + thread.title;
   const label = (status: typeof log[number]['status']) => status === 'accepted' ? (ko ? '전송됨' : 'Sent') : attentionLabel(status, ko);
   const check = async () => {
@@ -76,7 +80,8 @@ export default function RequestTrail({ thread, items, ko, refresh, forget, priva
             : label(status)}
         </span>
           : <><span className="shrink-0 font-medium text-[var(--ink-secondary)]">{ko ? '보낸 지시' : 'Instructions'} {count}</span>
-            <span className="max-w-[32%] truncate" title={target}>{target}</span><span className="truncate">{latest.text}</span></>}
+            {!open && thread.parent_thread_id && <span className="max-w-[32%] truncate" title={target}>{target}</span>}
+            {!open && <span className="min-w-0 truncate text-[var(--ink-secondary)]">{latest.text}</span>}</>}
         {issue?.text && <span className={link}>{ko ? '원문 보기' : 'Original'}</span>}
       </button>
       {status === 'uncertain' && <button type="button" className={link} disabled={checking} onClick={check}>{ko ? '기록 다시 확인' : 'Check history'}</button>}
@@ -91,6 +96,7 @@ export default function RequestTrail({ thread, items, ko, refresh, forget, priva
     </div>
     {!privacy && open && <div className="max-h-[min(22vh,12rem)] overflow-y-auto overscroll-contain rounded-lg bg-[var(--well)] px-3 py-2">
       <strong className="block truncate">{thread.provider} · {target}</strong>
+      {showOriginal && <div className="mt-1 whitespace-pre-wrap break-words text-[var(--ink)] [overflow-wrap:anywhere]">{issue.text}</div>}
       {[...recorded.map(m => ({ text: m.text, status: ko ? '기록됨' : 'Recorded' })),
         ...missing.map(d => ({ text: d.text, status: label(deliveryStatus(d)) }))].map((item, i) =>
         <div className="mt-1 flex items-baseline gap-2" key={i}><span className="shrink-0">{item.status}</span><span className="whitespace-pre-wrap break-words text-[var(--ink)] [overflow-wrap:anywhere]">{item.text}</span></div>)}

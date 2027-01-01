@@ -41,8 +41,24 @@ private const val MAX_TRANSIENT_RETRIES = 2
 /** One dictation never stays open longer than this; what was heard goes to the draft for review. */
 private const val MAX_DICTATION_MS = 180_000L
 
-/** The language dictation listens for. [Auto] follows the app's locale. */
-internal enum class VoiceLanguage(val tag: String?) { Auto(null), Korean("ko-KR"), English("en-US") }
+/** Installing the optional Korean/English model opts Auto into local dictation. */
+internal enum class VoiceLanguage(val tag: String?) {
+    Auto(null), Korean("ko-KR"), English("en-US");
+
+    fun useLocal(modelInstalled: Boolean) = modelInstalled && this != English
+}
+
+/** A local stop must drain its pending audio. Explicit Done overrides a pending language change. */
+internal enum class LocalVoiceEnd {
+    Review, ChangeLanguage, Done;
+
+    fun resolve(needsReview: Boolean, overTime: Boolean, silent: Boolean) = when {
+        needsReview || overTime -> Review
+        // The user may switch to English before speaking. A silent Done cannot confirm earlier segments.
+        silent && this == Done -> Review
+        else -> this
+    }
+}
 
 /** A late partial may buy one extension, but an early one must leave the original grace period intact. */
 internal class VoiceStopDeadline(nowMs: Long, hasPartial: Boolean) {
@@ -86,21 +102,30 @@ internal class VoiceController(
     var language: VoiceLanguage
         get() = languageState
         set(value) {
-            if (value == languageState) return
+            if (value == languageState || disposed || finishing != null || localEnd == LocalVoiceEnd.Done) return
             val prevTag = resolvedLanguageTag(languageState)
             val nextTag = resolvedLanguageTag(value)
             languageState = value
             prefs.edit().putString(VOICE_LANGUAGE_KEY, value.name).apply()
+            val nextLocal = shouldUseLocal()
+            if (foreground) warmForLanguage(nextLocal)
             val session = request ?: return
+            localRecording?.let { recording ->
+                // Auto and Korean share the same model. Drain before handing the mic to Android.
+                if (!nextLocal && localEnd != LocalVoiceEnd.ChangeLanguage) {
+                    localEnd = LocalVoiceEnd.ChangeLanguage
+                    recording.stop()
+                }
+                return
+            }
             // Only the in-app recognizer can be restarted; the permission dialog and the external one run their course.
-            if (disposed || finishing != null || (recognizer == null && restartPending == null)) return
-            // Auto on a Korean phone is already ko-KR: restarting would only cut the sentence for nothing.
-            if (prevTag.equals(nextTag, ignoreCase = true)) return
+            if (recognizer == null && restartPending == null) return
+            if (!nextLocal && prevTag.equals(nextTag, ignoreCase = true)) return
             keepSegment(session, session.currentPartial)
             scheduleRestart(session)
         }
 
-    /** The BCP-47 tag [lang] listens in: [VoiceLanguage.Auto] follows the app's locale. */
+    /** The Android recognizer follows the app's locale for [VoiceLanguage.Auto]. */
     private fun resolvedLanguageTag(lang: VoiceLanguage): String = lang.tag
         ?: (context.resources.configuration.locales[0]?.toLanguageTag() ?: Locale.getDefault().toLanguageTag())
 
@@ -109,12 +134,29 @@ internal class VoiceController(
     }
 
     private var disposed = false
+    private var foreground = false
+    private var localRecording by mutableStateOf<KoAsrRecording?>(null)
+    val usingKoAsr get() = localRecording != null
+    private var localEnd = LocalVoiceEnd.Review
+    private var localLimit: Runnable? = null
+
+    private fun shouldUseLocal() = language.useLocal(KoAsrDecoder.installed(context))
+
+    private fun warmForLanguage(local: Boolean) {
+        if (local) KoAsrDecoder.prewarm(context.applicationContext) else KoAsrDecoder.releaseLater()
+    }
+
+    fun onForeground() {
+        if (disposed) return
+        foreground = true
+        warmForLanguage(shouldUseLocal())
+    }
 
     /**
      * One press of the microphone. The platform recognizer ends its session at the first pause,
      * so a dictation is a chain of sessions whose results are joined here.
      */
-    private class Dictation(val onResult: (String, Boolean) -> Unit, val biasHints: List<String>) {
+    private class Dictation(var onResult: (String, Boolean) -> Unit, val biasHints: List<String>) {
         /** The segments already finalized by earlier recognizer sessions. */
         var accumulatedText = ""
         /** What the running recognizer session has heard so far. */
@@ -191,9 +233,13 @@ internal class VoiceController(
 
     /** Starts the first recognizer session of a dictation, and every one after a pause. */
     private fun beginRecognition(session: Dictation) {
-        val intent = recognitionIntent(session)
         isListening = true
         try {
+            if (shouldUseLocal()) {
+                beginLocal(session)
+                return
+            }
+            val intent = recognitionIntent(session)
             if (SpeechRecognizer.isRecognitionAvailable(recognizerContext)) {
                 val service = SpeechRecognizer.createSpeechRecognizer(recognizerContext)
                 recognizer = service
@@ -210,6 +256,48 @@ internal class VoiceController(
         } catch (_: UnsupportedOperationException) {
             abortPreservingDraft(session, R.string.voice_input_unavailable)
         }
+    }
+
+    private fun beginLocal(session: Dictation) {
+        val generation = ++recognizerGeneration
+        fun current() = request === session && generation == recognizerGeneration && !disposed
+        localEnd = LocalVoiceEnd.Review
+        val recording = KoAsrRecording(
+            context = context.applicationContext,
+            onPartial = { text ->
+                if (current()) {
+                    session.currentPartial = text
+                    partialText = session.transcript()
+                }
+            },
+            onLevel = { level -> if (current()) rmsDb = level },
+            onFinal = { text, needsReview ->
+                if (current()) {
+                    // The local decoder returns the whole current recording, including earlier pauses.
+                    val lostTail = text.isBlank() && session.currentPartial.isNotBlank()
+                    keepSegment(session, text.ifBlank { session.currentPartial })
+                    when (localEnd.resolve(needsReview || lostTail, session.overTime(), text.isBlank())) {
+                        LocalVoiceEnd.ChangeLanguage -> scheduleRestart(session)
+                        LocalVoiceEnd.Done -> finishInput(session.accumulatedText, isFinal = true)
+                        LocalVoiceEnd.Review -> abortPreservingDraft(session,
+                            if (session.accumulatedText.isBlank()) R.string.voice_input_error else R.string.voice_review_required)
+                    }
+                }
+            },
+            onError = {
+                // Don't silently reroute a failed local recording to a network recognizer.
+                if (current()) abortPreservingDraft(session, R.string.voice_input_error)
+            },
+        )
+        localRecording = recording
+        val remaining = MAX_DICTATION_MS - (SystemClock.elapsedRealtime() - session.startedAtMs)
+        localLimit = Runnable {
+            if (current()) {
+                localEnd = LocalVoiceEnd.Review
+                recording.stop()
+            }
+        }.also { main.postDelayed(it, remaining.coerceAtLeast(0L)) }
+        recording.start()
     }
 
     /**
@@ -236,6 +324,11 @@ internal class VoiceController(
 
     private fun releaseRecognizer() {
         recognizerGeneration++
+        localLimit?.let(main::removeCallbacks)
+        localLimit = null
+        localRecording?.cancel()
+        localRecording = null
+        localEnd = LocalVoiceEnd.Review
         recognizer?.destroy()
         recognizer = null
         rmsDb = QUIET_RMS_DB
@@ -385,9 +478,16 @@ internal class VoiceController(
             .also { main.postAtTime(it, atMs) }
     }
 
-    fun stopListening() {
+    fun stopListening(onLocalResult: ((String, Boolean) -> Unit)? = null) {
         val session = request ?: return
         if (finishing != null) return
+        localRecording?.let { recording ->
+            if (localEnd == LocalVoiceEnd.Done) return
+            if (onLocalResult != null) session.onResult = onLocalResult
+            localEnd = LocalVoiceEnd.Done
+            recording.stop()
+            return
+        }
         val service = recognizer
         if (service == null) {
             // Between two sessions there is no engine to wait for; everything heard is already in the transcript.
@@ -438,8 +538,10 @@ internal class VoiceController(
     fun clearError() { voiceError = null }
 
     fun onBackground() {
+        foreground = false
         // The permission dialog and the external recognizer need their activity result.
-        if (recognizer != null || restartPending != null) commitNow()
+        if (usingKoAsr || recognizer != null || restartPending != null) commitNow()
+        KoAsrDecoder.releaseLater()
     }
 
     fun dispose() {
@@ -447,6 +549,7 @@ internal class VoiceController(
         permissionSession = null
         fallbackSession = null
         cancelListening()
+        KoAsrDecoder.releaseLater()
     }
 }
 
@@ -479,6 +582,7 @@ internal fun rememberVoiceController(): VoiceController {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, voice) {
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) voice.onForeground()
             if (event == Lifecycle.Event.ON_STOP) voice.onBackground()
         }
         lifecycle.addObserver(observer)

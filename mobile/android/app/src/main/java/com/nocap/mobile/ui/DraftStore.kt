@@ -306,7 +306,11 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
         if (queueing) return null
         retryingQueue = queued?.prompt == prompt
         queueing = true
-        editingQueue = false
+        if (editingQueue) {
+            editingQueue = false
+            // A retry can reuse the same command ID. Persist the end of editing even then.
+            onChange()
+        }
         return queueId(prompt, newId, previous)
     }
 
@@ -371,6 +375,7 @@ internal class Draft(initial: SavedDraft, private val onChange: () -> Unit) : Mu
             editingQueue = false
             // A changed text is a new message. The same one may have arrived, so the owner settles it first.
             if (text.isNotBlank() && text.trim() != queued?.prompt) queued = null
+            onChange()
         }
         if (queued != null || text.isBlank()) return
         target.text = if (target.text.isEmpty()) text else target.text + "\n" + text

@@ -92,12 +92,22 @@ impl MobileAlertBus {
         body: &str,
         target: MobileAlertTarget,
     ) -> MobileAlert {
-        self.publish_at(category, provider, title, body, target, None)
+        self.publish_at(category, provider, title, body, target, None, None)
     }
 
+    pub fn publish_archive_completion(&self, provider: Provider, session_id: &str) -> MobileAlert {
+        // Keep labels and filesystem details off the lock screen. Only forward an opaque archive id.
+        let id = (!session_id.is_empty() && session_id.len() <= 128 && !session_id.starts_with('-')
+            && session_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+            .then(|| session_id.to_owned());
+        self.publish_at(MobileAlertCategory::SessionDone, Some(provider), "작업 완료",
+            "데스크톱 세션의 응답이 완료되었습니다.", MobileAlertTarget::Inbox, None, id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn publish_at(
         &self, category: MobileAlertCategory, provider: Option<Provider>, title: &str, body: &str,
-        target: MobileAlertTarget, approval_opened_seq: Option<u64>,
+        target: MobileAlertTarget, approval_opened_seq: Option<u64>, session_id: Option<String>,
     ) -> MobileAlert {
         let mut h = self.lock_pruned();
         h.seq = h.seq.checked_add(1).expect("mobile alert sequence exhausted");
@@ -111,6 +121,7 @@ impl MobileAlertBus {
             title: public_text(title),
             body: public_text(body),
             target,
+            session_id,
             approval_opened_seq,
         };
         if h.alerts.len() >= HISTORY_LIMIT {
@@ -147,7 +158,7 @@ impl MobileAlertBus {
             thread_id: thread.thread_id.clone(),
             thread_epoch: Some(thread.epoch.clone()),
             approval_id,
-        }, opened_seq);
+        }, opened_seq, None);
     }
 
     /// Route the notification back to the blocked thread so visibility and
@@ -203,6 +214,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archive_completion_carries_only_the_archive_key_and_preserves_old_inbox_behavior() {
+        let bus = MobileAlertBus::default();
+        let a = bus.publish_archive_completion(Provider::Claude, "same-title-A");
+        let b = bus.publish_archive_completion(Provider::Claude, "same-title-B");
+        assert_eq!(a.body, b.body);
+        assert_ne!(a.session_id, b.session_id);
+        assert_eq!(a.session_id.as_deref(), Some("same-title-A"));
+        assert_eq!(a.target, MobileAlertTarget::Inbox);
+        let mut wire = serde_json::to_value(&a).unwrap();
+        assert_eq!(wire["session_id"], "same-title-A");
+        wire.as_object_mut().unwrap().remove("session_id");
+        assert!(serde_json::from_value::<MobileAlert>(wire).unwrap().session_id.is_none());
+        assert!(bus.publish_archive_completion(Provider::Claude, "/private/project").session_id.is_none());
+    }
+
+    #[test]
     fn muting_completions_keeps_approval_requests_live() {
         let bus = MobileAlertBus::default();
         let thread = serde_json::from_value(serde_json::json!({
@@ -241,7 +268,7 @@ mod tests {
             native_resume_id: None, title: "private title".into(), cwd: None, remote_shared: false,
             status: chat_protocol::ThreadRunStatus::Idle, active_turn_id: None, pending_approval_count: 0,
             settings: chat_protocol::ProviderSettings::default_for(Provider::Codex), last_seq: 0,
-            last_completed_seq: None, updated_at: String::new(), model: None, last_error: None,
+            last_completed_seq: None, last_completed_turn_id: None, updated_at: String::new(), model: None, last_error: None,
             api_credit_route: None, parent_thread_id: None, interrupted_reason: None,
             native_synced_at: None, native_synced_message_count: None, detached_from_native: false,
             cli_sessions: vec![], checkout_root: None,

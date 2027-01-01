@@ -35,8 +35,15 @@ mod store;
 #[path = "../src/vault.rs"]
 mod vault;
 
-/// The one harness type that `sessions` names. Compiling the real harness would pull in most of the crate.
+/// Minimal harness dependencies for `sessions`. Compiling the real harness would pull in most of the crate.
 mod harness {
+    // Mirror the production resume-id predicate for recorded Codex image lookups.
+    pub fn valid_resume_id(id: &str) -> bool {
+        id.len() <= 128
+            && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && id.chars().all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))
+    }
+
     pub mod ws {
         #[derive(Debug, PartialEq, Eq)]
         pub struct SessionStamp {

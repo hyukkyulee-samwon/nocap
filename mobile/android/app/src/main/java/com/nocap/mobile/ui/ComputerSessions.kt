@@ -37,9 +37,12 @@ internal fun computerIndex(profile: String, state: MobileUiState): ComputerIndex
     return ComputerIndex(rows)
 }
 
+internal fun JsonObject.computerDeviceId() =
+    ((this["device"] as? JsonObject)?.get("device_id") as? JsonPrimitive)?.takeIf { it.isString }?.content
+
 /** A partial response or a different pairing must not overwrite the last known index. */
 internal fun computerBootstrap(record: PairingRecord, json: JsonObject): ComputerIndex? {
-    if (((json["device"] as? JsonObject)?.get("device_id") as? JsonPrimitive)?.content != record.deviceId) return null
+    if (json.computerDeviceId() != record.deviceId) return null
     val threads = json["threads"] as? JsonArray ?: return null
     val recents = json["recent_sessions"] as? JsonArray ?: return null
     return computerIndex(record.profile, MobileUiState(
@@ -49,5 +52,6 @@ internal fun computerBootstrap(record: PairingRecord, json: JsonObject): Compute
 }
 
 /** A denied request or a mismatched pairing must never fall back to cached session names. */
-internal fun computerAccessDenied(status: Int, error: String?) =
-    status == 401 || status == 403 || status == 200 || error == "auth_revoked" || error == "unauthorized"
+internal fun computerAccessDenied(status: Int, error: String?, deviceId: String? = null, received: String? = null) =
+    status == 401 || status == 403 || error == "auth_revoked" || error == "unauthorized" ||
+        (status == 200 && received != null && received != deviceId)

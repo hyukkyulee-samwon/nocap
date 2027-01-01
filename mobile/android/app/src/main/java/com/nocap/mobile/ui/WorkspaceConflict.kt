@@ -26,10 +26,18 @@ internal fun workspaceConflicts(
         it.startsWith('/') && WorkspaceRules.usable(it) && ".." !in it.split('/')
     }
     val folder = key(cwd) ?: return emptyList()
-    val root = key(current?.checkoutRoot) ?: key(threads.firstOrNull { it.checkoutRoot != null && key(it.cwd) == folder }?.checkoutRoot) ?: folder
+    // An archived session or older summary may lack a root, but a peer with
+    // the exact same cwd can identify it. Conflicting reports are ambiguous.
+    val roots = mutableMapOf<String, String?>()
+    for (thread in threads) {
+        val checkout = key(thread.checkoutRoot) ?: continue
+        val dir = key(thread.cwd) ?: continue
+        roots[dir] = if (dir in roots && roots[dir] != checkout) null else checkout
+    }
+    val root = key(current?.checkoutRoot) ?: roots[folder] ?: folder
     fun sameFiles(path: String?, checkout: String? = null): Boolean {
         val dir = key(path) ?: return false
-        return folder == dir || root == (key(checkout) ?: dir)
+        return folder == dir || root == (key(checkout) ?: roots[dir] ?: dir)
     }
     val seen = mutableSetOf<Pair<Provider, String>>()
     fun seen(provider: Provider, id: String?) = !id.isNullOrBlank() && (provider to id) in seen

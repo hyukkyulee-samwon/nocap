@@ -3925,6 +3925,120 @@ pub(crate) fn get_session_detail_with_options(provider: ProviderKind, id: &str, 
     if full { file.full_detail(provider, id, &indexes) } else { file.detail(provider, id, &indexes) }
 }
 
+/// Only the preview endpoint needs these bytes. Never attach them to session
+/// details or the message cache, and never open the path supplied by a caller.
+pub(crate) fn codex_viewed_image(id: &str, path: &str, view_id: Option<&str>) -> Option<(String, Vec<u8>)> {
+    const WINDOW: u64 = 64 * 1024 * 1024;
+    if !crate::harness::valid_resume_id(id) || !path.starts_with('/') { return None; }
+    let target = crate::session_rich::codex_image_path(path)?;
+    let (file, _) = session_file(ProviderKind::Codex, id)?;
+    let mut input = open_transcript(&file.path).ok()?;
+    let zst = compressed(&file.path);
+    let len = input.metadata().ok()?.len();
+    if zst && len > WINDOW { return None; }
+    let skip = len.saturating_sub(WINDOW);
+    if skip > 0 { input.seek(SeekFrom::Start(skip - 1)).ok()?; }
+    // Plain files can seek to their last 64 MiB. A compressed transcript must
+    // fit within the decoded budget too; a prefix may contain a stale capture.
+    let mut reader = crate::recap::transcript_reader(input, zst).ok()?.take(WINDOW + 1);
+    if skip > 0 { reader.skip_until(b'\n').ok()?; }
+    let found = scan_viewed_image(&mut reader, &target, view_id)?;
+    (!zst || reader.limit() > 0).then_some(found)
+}
+
+const VIEWED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const VIEWED_IMAGE_BASE64: usize = VIEWED_IMAGE_BYTES.div_ceil(3) * 4;
+
+fn decode_viewed_image(output: &Value) -> Option<(String, Vec<u8>)> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut images = output.as_array()?.iter().filter(|part| part["type"] == "input_image");
+    let data = images.next()?["image_url"].as_str()?.strip_prefix("data:")?;
+    if images.next().is_some() { return None; }
+    let (mime, encoded) = data.split_once(";base64,")?;
+    if !matches!(mime, "image/jpeg" | "image/png" | "image/gif" | "image/webp")
+        || encoded.is_empty() || encoded.len() > VIEWED_IMAGE_BASE64 { return None; }
+    let bytes = STANDARD.decode(encoded).ok()?;
+    (bytes.len() <= VIEWED_IMAGE_BYTES).then(|| (mime.to_owned(), bytes))
+}
+
+fn scan_viewed_image(mut reader: impl BufRead, path: &str, view_id: Option<&str>) -> Option<(String, Vec<u8>)> {
+    // An exec wrapper needs an ImageView to identify the path and view ID.
+    // A direct view_image call supplies both itself and may repeat them in an event.
+    enum Call { Exec, ExecViewed, Direct }
+    const LINE: u64 = (VIEWED_IMAGE_BASE64 + 256 * 1024) as u64;
+    let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
+    let target = nfc.normalize(path);
+    let matches_id = |id: &str| !id.is_empty() && id.len() <= 512 && view_id.is_none_or(|wanted| wanted == id);
+    let mut found = None;
+    let mut event_id: Option<String> = None;
+    let mut direct_id: Option<String> = None;
+    let mut pending: Option<(String, Call)> = None;
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let count = reader.by_ref().take(LINE + 1).read_until(b'\n', &mut raw).ok()?;
+        if count == 0 { break; }
+        if count as u64 > LINE {
+            pending = None;
+            if raw.last() != Some(&b'\n') { reader.skip_until(b'\n').ok()?; }
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&raw) else { pending = None; continue };
+        if !line.contains("\"custom_tool_call\"") && !line.contains("\"function_call\"")
+            && !(pending.is_some() && line.contains("_call_output\"")) && !line.contains("item_completed")
+            && !line.contains("task_") && !line.contains("turn_aborted") && !line.contains("user_message") { continue; }
+        let Ok(row) = serde_json::from_str::<Value>(line) else { pending = None; continue };
+        let p = &row["payload"];
+        match (row["type"].as_str(), p["type"].as_str()) {
+            (Some("response_item"), Some("custom_tool_call" | "function_call")) => {
+                let overlaps = pending.take().is_some();
+                let Some(call) = p["call_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 512) else { continue };
+                if p["type"] == "function_call" {
+                    if matches_id(call) && crate::session_rich::codex_image_argument(p).is_some_and(|s| nfc.normalize(&s) == target) {
+                        // The matching completion event may precede the call or
+                        // follow its output. Both still identify the same view.
+                        if direct_id.is_some() || found.is_some() || event_id.as_deref().is_some_and(|id| id != call) { return None; }
+                        direct_id = Some(call.to_owned());
+                        if !overlaps { pending = Some((call.to_owned(), Call::Direct)); }
+                    }
+                } else if !overlaps && p["name"] == "exec" && p["input"].as_str().is_some_and(|s| s.contains("view_image")) {
+                    pending = Some((call.to_owned(), Call::Exec));
+                }
+            }
+            (Some("event_msg"), Some("item_completed"))
+                if matches!(p["item"]["type"].as_str(), Some("ImageView" | "imageView")) => {
+                let item = &p["item"];
+                let Some(id) = item["id"].as_str().filter(|id| matches_id(id))
+                    .filter(|_| item["path"].as_str().and_then(crate::session_rich::codex_image_path)
+                        .is_some_and(|actual| nfc.normalize(&actual) == target)) else {
+                    pending = None;
+                    continue;
+                };
+                // With no view ID a reused path is ambiguous. A duplicate ID
+                // cannot uniquely identify a recording either.
+                if event_id.is_some() || direct_id.as_deref().is_some_and(|call| call != id) { return None; }
+                event_id = Some(id.to_owned());
+                if direct_id.is_some() {
+                    if matches!(pending, Some((_, Call::Exec))) { return None; }
+                    continue;
+                }
+                if let Some((_, state @ Call::Exec)) = &mut pending { *state = Call::ExecViewed; }
+                else { pending = None; }
+            }
+            (Some("response_item"), Some(output @ ("custom_tool_call_output" | "function_call_output"))) => {
+                if let Some((call, state)) = pending.take() && p["call_id"].as_str() == Some(&call)
+                    && matches!((output, state), ("custom_tool_call_output", Call::ExecViewed)
+                        | ("function_call_output", Call::Direct)) {
+                    found = decode_viewed_image(&p["output"]);
+                }
+            }
+            (Some("event_msg"), Some("task_started" | "task_complete" | "turn_aborted" | "user_message")) => pending = None,
+            _ => {}
+        }
+    }
+    found
+}
+
 fn session_file(provider: ProviderKind, id: &str) -> Option<(TranscriptFile, SessionIndexes)> {
     if id.is_empty() || id == "." || id == ".." || id.contains('/') || id.contains('\\') || id.contains("..") { return None; }
     let home = dirs::home_dir()?;
@@ -6046,6 +6160,120 @@ mod tests {
             json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"ok"}})];
         let repeated = f.file(f.write(".codex/sessions/repeated.jsonl", &[prompt.clone(), tool, prompt].concat(), 20));
         assert_message_texts(&repeated.full_detail(ProviderKind::Codex, "", &idx).unwrap(), &["go on", "go on"]);
+    }
+
+    #[test]
+    fn codex_viewed_image_resolves_only_the_matching_rollout_and_does_not_publish_bytes() {
+        let f = Fixture::new();
+        let id = uuid::Uuid::new_v4().to_string();
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":id,"cwd":"/project"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Inspect the preview"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"tools-1",
+                "input":"image((await tools.view_image({path})).image_url)"}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ImageView","id":"different",
+                "path":"file:///project/%ED%95%9C%20folder/.capture/first%2520.jpg"}}}),
+            json!({"type":"event_msg","payload":{"type":"token_count"}}),
+            json!({"type":"turn_context","payload":{"cwd":"/project"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"tools-1",
+                "output":[{"type":"input_text","text":"preview"},{"type":"input_image","image_url":"data:image/jpeg;base64,/9j/AA=="}]}}),
+        ];
+        f.write(&format!(".codex/sessions/rollout-1-{id}.jsonl"), &rows, 1);
+        let requested = "/project/\u{1112}\u{1161}\u{11ab} folder/.capture/first%20.jpg";
+        CODEX_FIXTURE_HOME.set(Some(f.root.clone()));
+        let valid = codex_viewed_image(&id, requested, Some("different"));
+        let legacy = codex_viewed_image(&id, requested, None);
+        let other = codex_viewed_image(&id, "/project/한 folder/.capture/first .jpg", None);
+        let wrong_session = codex_viewed_image(&uuid::Uuid::new_v4().to_string(), requested, None);
+        let detail = get_session_detail(ProviderKind::Codex, &id);
+        CODEX_FIXTURE_HOME.set(None);
+        assert_eq!(valid, Some(("image/jpeg".into(), vec![0xff, 0xd8, 0xff, 0])));
+        assert_eq!(legacy, valid);
+        assert_eq!((other, wrong_session), (None, None));
+        let serialized = serde_json::to_string(&detail.unwrap()).unwrap();
+        assert!(!serialized.contains("/9j/AA=="));
+    }
+
+    #[test]
+    fn codex_viewed_image_rejects_unpaired_or_ambiguous_results() {
+        let call = json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec",
+            "input":"tools.view_image({path})","call_id":"call"}});
+        let view = json!({"type":"event_msg","payload":{"type":"item_completed",
+            "item":{"type":"ImageView","path":"file:///tmp/first.jpg","id":"view"}}});
+        let output = json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call",
+            "output":[{"type":"input_image","image_url":"data:image/jpeg;base64,/9j/AA=="}]}});
+        let scan = |rows: &[&Value]| {
+            let data = rows.iter().map(|row| format!("{row}\n")).collect::<String>();
+            scan_viewed_image(data.as_bytes(), "/tmp/first.jpg", None)
+        };
+        assert!(scan(&[&call, &view, &output]).is_some());
+        assert!(scan(&[&view, &output]).is_none());
+        assert!(scan(&[&call, &output]).is_none());
+        assert!(scan(&[&call, &view, &view, &output]).is_none());
+        assert!(scan(&[&call, &view, &output, &call, &view]).is_none());
+        let boundary = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+        assert!(scan(&[&call, &view, &boundary, &output]).is_none());
+        let mut unrelated = call.clone();
+        unrelated["payload"]["input"] = json!("text('something else')");
+        assert!(scan(&[&unrelated, &view, &output]).is_none());
+        let mut changed = output.clone();
+        changed["payload"]["call_id"] = json!("different");
+        assert!(scan(&[&call, &view, &changed]).is_none());
+        let mut multiple = output.clone();
+        multiple["payload"]["output"].as_array_mut().unwrap().push(output["payload"]["output"][0].clone());
+        assert!(scan(&[&call, &view, &multiple]).is_none());
+        let mut invalid = output.clone();
+        for url in ["data:image/jpeg;base64,***", "data:image/svg+xml;base64,QQ==", "https://example.org/first.jpg"] {
+            invalid["payload"]["output"][0]["image_url"] = json!(url);
+            assert!(scan(&[&call, &view, &invalid]).is_none());
+        }
+    }
+
+    #[test]
+    fn codex_viewed_image_matches_the_recorded_view_when_the_filename_is_reused() {
+        let rows = |view: &str, call: &str, image: &str| [
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"tools.view_image({path})","call_id":call}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ImageView","id":view,"path":"/tmp/shot.jpg"}}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":call,
+                "output":[{"type":"input_image","image_url":format!("data:image/jpeg;base64,{image}")}]}}),
+        ];
+        let data = [rows("a", "first", "/9j/AA=="), rows("b", "second", "/9j/AQ==")].concat()
+            .iter().map(|row| format!("{row}\n")).collect::<String>();
+        let scan = |id| scan_viewed_image(data.as_bytes(), "/tmp/shot.jpg", id).map(|(_, bytes)| bytes);
+        assert_eq!(scan(Some("a")), Some(vec![255, 216, 255, 0]));
+        assert_eq!(scan(Some("b")), Some(vec![255, 216, 255, 1]));
+        assert_eq!(scan(Some("first")), None);
+        assert_eq!(scan(None), None);
+    }
+
+    #[test]
+    fn codex_viewed_image_pairs_direct_calls_by_path_and_id_with_or_without_completion() {
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"view_image",
+            "arguments":json!({"file_path":"file:///tmp/one%20two.jpg"}).to_string(),"call_id":"a"}});
+        let view = json!({"type":"event_msg","payload":{"type":"item_completed",
+            "item":{"type":"ImageView","path":"/tmp/one two.jpg","id":"a"}}});
+        let output = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"a",
+            "output":[{"type":"input_image","image_url":"data:image/jpeg;base64,/9j/AA=="}]}});
+        let scan = |rows: &[&Value]| {
+            let data = rows.iter().map(|row| format!("{row}\n")).collect::<String>();
+            scan_viewed_image(data.as_bytes(), "/tmp/one two.jpg", Some("a")).map(|(_, bytes)| bytes)
+        };
+        assert_eq!(scan(&[&call, &view, &output]), Some(vec![255, 216, 255, 0]));
+        assert_eq!(scan(&[&call, &output]), Some(vec![255, 216, 255, 0]));
+        assert_eq!(scan(&[&call, &output, &view]), Some(vec![255, 216, 255, 0]));
+        assert_eq!(scan(&[&view, &call, &output]), Some(vec![255, 216, 255, 0]));
+        let mut changed = call.clone();
+        changed["payload"]["arguments"] = json!({"path":"/tmp/wrong.jpg"});
+        assert!(scan(&[&changed, &view, &output]).is_none());
+        let mut other = view.clone();
+        other["payload"]["item"]["id"] = json!("b");
+        assert!(scan(&[&call, &other, &output]).is_none());
+        let mut wrong = output.clone();
+        wrong["payload"]["call_id"] = json!("b");
+        assert!(scan(&[&call, &view, &wrong]).is_none());
+        wrong["payload"]["call_id"] = json!("a");
+        wrong["payload"]["type"] = json!("custom_tool_call_output");
+        assert!(scan(&[&call, &view, &wrong]).is_none());
     }
 
     #[test]

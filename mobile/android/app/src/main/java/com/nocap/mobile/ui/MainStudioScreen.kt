@@ -239,7 +239,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
         derivedStateOf {
             buildMap {
                 for (row in rows) studio.commandFor("composer:" + row.threadId)
-                    .deliveryProblem(studio.dismissedProblem)?.let { put(row.threadId, it) }
+                    .deliveryProblem(studio.dismissedSend(row.threadId))?.let { put(row.threadId, it) }
             }
         }
     }
@@ -317,8 +317,8 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     // The project folder the new chat was asked for, or null to let the dialog pick the newest one.
     var newChatCwd by rememberSaveable { mutableStateOf<String?>(null) }
     var newChatProvider by rememberSaveable { mutableStateOf<Provider?>(null) }
-    // Keep an unsent prompt local to this Mac while looking at a conflicting chat.
-    var conflictDraft by remember(studio.linkVersion) { mutableStateOf<NewChatDraft?>(null) }
+    // Keep an unsent prompt local to this Mac across a conflict or a notification tap.
+    var conflictDraft by remember(session.pairedProfile, session.pairedDeviceId) { mutableStateOf<NewChatDraft?>(null) }
     val openConflict: (WorkspaceTarget) -> Unit = { target ->
         target.thread?.let { studio.openAttention(it) }
         target.session?.let { studio.openSessionPreview(it) }
@@ -462,7 +462,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
             val korean = LocalConfiguration.current.locales[0].language == "ko"
             val canDraftBot = !quotasPrivacy && effectiveAllowWrite && effectiveAllowApprovals &&
                 thread?.remoteShared == true && !thread.cwd.isNullOrBlank() && snapshot != null
-            var botDraft by remember(thread?.threadId, thread?.epoch, thread?.provider, thread?.cwd, studio.linkVersion, canDraftBot) {
+            var botDraft by remember(thread?.threadId, thread?.provider, thread?.cwd, studio.linkVersion, quotasPrivacy) {
                 mutableStateOf<ChatBotForm?>(null)
             }
             var swarmSheetTarget by remember(thread?.threadId, preview?.rowKey, studio.linkVersion) {
@@ -587,7 +587,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         Column {
                             TopAppBar(
                                 title = {
-                                    SessionTitle(state, session, skin, deliveryProblems, displayTitle(preview?.title ?: thread?.title.orEmpty())) {
+                                    SessionTitle(state, session, skin, deliveryProblems, displayTitle(previewTranscript?.title ?: preview?.title ?: thread?.title.orEmpty())) {
                                         switcher = true
                                     }
                                 },
@@ -680,7 +680,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                             ProblemBanner(problem, onFork = if (locked != null && effectiveAllowWrite) ({
                                 studio.forkLocked(locked)
                             }) else null, canFork = canWrite && locked != null && studio.draft(locked.threadId).canFork) {
-                                studio.dismissError(problem)
+                                studio.dismissError(problem, thread?.threadId)
                             }
                         }
                         voice.voiceError?.let { ProblemBanner(it, onDismiss = voice::clearError) }
@@ -706,7 +706,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                         preview, previewProvider, previewTranscript,
                                         session.previewError.takeIf { previewTranscript == null }, skin,
                                         effectiveAllowWrite, canWrite, live,
-                                        activeWriterOnMac = session.previewActiveWriter,
+                                        privateMode = quotasPrivacy, activeWriterOnMac = session.previewActiveWriter,
                                         queueDraft = draft,
                                         queueNotice = session.previewQueueNotice,
                                         queueError = session.previewQueueError,
@@ -723,7 +723,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                         } else if (thread != null) {
                             Box(Modifier.weight(1f), propagateMinConstraints = true) {
                                 key(thread.threadId) {
-                                    ChatCanvas(displaySnapshot, skin, externalWorking = externalMacWorking, live = live,
+                                    ChatCanvas(displaySnapshot, skin, externalWorking = externalMacWorking, live = live, privateMode = quotasPrivacy,
                                         loadAttachment = studio.attachmentFiles)
                                 }
                             }
@@ -801,7 +801,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                                         }
                                     }, imeVisible = imeVisible)
                                 if (side != null && !side.returning) {
-                                    SideChatBottomSheet(side, state, studio, skin, canWrite, lastSyncedAt, now, live) { reply ->
+                                    SideChatBottomSheet(side, state, studio, skin, canWrite, lastSyncedAt, now, live, quotasPrivacy) { reply ->
                                         val old = draft.value
                                         val start = old.selection.min
                                         val prefix = if (start == old.text.length && old.text.lastOrNull()?.isWhitespace() == false) "\n" else ""
@@ -821,7 +821,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
                 if (relay != null) RelayHandoffSheet(relay, skin, canWrite, openRelay, studio::dismissRelayHandoff,
                     studio::continueRelayHandoff, studio::editRelayDraft)
                 botDraft?.let { draft ->
-                    ChatBotDialog(draft, thread?.cwd.orEmpty(), botsController, online) { botDraft = null }
+                    ChatBotDialog(draft, thread?.cwd.orEmpty(), botsController, online && canDraftBot, thread?.epoch) { botDraft = null }
                 }
                 if (showDiff) DiffBottomSheet(diffs, skin) { showDiff = false }
                 swarmSheetTarget?.let { (swarmProvider, swarmSessionId) ->
@@ -848,6 +848,7 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
     }
 
     if (newChat) {
+        val openedAtLink = studio.linkVersion
         val resumed = conflictDraft?.takeIf { (newChatCwd == null || newChatCwd == it.cwd) &&
             (newChatProvider == null || newChatProvider == it.provider) }
         NewThreadDialog(state.capabilities, state.cookOrder, workspaces, newChatProvider, canWrite, studio.createAck, {
@@ -856,7 +857,14 @@ fun MainStudioScreen(state: MobileUiState, session: SessionUi, studio: NocapView
             newChat = false
         },
             studio::createThread, allowApprovals = effectiveAllowApprovals, opening = opening, initialCwd = newChatCwd, queueError = state.lastError,
-            uncertain = studio.createUncertain, draft = session.newChatDraft ?: resumed, onLeave = studio::leavingNewChat,
+            uncertain = studio.createUncertain, draft = session.newChatDraft ?: resumed, onLeave = { draft ->
+                if (openedAtLink != studio.linkVersion) {
+                    // An in-flight creation must not reappear as an unsent prompt.
+                    if (draft.attemptId == null && draft.prompt.isNotEmpty()) conflictDraft = draft
+                    else if (resumed != null) conflictDraft = null
+                }
+                studio.leavingNewChat(draft)
+            },
             conflict = { draft ->
                 WorkspaceConflictNotice(state, draft.cwd, quotasPrivacy) { target ->
                     conflictDraft = draft.takeIf { it.prompt.isNotEmpty() }
@@ -962,6 +970,17 @@ private fun ChatActions(
     var expanded by remember(thread?.threadId) { mutableStateOf(false) }
     var showChecks by remember(thread?.threadId) { mutableStateOf(false) }
     if (showChecks && thread != null) CompletionChecks(studio, thread) { showChecks = false }
+    var showSpeech by rememberSaveable { mutableStateOf(false) }
+    val model = studio.koAsrDownload
+    if (showSpeech) KoAsrDialog(model) { showSpeech = false }
+    // An install can finish after the dialog closes. Warm only while the app is visible.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val context = LocalContext.current.applicationContext
+    LaunchedEffect(model.completed) {
+        if (voice.language.useLocal(model.completed) && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            KoAsrDecoder.prewarm(context)
+        }
+    }
     Box {
         IconButton(onClick = { expanded = true }) {
             Icon(Icons.Default.MoreVert, stringResource(R.string.chat_actions))
@@ -981,6 +1000,9 @@ private fun ChatActions(
                 DropdownMenuItem(text = { Text(stringResource(R.string.voice_auto_send)) },
                     trailingIcon = { Switch(studio.voiceAutoSend, onCheckedChange = null, enabled = !voice.inputActive) },
                     enabled = !voice.inputActive, onClick = { studio.changeVoiceAutoSend(!studio.voiceAutoSend) })
+                DropdownMenuItem(text = { Text(stringResource(R.string.koasr_title)) },
+                    trailingIcon = { model.progress?.let { Text("$it%") } },
+                    onClick = { expanded = false; showSpeech = true })
             }
             if (thread != null) DropdownMenuItem(text = { Text(tr("완료 조건 확인", "Completion checks")) },
                 onClick = { expanded = false; showChecks = true })
@@ -2171,14 +2193,14 @@ private fun OpeningBar() {
 private fun ColumnScope.SessionPreview(
     source: RemoteRecentSession, provider: Provider, transcript: RemoteSessionTranscript?, error: String?, skin: ProviderChatSkin,
     allowWrite: Boolean, canWrite: Boolean, live: Boolean,
-    activeWriterOnMac: Boolean, queueDraft: Draft, queueNotice: String?, queueError: String?,
+    privateMode: Boolean, activeWriterOnMac: Boolean, queueDraft: Draft, queueNotice: String?, queueError: String?,
     onRetry: () -> Unit, onResumeInCli: (RemoteRecentSession) -> Unit,
     onQueuePrompt: (String) -> Unit,
     onFork: () -> Unit,
     loadAttachment: AttachmentLoader = AttachmentLoader.None,
     relayNotice: @Composable () -> Unit,
 ) {
-    val cliResumable = transcript?.cliResumable ?: source.cliResumable
+    val cliResumable = source.resumeId.isNotBlank() && (transcript?.cliResumable ?: source.cliResumable)
     val previewWorking = resolveMacLiveness(source, transcript)
     val isCodexActiveWriter = provider == Provider.Codex && activeWriterOnMac
     val queueing = queueDraft.queueing
@@ -2207,7 +2229,7 @@ private fun ColumnScope.SessionPreview(
     }
     when {
         snapshot != null || (transcript == null && error == null) -> {
-            ChatCanvas(snapshot, skin, Modifier.weight(1f), externalWorking = previewWorking, nativePreview = true, archiveId = transcript?.id,
+            ChatCanvas(snapshot, skin, Modifier.weight(1f), externalWorking = previewWorking, nativePreview = true, archiveId = transcript?.id, privateMode = privateMode,
                 live = live, loadAttachment = loadAttachment)
         }
         else -> Column(Modifier.weight(1f).fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally,
@@ -2556,7 +2578,12 @@ private fun ConnectionDialog(state: MobileUiState, session: SessionUi, onClose: 
     val needsRepair = DrawerRules.needsRepair(state.connection)
     val reconnect = { onClose(); studio.reconnect() }
     val openPairing = { onClose(); studio.openPairing() }
-    AlertDialog(onDismissRequest = onClose, title = { Text(stringResource(R.string.connection)) }, text = {
+    AlertDialog(onDismissRequest = onClose, title = {
+        Column {
+            Text(stringResource(R.string.connection))
+            Text(versionLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             ComputerMenu(studio, onLeave = onClose)
             ConnectionPill(state.connection)

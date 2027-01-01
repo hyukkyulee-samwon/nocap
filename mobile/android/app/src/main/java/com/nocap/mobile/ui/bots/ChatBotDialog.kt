@@ -13,6 +13,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.nocap.mobile.core.*
 import com.nocap.mobile.ui.tr
+import com.nocap.mobile.ui.isCommandPrompt
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
@@ -52,7 +53,7 @@ internal fun chatBotForm(thread: HarnessThreadSummary, items: List<ChatItem>, ge
             item.id.startsWith("local:")) return@firstNotNullOfOrNull null
         val text = item.text.lineSequence().filterNot { it.trim().startsWith("[Attached ") }.joinToString("\n").trim()
         text.takeUnless {
-            it.isBlank() || it.startsWith("/") || it.contains("--- end of earlier conversation ---") ||
+            it.isBlank() || isCommandPrompt(it) || it.contains("--- end of earlier conversation ---") ||
                 it.startsWith("You are taking over this chat") || it.startsWith("Another assistant carried this chat") ||
                 it.startsWith("This chat continues an earlier ")
         }
@@ -63,14 +64,52 @@ internal fun chatBotForm(thread: HarnessThreadSummary, items: List<ChatItem>, ge
         prompt.orEmpty())
 }
 
+internal sealed interface ChatBotSave {
+    data class Saved(val botId: String) : ChatBotSave
+    data class Rejected(val code: String) : ChatBotSave
+    data object Unknown : ChatBotSave
+}
+
+/** Only definite rejections may be retried directly. Never display arbitrary transport errors. */
+internal fun chatBotSaveResult(reply: JsonObject): ChatBotSave {
+    val ok = (reply["ok"] as? JsonPrimitive)?.booleanOrNull
+    if (ok == true) {
+        val id = (reply["bot_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        return if (!id.isNullOrBlank()) ChatBotSave.Saved(id) else ChatBotSave.Unknown
+    }
+    if (ok != false) return ChatBotSave.Unknown
+    val error = (reply["error"] as? JsonPrimitive)?.content
+    return when (error) {
+        "write access required", "approval access required", "insufficient_scope", "access denied" -> ChatBotSave.Rejected("insufficient_scope")
+        "auth_revoked", "unauthorized" -> ChatBotSave.Rejected("pairing_changed")
+        "chat_changed", "project_required", "thread_not_found", "invalid_bot_draft", "invalid_daily_limit", "bot_creation_failed" ->
+            ChatBotSave.Rejected(error)
+        else -> ChatBotSave.Unknown
+    }
+}
+
+private fun rejectionText(code: String) = when (code) {
+    "offline" -> tr("컴퓨터에 다시 연결한 뒤 저장하세요.", "Reconnect to the computer before saving.")
+    "insufficient_scope" -> tr("봇을 저장하려면 쓰기와 승인 권한이 필요합니다.", "Saving requires both write and approval access.")
+    "pairing_changed" -> tr("연결이 바뀌었습니다. 현재 컴퓨터를 확인하고 다시 열어 주세요.", "Pairing changed. Check the active computer and reopen this dialog.")
+    "thread_not_found" -> tr("이 대화를 찾을 수 없습니다. 공유 상태를 확인하세요.", "Chat not found. Check that it is still shared.")
+    "chat_changed" -> tr("대화 상태가 바뀌었습니다. 연결이 갱신되면 내용을 다시 검토하세요.", "The chat changed. Review your edits when the chat refreshes.")
+    "project_required" -> tr("프로젝트 폴더를 지정한 대화에서 저장하세요.", "Choose a chat with a project folder.")
+    "invalid_daily_limit" -> tr("반복 간격과 하루 한도를 확인하세요.", "Check the interval and daily cap.")
+    else -> tr("저장하지 못했습니다. 이름과 지시를 확인해 주세요.", "Could not save. Check the name and task.")
+}
+
 @Composable
-internal fun ChatBotDialog(initial: ChatBotForm, cwd: String, controller: BotsController, online: Boolean, close: () -> Unit) {
+internal fun ChatBotDialog(initial: ChatBotForm, cwd: String, controller: BotsController, online: Boolean, latestEpoch: String?, close: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     // Keep unsaved chat text in this dialog only. Never include it in Android saved state.
     var form by remember(initial) { mutableStateOf(initial) }
     var sending by remember { mutableStateOf(false) }
-    var uncertain by remember { mutableStateOf(false) }
+    var result by remember(initial) { mutableStateOf<ChatBotSave?>(null) }
+    val stale = latestEpoch != null && latestEpoch != form.epoch
+    val uncertain = result == ChatBotSave.Unknown
+    val rejected = (result as? ChatBotSave.Rejected)?.code
     AlertDialog(
         onDismissRequest = { if (!sending) close() },
         title = { Text(tr("대화로 봇 만들기", "Create bot from chat")) },
@@ -100,21 +139,33 @@ internal fun ChatBotDialog(initial: ChatBotForm, cwd: String, controller: BotsCo
                         }
                     }
                 }
-                if (uncertain) Text(tr("저장을 확인하지 못했습니다. 재시도 전에 봇 목록을 확인하세요.",
-                    "Save unconfirmed. Check Bots before retrying."), color = MaterialTheme.colorScheme.error)
+                if (uncertain) {
+                    Text(tr("저장 여부를 확인하지 못했습니다. 중복 등록을 막으려면 먼저 봇 목록을 확인하세요.",
+                        "Save unconfirmed. Check Bots before retrying to avoid duplicates."), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = { result = null }) {
+                        Text(tr("목록 확인 완료 · 재시도 허용", "I checked the list · allow retry"))
+                    }
+                } else if (stale && latestEpoch != null) {
+                    Text(tr("대화가 갱신되었습니다. 편집한 내용은 유지했습니다.", "Chat refreshed. Your edits are preserved."))
+                    TextButton(enabled = online && !sending, onClick = {
+                        form = form.copy(epoch = latestEpoch)
+                        result = null
+                    }) { Text(tr("현재 대화로 다시 검토", "Review with the current chat")) }
+                } else if (rejected != null) Text(rejectionText(rejected), color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = {
-            Button(enabled = form.valid && online && !sending && !uncertain, onClick = {
+            Button(enabled = form.valid && online && !sending && !uncertain && !stale, onClick = {
                 if (!sending && !uncertain) {
                     sending = true
+                    result = null
                     scope.launch {
                         val saved = controller.saveChatBot(form)
                         sending = false
-                        if (saved) {
+                        if (saved is ChatBotSave.Saved) {
                             Toast.makeText(context, tr("비활성 봇으로 저장했습니다", "Saved as a paused bot"), Toast.LENGTH_SHORT).show()
                             close()
-                        } else uncertain = true
+                        } else result = saved
                     }
                 }
             }) { Text(tr("검토 후 저장", "Save reviewed bot")) }

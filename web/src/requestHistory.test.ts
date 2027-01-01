@@ -48,3 +48,15 @@ test('lost prompt replies wait for explicit retry with the same id', async () =>
     expect(ids).toEqual([ids[0], ids[0]]);
   }
 });
+
+test('an acknowledged path-leading message wins over an older transcript while waiting for the echo', () => {
+  const t = { ...thread, thread_id: 'gap', active_turn_id: undefined };
+  const old = msg('1', 'older', 'A'), path = '/Users/me/project 확인해 줘';
+  recordDelivery(t, path, 'accepted', [old], 'B');
+  const history = historyFor(t);
+  expect(turnHistory([old], undefined, history).recorded).toHaveLength(0);
+  expect(turnHistory([old], undefined, history).missing[0].text).toBe(path);
+  const echo = msg('2', path, 'B');
+  expect(turnHistory([old, echo], undefined, history)).toEqual({ recorded: [echo], missing: [] });
+  expect(turnHistory([old, echo, msg('3', 'newer', 'C')], undefined, history).missing).toHaveLength(0);
+});

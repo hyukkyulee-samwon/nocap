@@ -14,6 +14,7 @@ import type {
 import { formatUserFriendlyError, getLocalTimeZoneShort, providerMeta } from '../utils';
 import { AutoRedeemStatusPill } from './TimelineStrip';
 import { LogoMark } from './Logo';
+import { displayBuild } from '../buildVersion';
 import { LazyMarkdownContent } from './LazyMarkdownContent';
 import { CloseButton, ModalShell, inputStyle, primaryStyle, isSubmitEnter, tr, useEscape, useLatest } from './modalShared';
 
@@ -517,6 +518,7 @@ export default function SetupGuideModal({
 
   const menuBarEntry = MENU_BAR_MODES.find((m) => m[0] === menuBarMode) ?? MENU_BAR_MODES[0];
   const updateErr = updateStatus?.last_error ? formatUserFriendlyError(updateStatus.last_error, lang) : null;
+  const build = displayBuild(updateStatus?.current_version);
   const tabs: readonly [SettingsTab, string, IconCmp, ('ok' | 'warn')?][] = [
     ['general', t('일반 · 업데이트', 'General & Updates'), SlidersHorizontal, updateStatus?.update_available ? 'ok' : undefined],
     ['notifications', t('알림', 'Notifications'), Bell],
@@ -534,9 +536,10 @@ export default function SetupGuideModal({
                 <h2 className="flex items-center gap-1.5 text-base font-bold tracking-tight">
                   <Settings className="h-4 w-4 opacity-75" />{t('설정', 'Settings')}
                 </h2>
-                {updateStatus && (
+                {build.version && (
                   <span className="rounded-[4px] border border-(--border) bg-(--surface-subtle) px-1.5 py-0.5 font-mono-num text-[10px] font-medium text-(--ink-secondary)">
-                    v{updateStatus.current_version} · {updateStatus.current_commit}
+                    {build.beta && t('베타 · ', 'Beta · ')}v{build.version}
+                    {updateStatus && !build.mismatch && ` · ${updateStatus.current_commit}`}
                   </span>
                 )}
               </div>
@@ -581,6 +584,7 @@ export default function SetupGuideModal({
               ] : undefined}
               description={updateStatus ? (
                 <>
+                  {build.mismatch && t('실행 중인 서버 ', 'Running server ')}
                   <span className="font-mono-num">v{updateStatus.current_version} ({updateStatus.current_commit})</span>
                   {' · '}<span>{INSTALL_MODE_LABELS[updateStatus.install_mode]}</span>
                   {' · '}<span>{t('마지막 확인: ', 'Last checked: ')}{formatCheckedAt(updateStatus.checked_at, ko)}</span>

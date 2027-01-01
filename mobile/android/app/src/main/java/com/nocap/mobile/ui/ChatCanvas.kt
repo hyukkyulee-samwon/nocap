@@ -165,11 +165,11 @@ internal fun ChatCanvas(
     snapshot: ThreadSnapshot?, skin: ProviderChatSkin, modifier: Modifier = Modifier,
     externalWorking: Boolean = false, live: Boolean = true,
     loadAttachment: AttachmentLoader = AttachmentLoader.None,
-    nativePreview: Boolean = false, archiveId: String? = null,
+    nativePreview: Boolean = false, archiveId: String? = null, privateMode: Boolean = false,
 ) {
     // Bookkeeping items the Mac publishes for its own use would draw as empty cards.
     val rowMemory = remember { RowMemory() }
-    val rows = remember(snapshot?.items, snapshot?.pendingApprovals) {
+    val rows = remember(snapshot?.items, snapshot?.pendingApprovals, privateMode) {
         val pending = snapshot?.pendingApprovals.orEmpty()
         rowMemory.settle(MobileTranscript.rows(snapshot?.items.orEmpty().filter(TranscriptRules::visible).map { item ->
             val waiting = item.kind in stepKinds && pending.any { request ->
@@ -178,7 +178,7 @@ internal fun ChatCanvas(
             }
             val status = if (waiting) "pending" else StepRules.statusOf(item)
             if (status == item.status) item else item.copy(status = status)
-        }))
+        }, privateMode))
     }
     val latestTurnId = remember(snapshot?.items) { snapshot?.items?.lastOrNull { it.turnId != null }?.turnId }
     val activeTurnId = if (externalWorking) latestTurnId else snapshot?.thread?.activeTurnId
@@ -251,7 +251,7 @@ internal fun ChatCanvas(
     }
     val awayFromEnd by remember { derivedStateOf { list.canScrollForward } }
     Box(modifier.fillMaxWidth()) {
-        val imageScope = if (nativePreview) archiveId?.let { "${skin.provider.name.lowercase()}.$it" }
+        val imageScope = if (privateMode) null else if (nativePreview) archiveId?.let { "${skin.provider.name.lowercase()}.$it" }
             else snapshot?.thread?.threadId?.let { "live.$it" }
         CompositionLocalProvider(LocalChatSkin provides skin, LocalChatFolder provides snapshot?.thread?.cwd,
             LocalPreviewScope provides imageScope, LocalContentColor provides skin.ink) {
@@ -640,6 +640,20 @@ private fun ChatItemBody(
     streamingReply: StreamingReply,
     loadAttachment: AttachmentLoader,
 ) {
+    if (ViewedImageRules.matches(item)) {
+        val scope = LocalPreviewScope.current
+        val preview = remember(item, scope) { ViewedImageRules.resolve(item, scope) }
+        when {
+            preview != null -> key(preview.attachmentId) {
+                InlineImage(MarkdownImageRef(preview.name, "attachment:" + preview.attachmentId), preview.name, true, skin, loadAttachment)
+            }
+            StepRules.phaseOf(item.status) in setOf(ItemPhase.Active, ItemPhase.Pending) ->
+                Text(tr("이미지 확인 중", "Viewing image"), color = skin.inkMuted, style = MaterialTheme.typography.labelMedium)
+            else -> Text(tr("이미지를 확인할 수 없습니다.", "Image unavailable."), color = skin.inkMuted,
+                style = MaterialTheme.typography.labelMedium)
+        }
+        return
+    }
     if (item.isCliSwitch) {
         Text(item.text, color = skin.inkMuted, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
         return
@@ -719,7 +733,10 @@ private fun UserMessage(
 
 /** Where a transcript gets the files of its messages. [cached] looks only on this phone; calling the loader also downloads. */
 @Stable
-internal class AttachmentLoader(val cached: suspend (String) -> File?, private val download: suspend (String) -> File?) {
+internal class AttachmentLoader(
+    val cached: suspend (String) -> File?, private val download: suspend (String) -> File?,
+    val preview: suspend (String, Int) -> Bitmap? = { _, _ -> null },
+) {
     suspend operator fun invoke(id: String): File? = download(id)
 
     companion object {
@@ -1383,6 +1400,11 @@ internal object MarkdownImageRules {
         if (!path.startsWith('/') || path.startsWith("//") || path.startsWith("/api/") ||
             path.any(Char::isISOControl) || '\\' in path || path.split('/').any { it == "." || it == ".." } ||
             path.substringAfterLast('.').lowercase() !in setOf("png", "jpg", "jpeg", "gif", "webp")) return null
+        return digestId(src, scope)
+    }
+
+    /** Hash the exact wire string, including the file URL prefix and any percent escapes. */
+    fun digestId(src: String, scope: String): String? {
         val bytes = java.security.MessageDigest.getInstance("SHA-256").digest(src.toByteArray(Charsets.UTF_8))
         val hex = "0123456789abcdef"
         val digest = buildString { for (byte in bytes) {
@@ -1716,9 +1738,25 @@ private fun InlineImage(image: MarkdownImageRef, name: String, large: Boolean, s
     var zoomed by rememberSaveable { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
     val read by produceState(InlineImageStore.cached(image.src)?.let(::ReadImage), attempt) {
-        if (value?.bitmap == null) value = ReadImage(InlineImageStore.thumbnail(image.src, loadAttachment))
+        if (value?.bitmap == null) {
+            value = null
+            value = ReadImage(InlineImageStore.thumbnail(image.src, loadAttachment))
+        }
     }
     val thumbnail = read?.bitmap
+    val previewFailed = image.src.startsWith("attachment:preview1.") && read != null && thumbnail == null
+    if (previewFailed) {
+        Surface(onClick = { attempt++ }, shape = shape, color = look?.chip ?: colors.surfaceContainerHigh) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(Icons.Outlined.BrokenImage, null, tint = muted, modifier = Modifier.size(20.dp))
+                Text(tr("이미지가 만료되었거나 열 수 없습니다.", "Image expired or unavailable."), Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall, color = muted)
+                Text(tr("다시 시도", "Retry"), style = MaterialTheme.typography.labelLarge, color = look?.accentInk ?: colors.primary)
+            }
+        }
+        return
+    }
     val tile = if (large) Modifier.widthIn(max = 420.dp).fillMaxWidth() else Modifier.width(132.dp)
     val frame = if (large && thumbnail != null) {
         Modifier.heightIn(min = 56.dp, max = 220.dp).aspectRatio(thumbnail.width.toFloat() / thumbnail.height)
@@ -1836,7 +1874,9 @@ private object InlineImageStore {
     fun cached(src: String): Bitmap? = thumbnails.get(keyOf(src))
 
     suspend fun thumbnail(src: String, loadAttachment: AttachmentLoader): Bitmap? =
-        cached(src) ?: read(src, THUMBNAIL_PX, loadAttachment)?.also { thumbnails.put(keyOf(src), it) }
+        cached(src) ?: read(src, THUMBNAIL_PX, loadAttachment)?.also {
+            if (!src.startsWith("attachment:preview1.")) thumbnails.put(keyOf(src), it)
+        }
 
     suspend fun full(src: String, loadAttachment: AttachmentLoader): Bitmap? = read(src, FULL_PX, loadAttachment)
 
@@ -1846,6 +1886,7 @@ private object InlineImageStore {
     private suspend fun read(src: String, maxDimPx: Int, loadAttachment: AttachmentLoader): Bitmap? {
         val id = MarkdownImageRules.attachmentIdOrNull(src)
         if (id != null) {
+            if (id.startsWith("preview1.")) return slots.withPermit { loadAttachment.preview(id, maxDimPx) }
             val file = loadAttachment(id) ?: return null
             return withContext(Dispatchers.IO) { decodeSampledBitmap(file.absolutePath, maxDimPx) }
         }

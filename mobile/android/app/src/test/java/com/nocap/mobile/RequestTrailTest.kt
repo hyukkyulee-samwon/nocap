@@ -32,11 +32,19 @@ class RequestTrailTest {
         assertEquals(listOf(true, true, false), turnRequests(withEcho, "t", listOf(accepted, accepted.copy(id = "two"))).map { it.recorded })
     }
 
+    @Test fun requestsBeginningWithAPathStillAppearInHistory() {
+        val prompt = "/Users/me/test.log check this"
+        val items = listOf(user("path", prompt), user("command", "/model opus"))
+        assertEquals(listOf(prompt), turnRequests(items, "t", emptyList()).map { it.text })
+    }
+
     @Test fun uncertainIsNeverTreatedAsRejectedOrSilencedByDismissingError() {
         val refused = accepted.copy(ack = CommandAckState("cmd", false, "error"))
         assertEquals(AttentionReason.Rejected, refused.deliveryProblem(null))
-        assertNull(refused.deliveryProblem("error"))
-        assertEquals(AttentionReason.Unconfirmed, refused.copy(uncertain = true).deliveryProblem("error"))
+        assertNull(refused.deliveryProblem(refused.id))
+        val again = refused.copy(id = "another", ack = CommandAckState("another", false, "error"))
+        assertEquals(AttentionReason.Rejected, again.deliveryProblem(refused.id))
+        assertEquals(AttentionReason.Unconfirmed, refused.copy(uncertain = true).deliveryProblem(refused.id))
         assertNull(accepted.deliveryProblem(null))
     }
 

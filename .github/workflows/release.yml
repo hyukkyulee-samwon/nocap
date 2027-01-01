@@ -4,10 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+      # Prereleases use manually vetted Mac and Android assets via gh only.
+      - '!v*-*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag (e.g. v1.9.31)'
+        description: 'Existing release tag (prereleases are verified only)'
         required: true
 
 permissions: {}
@@ -174,17 +176,28 @@ jobs:
       - name: Verify bundle identity, version, and arm64 architecture
         env:
           EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+          EXPECTED_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
           PLIST="nocap.app/Contents/Info.plist"
           BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
           BUNDLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
+          BUNDLE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+          APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :NocapVersion' "$PLIST")"
           if [ "$BUNDLE_ID" != "local.nocap.app" ]; then
             echo "::error::Unexpected CFBundleIdentifier: $BUNDLE_ID"
             exit 1
           fi
           if [ "$BUNDLE_VER" != "$EXPECTED_VERSION" ]; then
             echo "::error::CFBundleShortVersionString ($BUNDLE_VER) does not match tag version ($EXPECTED_VERSION)"
+            exit 1
+          fi
+          if [ "v$APP_VER" != "$EXPECTED_TAG" ]; then
+            echo "::error::NocapVersion ($APP_VER) does not match the full release tag ($EXPECTED_TAG)"
+            exit 1
+          fi
+          if [[ ! "$BUNDLE_BUILD" =~ ^[1-9][0-9]{0,3}(\.[0-9]{1,2}){0,2}$ ]]; then
+            echo "::error::Unexpected CFBundleVersion: $BUNDLE_BUILD"
             exit 1
           fi
           for BIN in "nocap.app/Contents/MacOS/nocap" "nocap.app/Contents/Resources/nocap-server"; do
@@ -204,6 +217,7 @@ jobs:
           cp nocap-macos-arm64.zip.sha256 SHA256SUMS
 
       - name: Upload build artifact
+        if: needs.validate.outputs.is_prerelease == 'false'
         uses: actions/upload-artifact@v4
         with:
           name: nocap-macos-arm64
@@ -217,6 +231,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release asset
     needs: [validate, build-macos]
+    if: needs.validate.outputs.is_prerelease == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -250,6 +265,10 @@ jobs:
           EXPECTED_SHA: ${{ needs.validate.outputs.checkout_ref }}
         run: |
           set -euo pipefail
+          if [[ "$IS_PRERELEASE" != "false" || "$TAG" != "v$VERSION" ]]; then
+            echo "::error::Only stable tags may be published by this workflow."
+            exit 1
+          fi
           LOCAL_SHA="$(awk '{print $1}' nocap-macos-arm64.zip.sha256)"
           if [[ ! "$LOCAL_SHA" =~ ^[0-9a-f]{64}$ ]]; then
             echo "::error::Invalid SHA256 digest."
@@ -293,6 +312,11 @@ jobs:
           fi
 
           if [ "$REL_EXISTS" = "true" ]; then
+            EXISTING_PRERELEASE="$(python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("prerelease")))' < "$TMP_REL")"
+            if [ "$EXISTING_PRERELEASE" != "$IS_PRERELEASE" ]; then
+              echo "::error::Existing release prerelease flag does not match tag $TAG. Refusing to add assets."
+              exit 1
+            fi
             MISSING_ASSETS=()
 
             ZIP_URL="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next((a["browser_download_url"] for a in d.get("assets",[]) if a["name"]=="nocap-macos-arm64.zip"), ""))' "$TMP_REL")"
@@ -336,13 +360,10 @@ jobs:
               "--generate-notes"
               "--verify-tag"
             )
-            if [ "$IS_PRERELEASE" = "true" ]; then
-              CREATE_ARGS+=("--prerelease" "--latest=false")
-            else
-              # Avoid demoting a newer existing Latest release when backfilling an older tag
-              LATEST_ERR="$(mktemp)"
-              if LATEST_TAG="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name' 2> "$LATEST_ERR")"; then
-                IS_OLDER="$(VERSION="$VERSION" LATEST_TAG="$LATEST_TAG" python3 - <<'PY'
+            # Avoid demoting a newer existing Latest release when backfilling an older tag
+            LATEST_ERR="$(mktemp)"
+            if LATEST_TAG="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name' 2> "$LATEST_ERR")"; then
+              IS_OLDER="$(VERSION="$VERSION" LATEST_TAG="$LATEST_TAG" python3 - <<'PY'
           import os, re
           def parse(v):
               m = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', v)
@@ -351,17 +372,16 @@ jobs:
           lat = parse(os.environ["LATEST_TAG"])
           print("true" if (cur and lat and cur < lat) else "false")
           PY
-                )"
-                if [ "$IS_OLDER" = "true" ]; then
-                  CREATE_ARGS+=("--latest=false")
-                fi
-              elif ! grep -q "HTTP 404" "$LATEST_ERR"; then
-                cat "$LATEST_ERR" >&2
-                rm -f "$LATEST_ERR"
-                exit 1
+              )"
+              if [ "$IS_OLDER" = "true" ]; then
+                CREATE_ARGS+=("--latest=false")
               fi
+            elif ! grep -q "HTTP 404" "$LATEST_ERR"; then
+              cat "$LATEST_ERR" >&2
               rm -f "$LATEST_ERR"
+              exit 1
             fi
+            rm -f "$LATEST_ERR"
             gh release create "${CREATE_ARGS[@]}"
           fi
 

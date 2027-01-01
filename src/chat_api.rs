@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path as FsPath, PathBuf},
     sync::{Arc, LazyLock, Mutex, Weak},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -1532,7 +1532,7 @@ fn recovery_error_status(err: &str) -> StatusCode {
 fn snooze_response(result: Result<i64, String>) -> Response {
     match result {
         Ok(until) => Json(json!({ "until_ms": until })).into_response(),
-        Err(e) if e == "snooze_changed" => err_json(StatusCode::CONFLICT, e),
+        Err(e) if matches!(e.as_str(), "snooze_changed" | "session_notifications_disabled") => err_json(StatusCode::CONFLICT, e),
         Err(e) if e == "snooze_storage" => err_json(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(e) => err_json(recovery_error_status(&e), e),
     }
@@ -3788,16 +3788,120 @@ impl AllMentionTracker {
 }
 
 #[derive(Deserialize)]
-pub struct PreviewImage { src: String }
+pub struct PreviewImage {
+    src: String,
+    thread_id: Option<String>,
+    codex_session_id: Option<String>,
+    view_id: Option<String>,
+}
 
 type Preview = (&'static str, Vec<u8>);
 
 /// The desktop sends a JSON body so local filenames never appear in request URLs.
 pub async fn preview_image(State(state): App, Json(req): Json<PreviewImage>) -> Response {
-    preview_response(move || {
-        let folders = state.harness.list_threads().into_iter().filter_map(|t| t.cwd);
-        read_preview(&req.src, folders)
-    }).await
+    preview_response(move || desktop_preview(&state.harness, &req)).await
+}
+
+/// A tool preview must match a structured image view in the requested
+/// conversation. A path in Markdown, a user prompt or a command is not proof.
+fn viewed_image_path(item: &ChatItem) -> Option<&str> {
+    if !matches!(item.role, ChatRole::Assistant | ChatRole::Tool)
+        || !matches!(item.status.as_deref(), None | Some("completed" | "success")) { return None; }
+    let name = item.tool_name.as_deref();
+    match item.kind {
+        ChatItemKind::Artifact if item.metadata["type"] == "imageView"
+            || (name == Some("image_view") && item.title.as_deref() == Some("Viewed image")) => {
+            item.metadata["path"].as_str().or(Some(&item.text))
+        }
+        ChatItemKind::ToolCall if matches!(name, Some("view_image" | "image_view" | "viewImage" | "imageView")) => {
+            let args = &item.metadata["arguments"];
+            args["path"].as_str().or_else(|| args["file_path"].as_str())
+        }
+        _ => None,
+    }
+}
+
+fn preview_codex_session(thread: &HarnessThreadSummary, remote: bool) -> Option<&str> {
+    if thread.provider == Provider::Codex {
+        return thread.native_resume_id.as_deref().filter(|_| !remote || !thread.detached_from_native);
+    }
+    thread.cli_sessions.iter().find(|s| s.provider == Provider::Codex && (!remote || !s.detached))
+        .and_then(|s| s.native_resume_id.as_deref())
+}
+
+fn viewed_image_id(item: &ChatItem) -> Option<&str> {
+    let field = if item.kind == ChatItemKind::Artifact { "id" } else { "call_id" };
+    item.metadata[field].as_str().filter(|id| !id.trim().is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
+}
+
+fn desktop_preview(harness: &harness::HarnessManager, req: &PreviewImage) -> Option<Preview> {
+    if req.thread_id.is_none() && req.codex_session_id.is_none() {
+        if req.view_id.is_some() { return None; }
+        return read_preview(&req.src, harness.list_threads().into_iter().filter_map(|t| t.cwd));
+    }
+    let requested = crate::session_rich::codex_image_path(&req.src)?;
+    let (cwd, items, codex_id) = match (req.thread_id.as_deref(), req.codex_session_id.as_deref()) {
+        (Some(id), None) if harness::valid_resume_id(id) => {
+            let snap = harness.get_snapshot(id)?;
+            let codex_id = preview_codex_session(&snap.thread, false).map(str::to_owned);
+            (snap.thread.cwd, snap.items, codex_id)
+        }
+        (None, Some(id)) if harness::valid_resume_id(id) => {
+            let detail = detail_under_id(models::ProviderKind::Codex, id)?;
+            (detail.summary.cwd, detail.items, Some(id.to_owned()))
+        }
+        _ => return None,
+    };
+    // APFS may supply a decomposed folder name while the CLI reports NFC.
+    // Compare in NFC, but open the original trusted root and recorded filename.
+    let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
+    let target = nfc.normalize(&requested);
+    let view_id = req.view_id.as_deref();
+    let (viewed, timestamp) = items.iter().rev().filter(|item| view_id.is_none() || viewed_image_id(item) == view_id)
+        .find_map(|item| {
+            let path = crate::session_rich::codex_image_path(viewed_image_path(item)?)?;
+            (nfc.normalize(&path) == target).then_some((path, &item.timestamp))
+        })?;
+    verified_viewed_preview(&viewed, cwd, codex_id.as_deref(), view_id, timestamp)
+}
+
+fn verified_viewed_preview(viewed: &str, cwd: Option<String>, codex_id: Option<&str>, view_id: Option<&str>, timestamp: &str) -> Option<Preview> {
+    let path = FsPath::new(viewed);
+    let mime = preview_mime(path)?;
+    let target = icu_normalizer::ComposingNormalizer::new_nfc().normalize(viewed);
+    let disk = || {
+        let viewed_at = view_id.and_then(|_| chrono::DateTime::parse_from_rfc3339(timestamp).ok()).map(SystemTime::from);
+        read_viewed_raster(path, mime, cwd, &target, viewed_at)
+    };
+    let recorded = || {
+        let id = codex_id.filter(|id| harness::valid_resume_id(id))?;
+        let (recorded_mime, bytes) = crate::sessions::codex_viewed_image(id, viewed, view_id)?;
+        (recorded_mime == mime && bytes.len() as u64 <= MAX_SWARM_SCREENSHOT_BYTES
+            && desktop_harness::matches_magic_bytes(mime, &bytes)).then_some((mime, bytes))
+    };
+    // A capture path can be overwritten between views. Prefer the precise
+    // historical result when identified, retaining the old path-only behavior.
+    if view_id.is_some() { recorded().or_else(disk) } else { disk().or_else(recorded) }
+}
+
+fn read_viewed_raster(path: &FsPath, mime: &'static str, cwd: Option<String>, target: &str, viewed_at: Option<SystemTime>) -> Option<Preview> {
+    let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
+    let Some(cwd) = cwd.filter(|dir| FsPath::new(target).starts_with(nfc.normalize(dir).as_ref())) else {
+        return read_preview_path(path, None, viewed_at);
+    };
+    let root = FsPath::new(&cwd);
+    if !valid_preview_project(root, &dirs::home_dir()?) || root == std::env::temp_dir()
+        || root == FsPath::new("/private/tmp") || cwd.split('/').any(|s| s.starts_with('.') || s == "nocap-attachments") {
+        return read_preview_path(path, None, viewed_at);
+    }
+    let relative: PathBuf = path.components().skip(root.components().count()).collect();
+    let mut capture = false;
+    for part in relative.components() {
+        let name = part.as_os_str();
+        if name == ".capture" && !capture { capture = true; }
+        else if name.to_string_lossy().starts_with('.') || name == "nocap-attachments" { return None; }
+    }
+    read_raster(root, &relative, mime, viewed_at)
 }
 
 async fn preview_response(load: impl FnOnce() -> Option<Preview> + Send + 'static) -> Response {
@@ -3811,32 +3915,56 @@ async fn preview_response(load: impl FnOnce() -> Option<Preview> + Send + 'stati
 }
 
 /// Remote previews use the paired attachment transport. Resolve a digest only from
-/// an assistant message the device can still read, never from a device-supplied path.
+/// a visible transcript item, never from a device-supplied path.
 fn shared_preview(harness: &harness::HarnessManager, id: &str) -> Option<Preview> {
     let mut fields = id.strip_prefix("preview1.")?.splitn(3, '.');
     let digest = fields.next()?;
     let source = fields.next()?;
     let chat = fields.next()?;
     if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) || !harness::valid_resume_id(chat) { return None; }
-    let (items, cwd) = if source == "live" {
+    let (items, cwd, codex_id) = if source == "live" {
         let snap = harness.get_snapshot(chat)?;
         if !snap.thread.remote_shared { return None; }
-        (snap.items, snap.thread.cwd)
+        let codex_id = preview_codex_session(&snap.thread, true).map(str::to_owned);
+        (snap.items, snap.thread.cwd, codex_id)
     } else {
         let provider = match source {
             "codex" => Provider::Codex, "claude" => Provider::Claude, "antigravity" => Provider::Antigravity,
             _ => return None,
         };
+        if provider == Provider::Codex && !harness.may_resume(provider, chat) { return None; }
         let detail = detail_under_id(provider_kind(provider), chat)?;
         let transcript = project_transcript(detail, |p, id| harness.may_resume(p, id)).ok()?;
-        (transcript.items, transcript.cwd)
+        (transcript.items, transcript.cwd, (provider == Provider::Codex).then(|| chat.to_owned()))
     };
+    // Android hashes the exact serialized path (including file:// escapes).
+    // Match first, then decode only the path recorded in this conversation.
+    if matches!(source, "live" | "codex")
+        && let Some((raw, view_id, timestamp)) = items.iter().rev().find_map(|item| {
+            let raw = viewed_image_path(item)?;
+            if raw.len() > 4096 { return None; }
+            if preview_digest_matches(raw, digest) { return Some((raw, None, &item.timestamp)); }
+            // Keep the view ID private too. NUL is not valid in either component.
+            let view_id = viewed_image_id(item)?;
+            use sha2::{Digest, Sha256};
+            let hash = Sha256::new().chain_update(view_id).chain_update([0]).chain_update(raw).finalize();
+            (format!("{hash:x}") == digest).then_some((raw, Some(view_id), &item.timestamp))
+        })
+    {
+        let viewed = crate::session_rich::codex_image_path(raw)?;
+        let session = codex_id.as_deref().filter(|id| harness.may_resume(Provider::Codex, id));
+        return verified_viewed_preview(&viewed, cwd, session, view_id, timestamp);
+    }
     let src = assistant_image(&items, digest)?;
     read_preview(src, cwd)
 }
 
-fn assistant_image<'a>(items: &'a [ChatItem], digest: &str) -> Option<&'a str> {
+fn preview_digest_matches(src: &str, digest: &str) -> bool {
     use sha2::{Digest, Sha256};
+    src.len() <= 4096 && format!("{:x}", Sha256::digest(src.as_bytes())) == digest
+}
+
+fn assistant_image<'a>(items: &'a [ChatItem], digest: &str) -> Option<&'a str> {
     for item in items.iter().rev().filter(|i| i.role == ChatRole::Assistant && i.kind == ChatItemKind::Message) {
         for image in item.text.split("![").skip(1) {
             let Some((_, raw)) = image.split_once("](") else { continue };
@@ -3846,7 +3974,7 @@ fn assistant_image<'a>(items: &'a [ChatItem], digest: &str) -> Option<&'a str> {
             } else {
                 raw.split_once(')').map(|p| p.0.split_whitespace().next().unwrap_or_default())
             };
-            if let Some(src) = src && src.len() <= 4096 && format!("{:x}", Sha256::digest(src.as_bytes())) == digest {
+            if let Some(src) = src && preview_digest_matches(src, digest) {
                 return Some(src);
             }
         }
@@ -3854,29 +3982,44 @@ fn assistant_image<'a>(items: &'a [ChatItem], digest: &str) -> Option<&'a str> {
     None
 }
 
+fn checked_preview_path(src: &str) -> Option<PathBuf> {
+    if src.len() > 4096 || !src.starts_with('/') || src.starts_with("//")
+        || src.contains('\\') || src.chars().any(char::is_control)
+        || src.split('/').any(|part| matches!(part, "." | "..")) { return None; }
+    Some(PathBuf::from(src))
+}
+
+fn valid_preview_project(path: &FsPath, home: &FsPath) -> bool {
+    path.is_absolute() && path.components().count() >= 3 && !home.starts_with(path)
+}
+
+fn preview_mime(path: &FsPath) -> Option<&'static str> {
+    if path.extension()?.eq_ignore_ascii_case("gif") { Some("image/gif") } else { swarm_screenshot_mime(path) }
+}
+
 fn read_preview(src: &str, folders: impl IntoIterator<Item = String>) -> Option<Preview> {
     let src = src.strip_prefix("file://").unwrap_or(src);
     if src.len() > 4096 || !src.starts_with('/') || src.starts_with("//") { return None; }
     let decoded = percent_encoding::percent_decode_str(src).decode_utf8().ok()?;
-    if decoded.contains('\\') || decoded.chars().any(char::is_control)
-        || decoded.split('/').any(|part| matches!(part, "." | "..")) { return None; }
-    let path = FsPath::new(decoded.as_ref());
+    read_preview_path(&checked_preview_path(&decoded)?, folders, None)
+}
+
+fn read_preview_path(path: &FsPath, folders: impl IntoIterator<Item = String>, viewed_at: Option<SystemTime>) -> Option<Preview> {
+    if path.components().any(|c| c.as_os_str() == ".capture") { return None; }
     let home = dirs::home_dir()?;
     let built_in = [std::env::temp_dir(), PathBuf::from("/tmp"), PathBuf::from("/private/tmp"),
         home.join(".codex/visualizations"), home.join(".codex/generated_images"), home.join(".gemini/antigravity/brain")];
-    let projects = folders.into_iter().map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.components().count() >= 3 && !home.starts_with(p));
+    let projects = folders.into_iter().map(PathBuf::from).filter(|p| valid_preview_project(p, &home));
     let mut roots = built_in.into_iter().chain(projects);
     let root = roots.find(|root| path.starts_with(root))?;
     let relative = path.strip_prefix(&root).ok()?;
     if relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
         || relative.starts_with("nocap-attachments") { return None; }
-    let mime = if path.extension()?.eq_ignore_ascii_case("gif") { "image/gif" } else { swarm_screenshot_mime(path)? };
-    read_raster(&root, relative, mime)
+    read_raster(&root, relative, preview_mime(path)?, viewed_at)
 }
 
 #[cfg(unix)]
-fn read_raster(root: &FsPath, relative: &FsPath, mime: &'static str) -> Option<Preview> {
+fn read_raster(root: &FsPath, relative: &FsPath, mime: &'static str, viewed_at: Option<SystemTime>) -> Option<Preview> {
     use rustix::fs::{Mode, OFlags, open, openat};
     use std::{io::Read, os::unix::fs::MetadataExt};
     // Resolve the trusted root once (/tmp is a symlink on macOS), then walk relative
@@ -3892,6 +4035,9 @@ fn read_raster(root: &FsPath, relative: &FsPath, mime: &'static str) -> Option<P
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.uid() != rustix::process::geteuid().as_raw() || meta.nlink() != 1
         || meta.len() > MAX_SWARM_SCREENSHOT_BYTES { return None; }
+    // A later capture can reuse this name. Check the opened file, never a
+    // separate path lookup that could follow a symlink or race a rename.
+    if let Some(at) = viewed_at && meta.modified().ok()? > at { return None; }
     let mut bytes = Vec::new();
     file.take(MAX_SWARM_SCREENSHOT_BYTES + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= MAX_SWARM_SCREENSHOT_BYTES && desktop_harness::matches_magic_bytes(mime, &bytes))
@@ -3899,7 +4045,7 @@ fn read_raster(root: &FsPath, relative: &FsPath, mime: &'static str) -> Option<P
 }
 
 #[cfg(not(unix))]
-fn read_raster(_: &FsPath, _: &FsPath, _: &'static str) -> Option<Preview> { None }
+fn read_raster(_: &FsPath, _: &FsPath, _: &'static str, _: Option<SystemTime>) -> Option<Preview> { None }
 
 fn swarm_screenshot_mime(path: &FsPath) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
@@ -4581,6 +4727,240 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    fn preview_key(scope: &str, raw: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("preview1.{:x}.{scope}", Sha256::digest(raw.as_bytes()))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn viewed_preview_requires_a_matching_tool_and_limits_hidden_paths_to_capture() {
+        let dir = temp_dir();
+        let project = dir.join("\u{1100}\u{1161} 소스");
+        let reported = dir.join("가 소스");
+        let mut snap = search_thread("view", true, "test");
+        snap.thread.provider = Provider::Codex;
+        snap.thread.native_resume_id = None;
+        snap.thread.settings = ProviderSettings::default_for(Provider::Codex);
+        snap.thread.cwd = Some(project.to_str().unwrap().into());
+        let jpg = b"\xff\xd8\xff\xd9";
+        let mut paths = vec![];
+        for (i, name) in ["output/2027-01-01/.capture/first%20.jpg", ".capture/second.jpg", ".capture/.private.jpg",
+            ".capture2/first.jpg", ".hidden/.capture/a.jpg", ".capture/link.jpg", ".capture/bad.jpg",
+            ".capture/failed.jpg", ".capture/.capture/nested.jpg"].iter().enumerate() {
+            let file = project.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            match i {
+                5 => std::os::unix::fs::symlink(project.join(".capture/second.jpg"), &file).unwrap(),
+                6 => std::fs::write(&file, b"not a jpeg").unwrap(),
+                _ => std::fs::write(&file, jpg).unwrap(),
+            }
+            let path = reported.join(name);
+            paths.push(path.clone());
+            if i == 1 { continue; } // Exists but was never viewed.
+            let mut item = snap.items[0].clone();
+            item.id = format!("image-{i}");
+            item.role = ChatRole::Assistant;
+            item.kind = ChatItemKind::Artifact;
+            item.tool_name = Some("image_view".into());
+            item.title = Some("Viewed image".into());
+            item.status = Some(if i == 7 { "failed" } else { "completed" }.into());
+            item.metadata = json!({"type":"imageView","path":path});
+            snap.items.push(item);
+        }
+        let mut other = search_thread("other", true, "test");
+        other.thread.cwd.clone_from(&snap.thread.cwd);
+        other.items[0].role = ChatRole::Assistant;
+        other.items[0].text = format!("![screenshot](<{}>)", paths[0].display());
+        let m = manager_with(&dir, &[snap, other]);
+        let preview = |body| desktop_preview(&m, &serde_json::from_value(body).unwrap());
+        let remote = m.remote_only();
+        let paired = |path: &FsPath| shared_preview(&remote, &preview_key("live.live-view", path.to_str().unwrap()));
+        assert_eq!(preview(json!({"src": paths[0], "thread_id":"live-view"})), Some(("image/jpeg", jpg.to_vec())));
+        assert_eq!(paired(&paths[0]), Some(("image/jpeg", jpg.to_vec())));
+        assert!(shared_preview(&remote, &preview_key("live.live-other", paths[0].to_str().unwrap())).is_none());
+        assert!(shared_preview(&remote, &format!("preview1.{}.live.live-view", paths[0].display())).is_none());
+        for path in &paths[1..] {
+            assert!(preview(json!({"src": path, "thread_id":"live-view"})).is_none(), "{path:?}");
+            assert!(paired(path).is_none(), "{path:?}");
+        }
+        assert!(preview(json!({"src": paths[0]})).is_none());
+        assert!(preview(json!({"src": paths[0], "thread_id":"unrelated"})).is_none());
+        assert!(preview(json!({"src": paths[0], "thread_id":"live-view", "codex_session_id":"ambiguous"})).is_none());
+        assert!(read_preview(project.join(".capture/second.jpg").to_str().unwrap(), [project.to_str().unwrap().into()]).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn viewed_preview_checks_saved_codex_arguments_without_a_live_thread() {
+        let dir = temp_dir();
+        let project = dir.join("app");
+        let sessions = dir.join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(project.join(".capture")).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let mut rows = vec![
+            json!({"type":"session_meta","payload":{"id":id,"cwd":project,"source":"cli"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"test"}}),
+        ];
+        let paths = [project.join(".capture/first.jpg"), project.join("public.jpg"), project.join("not-viewed.jpg")];
+        for (i, path) in paths.iter().enumerate() {
+            std::fs::write(path, b"\xff\xd8\xff\xd9").unwrap();
+            if i == 2 { continue; }
+            let args = json!({"path":path}).to_string();
+            let call = format!("c{i}");
+            rows.push(json!({"type":"response_item","payload":{"type":"function_call","name":"view_image","arguments":args,"call_id":call}}));
+            rows.push(json!({"type":"response_item","payload":{"type":"function_call_output","call_id":call,"output":"ok"}}));
+        }
+        std::fs::write(sessions.join(format!("rollout-1-{id}.jsonl")), rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let m = harness::HarnessManager::with_binaries("none", "none", "none");
+        crate::sessions::CODEX_FIXTURE_HOME.set(Some(dir.clone()));
+        let paired = paths.each_ref().map(|src| {
+            shared_preview(&m.remote_only(), &preview_key(&format!("codex.{id}"), src.to_str().unwrap())).is_some()
+        });
+        let visible = paths.map(|src| desktop_preview(&m, &PreviewImage {
+            src: src.to_str().unwrap().into(), thread_id: None, codex_session_id: Some(id.clone()), view_id: None,
+        }).is_some());
+        crate::sessions::CODEX_FIXTURE_HOME.set(None);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(visible, [true, true, false]);
+        assert_eq!(paired, visible);
+    }
+
+    #[test]
+    fn viewed_preview_uses_only_the_matching_codex_image_after_a_capture_is_removed() {
+        let dir = temp_dir();
+        let project = dir.join("project");
+        let sessions = dir.join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let path = project.join(".capture/한 글.jpg");
+        let url = format!("file://{}/.capture/%ED%95%9C%20%EA%B8%80.jpg", project.display());
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":id,"cwd":project,"source":"cli"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"test"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"c1","input":"view_image"}}),
+            json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ImageView","id":"v1","path":url}}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":[
+                {"type":"input_text","text":"ok"}, {"type":"input_image","image_url":"data:image/jpeg;base64,/9j/2Q=="}
+            ]}}),
+        ];
+        std::fs::write(sessions.join(format!("rollout-1-{id}.jsonl")), rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let mut snap = search_thread("view", false, "test");
+        snap.thread.provider = Provider::Codex;
+        snap.thread.settings = ProviderSettings::default_for(Provider::Codex);
+        snap.thread.native_resume_id = Some(id.clone());
+        snap.thread.cwd = Some(project.to_string_lossy().into_owned());
+        let mut it = snap.items[0].clone();
+        it.kind = ChatItemKind::Artifact;
+        it.role = ChatRole::Assistant;
+        it.status = Some("completed".into());
+        it.metadata = json!({"type":"imageView","path":url});
+        snap.items = vec![it];
+        let m = manager_with(&dir, std::slice::from_ref(&snap));
+        let preview = |body| desktop_preview(&m, &serde_json::from_value(body).unwrap());
+        crate::sessions::CODEX_FIXTURE_HOME.set(Some(dir.clone()));
+        let saved = preview(json!({"src":path,"codex_session_id":id}));
+        let live = preview(json!({"src":path,"thread_id":"live-view"}));
+        let unrelated = preview(json!({"src":project.join(".capture/other.jpg"),"codex_session_id":id}));
+        // A live file URL and its decoded archive path have distinct transport digests.
+        let live_key = preview_key("live.live-view", &url);
+        let archive_key = preview_key(&format!("codex.{id}"), path.to_str().unwrap());
+        let private = [&live_key, &archive_key].map(|key| shared_preview(&m.remote_only(), key));
+        snap.thread.remote_shared = true;
+        let shared = manager_with(&dir, std::slice::from_ref(&snap)).remote_only();
+        let paired = [&live_key, &archive_key].map(|key| shared_preview(&shared, key));
+        let wrong_digest = shared_preview(&shared, &preview_key("live.live-view", path.to_str().unwrap()));
+        snap.thread.detached_from_native = true;
+        let detached = shared_preview(&manager_with(&dir, &[snap]).remote_only(), &live_key);
+        crate::sessions::CODEX_FIXTURE_HOME.set(None);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(saved, Some(("image/jpeg", b"\xff\xd8\xff\xd9".to_vec())));
+        assert_eq!(live, saved);
+        assert!(unrelated.is_none());
+        assert_eq!(private, [None, None]);
+        assert!(paired.iter().all(|image| image == &saved));
+        assert!(wrong_digest.is_none() && detached.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn viewed_preview_rejects_a_newer_disk_capture_when_no_recorded_bytes_exist() {
+        let dir = temp_dir();
+        let project = dir.join("project");
+        let sessions = dir.join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(project.join(".capture")).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let path = project.join(".capture/shot.jpg");
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":id,"cwd":project,"source":"cli"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"test"}}),
+            json!({"type":"event_msg","timestamp":"2026-01-01T00:00:00Z","payload":{"type":"item_completed",
+                "item":{"type":"ImageView","id":"view1","path":path}}}),
+        ];
+        std::fs::write(sessions.join(format!("rollout-1-{id}.jsonl")), rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let m = harness::HarnessManager::with_binaries("none", "none", "none");
+        let req = serde_json::from_value(json!({"src":path,"codex_session_id":id,"view_id":"view1"})).unwrap();
+        let key = preview_key(&format!("codex.{id}"), &format!("view1\0{}", path.display()));
+        let check = |suffix: u8, secs| {
+            std::fs::write(&path, [0xff, 0xd8, 0xff, suffix]).unwrap();
+            std::fs::File::open(&path).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+            [desktop_preview(&m, &req), shared_preview(&m.remote_only(), &key)]
+        };
+        crate::sessions::CODEX_FIXTURE_HOME.set(Some(dir.clone()));
+        let before = check(b'A', 1_767_225_599);
+        let after = check(b'B', 1_767_225_601);
+        crate::sessions::CODEX_FIXTURE_HOME.set(None);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(before.iter().all(|image| *image == Some(("image/jpeg", b"\xff\xd8\xffA".to_vec()))));
+        assert_eq!(after, [None, None]);
+    }
+
+    #[test]
+    fn viewed_preview_scopes_reused_image_paths_to_the_requested_view_on_mac_and_android() {
+        let dir = temp_dir();
+        let project = dir.join("project");
+        let sessions = dir.join(".codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(project.join(".capture")).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let path = project.join(".capture/shot.jpg");
+        std::fs::write(&path, b"\xff\xd8\xffB").unwrap();
+        let mut rows = vec![
+            json!({"type":"session_meta","payload":{"id":id,"cwd":project,"source":"cli"}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"test"}}),
+        ];
+        for (view, data) in [("first", "/9j/QQ=="), ("second", "/9j/Qg==")] {
+            rows.push(json!({"type":"response_item","payload":{"type":"function_call","name":"view_image","call_id":view,"arguments":{"path":path}}}));
+            rows.push(json!({"type":"response_item","payload":{"type":"function_call_output","call_id":view,"output":[
+                {"type":"input_image","image_url":format!("data:image/jpeg;base64,{data}")}
+            ]}}));
+        }
+        std::fs::write(sessions.join(format!("rollout-1-{id}.jsonl")), rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let m = harness::HarnessManager::with_binaries("none", "none", "none");
+        let check = || ["first", "second", "unrelated"].map(|view| {
+            let desktop = desktop_preview(&m, &serde_json::from_value(json!({"src":path,"codex_session_id":id,"view_id":view})).unwrap());
+            let key = preview_key(&format!("codex.{id}"), &format!("{view}\0{}", path.display()));
+            [desktop, shared_preview(&m.remote_only(), &key)]
+        });
+        crate::sessions::CODEX_FIXTURE_HOME.set(Some(dir.clone()));
+        let overwritten = check();
+        std::fs::remove_file(&path).unwrap();
+        let removed = check();
+        let ambiguous = shared_preview(&m.remote_only(), &preview_key(&format!("codex.{id}"), path.to_str().unwrap()));
+        crate::sessions::CODEX_FIXTURE_HOME.set(None);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(removed, overwritten);
+        assert!(ambiguous.is_none());
+        for [first, second, unrelated] in [0, 1].map(|i| removed.each_ref().map(|pair| pair[i].clone())) {
+            assert_eq!(first, Some(("image/jpeg", b"\xff\xd8\xffA".to_vec())));
+            assert_eq!(second, Some(("image/jpeg", b"\xff\xd8\xffB".to_vec())));
+            assert!(unrelated.is_none());
+        }
+    }
+
     #[test]
     fn chat_bot_only_uses_reviewed_fields_and_shared_project_with_full_scope() {
         let draft = || serde_json::from_value::<remote::router::ChatBotDraft>(json!({
@@ -4629,7 +5009,7 @@ mod tests {
             thread_id: format!("live-{id}"), native_resume_id: Some(id.into()), provider,
             title: "Fixture thread".into(), cwd: None, status: ThreadRunStatus::Idle, active_turn_id: None,
             settings: ProviderSettings::default_for(provider), pending_approval_count: 0, epoch: "fixture".into(),
-            last_seq: 0, last_completed_seq: None, updated_at: "2026-01-01T00:00:00Z".into(),
+            last_seq: 0, last_completed_seq: None, last_completed_turn_id: None, updated_at: "2026-01-01T00:00:00Z".into(),
             model: None, last_error: None, remote_shared: shared, api_credit_route: None, parent_thread_id: None,
             interrupted_reason: None, native_synced_at: None, native_synced_message_count: None,
             detached_from_native: false, cli_sessions: vec![], checkout_root: None,

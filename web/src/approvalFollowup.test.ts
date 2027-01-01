@@ -1,5 +1,5 @@
 import { approvalGate, confirmFollowup, declineChoice, isQueueKey } from './components/studio/approvalFollowup';
-import { queueBaseline, queueCanSteer, queueReleased } from './components/studio/promptQueue';
+import { enqueueTurn, bindQueuedTurn, readQueues, removeQueued, queueBaseline, queueCanSteer, queueReleased } from './components/studio/promptQueue';
 import type { ApprovalRequest, ApprovalResolution, HarnessThreadSummary } from './types';
 
 const moduleName: string = 'bun:test';
@@ -59,9 +59,12 @@ test('pending approvals block automatic steering and forced dispatch, normal com
   expect(queueReleased({ ...head, forced: true }, thread)).toBe(false);
   const idle = { ...thread, active_turn_id: undefined, status: 'idle' as const, pending_approval_count: 0 };
   expect(queueReleased(head, idle)).toBe(false);
-  expect(queueReleased(head, { ...idle, last_completed_seq: 2 })).toBe(true);
-  expect(queueReleased(head, { ...idle, last_completed_seq: 2, status: 'error' })).toBe(false);
-  expect(queueReleased(head, { ...idle, last_completed_seq: 2, epoch: 'another' })).toBe(false);
+  const completed = { ...idle, last_completed_seq: 2, last_completed_turn_id: 'now' };
+  expect(queueReleased(head, { ...idle, last_completed_seq: 2 })).toBe(false);
+  expect(queueReleased(head, { ...completed, last_completed_turn_id: 'other' })).toBe(false);
+  expect(queueReleased(head, completed)).toBe(true);
+  expect(queueReleased(head, { ...completed, status: 'error' })).toBe(false);
+  expect(queueReleased(head, { ...completed, epoch: 'another' })).toBe(false);
 });
 
 test('only Option+Enter is the explicit follow-up shortcut', () => {
@@ -70,4 +73,30 @@ test('only Option+Enter is the explicit follow-up shortcut', () => {
   for (const mod of [{ altKey: false }, { shiftKey: true }, { ctrlKey: true }, { metaKey: true }]) {
     expect(isQueueKey({ ...key, ...mod })).toBe(false);
   }
+});
+
+test('approval pins late IDs before steering or waiting for completion on another device', () => {
+  const key = 'live:awaiting';
+  const running = { ...thread, status: 'running' as const, pending_approval_count: 0 };
+  for (const interrupted of [false, true]) {
+    enqueueTurn(key, { turn: { prompt: 'only for now' }, awaitingTurn: true, after: queueBaseline({ ...running, active_turn_id: undefined }) });
+    bindQueuedTurn(key, interrupted ? { ...running, status: 'idle', active_turn_id: undefined } : thread);
+    const head = readQueues()[key][0];
+    expect(queueCanSteer(head, running)).toBe(!interrupted);
+    expect(queueCanSteer(head, { ...running, active_turn_id: 'other' })).toBe(false);
+    expect(queueReleased(head, { ...running, status: 'idle', active_turn_id: undefined, last_completed_seq: 2, last_completed_turn_id: 'other' })).toBe(false);
+    removeQueued(head.id);
+  }
+});
+
+test('forcing one message after interruption does not steer its siblings into the newly started turn', () => {
+  const key = 'live:rebound';
+  for (const prompt of ['one', 'two']) enqueueTurn(key, { turn: { prompt }, awaitingTurn: true, after: queueBaseline(thread) });
+  const [one, two] = readQueues()[key];
+  const next = { ...thread, status: 'running' as const, active_turn_id: 'next', pending_approval_count: 0 };
+  removeQueued(one.id, queueBaseline(next));
+  const sibling = readQueues()[key][0];
+  expect(queueCanSteer(sibling, next)).toBe(false);
+  expect(queueReleased(sibling, { ...next, status: 'idle', active_turn_id: undefined, last_completed_seq: 7, last_completed_turn_id: 'next' })).toBe(true);
+  removeQueued(two.id);
 });

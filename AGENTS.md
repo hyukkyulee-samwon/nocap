@@ -108,6 +108,8 @@ Just like `ego-browser`, using a thin `SKILL.md` + local `nocap` CLI gives insta
    Exposes `nocap_cook_order`, `nocap_status`, `nocap_perks`, `nocap_refresh`, `nocap_api_credits`, `nocap_sessions`, `nocap_bots_status`, `nocap_switch`, and `nocap_start_5h`. Omitting `account_id` lets `nocap_switch` choose an account and makes `nocap_start_5h` target all eligible idle accounts.
 
 ## 5. Development Handoff & Hard Invariants (For Coding Agents)
+
+For features shared by Mac and Android, check both clients in the same change. The Android app has its own Compose UI, JNI client and remote routes. Check the home list and in-chat switcher for session changes. Report Mac installation, Android device verification and a public release separately.
 When continuing feature or performance work on `nocap`:
 
 1. **Zero-Injection Anti-Harness Hard Rule (NEVER VIOLATE)**:
@@ -120,6 +122,7 @@ When continuing feature or performance work on `nocap`:
      cargo clippy --all-targets -- -D warnings
      cargo test -p chat-protocol
      (cd mobile/rust-core && cargo test)
+     (cd mobile/android && ./gradlew :app:testDebugUnitTest :app:assembleDebug)
      cargo test --bin nocap
      cargo test --test zero_injection_anti_harness_guard --test cli_switch_efficiency_invariants --test harness_unit --test p0_p1_p2_invariants
      ./macos/build-app.sh   # Rebuilds web + release binary, signs nocap.app, and syncs /Applications/nocap.app

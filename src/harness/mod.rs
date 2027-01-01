@@ -2679,7 +2679,10 @@ impl HarnessManager {
                     && thread_epoch.as_ref().is_none_or(|e| *e == r.state.snapshot.epoch)
                     && approval_id.as_ref().is_none_or(|id| r.state.snapshot.pending_approvals.iter().any(|a| a.approval_id == *id))
             }),
-            MobileAlertTarget::Inbox | MobileAlertTarget::Quotas | MobileAlertTarget::Bots { .. } => true,
+            MobileAlertTarget::Inbox => alert.session_id.as_deref().is_none_or(|id| {
+                alert.provider.is_some_and(|provider| !self.has_native_session(provider, id, None))
+            }),
+            MobileAlertTarget::Quotas | MobileAlertTarget::Bots { .. } => true,
         }
     }
 
@@ -2799,17 +2802,27 @@ impl HarnessManager {
         let Some((epoch, minutes, expected)) = change else { return Ok(reminders.until(id)); };
         self.require_write()?;
         if thread.epoch != epoch { return Err("snooze_changed".into()); }
+        if minutes != 0 && !self.mobile_alerts().session_done_enabled() {
+            return Err("session_notifications_disabled".into());
+        }
         reminders.update(id, minutes, expected)
     }
 
     pub fn deliver_session_reminders(&self) {
+        self.deliver_session_reminders_with(host::notify);
+    }
+
+    fn deliver_session_reminders_with(&self, mut notify: impl FnMut(&str, &str, &str)) {
         let bus = self.mobile_alerts();
+        // Claiming removes the persisted deadline. Keep pending reminders
+        // available for cancellation or delivery when notifications resume.
+        if !bus.session_done_enabled() { return; }
         for id in bus.snoozes.claim_due(chrono::Utc::now().timestamp_millis()) {
             let Ok(thread) = self.summary(&id) else { continue; };
             if !bus.session_done_enabled() || bus.snoozes.muted(&id) { continue; }
             let title = "세션 리마인더";
             let body = "나중에 보기로 한 대화를 확인하세요.";
-            host::notify(title, body, &format!("open_thread:{id}"));
+            notify(title, body, &format!("open_thread:{id}"));
             if thread.remote_shared {
                 bus.publish(chat_protocol::MobileAlertCategory::SessionDone, Some(thread.provider), title, body,
                     chat_protocol::MobileAlertTarget::Thread { thread_id: id, thread_epoch: Some(thread.epoch), approval_id: None });
@@ -3203,9 +3216,11 @@ impl HarnessManager {
         let fingerprint = args.to_string();
         // A thread command (notably fork) is one operation across devices.
         // Recheck visibility on replay instead of creating another child on a different device.
-        let key = if args[0] == "command" { format!("thread-command:{cmd}") } else { self.command_key(cmd) };
+        let key = if args[0] == "command" { receipts::thread_command_key(cmd) } else { self.command_key(cmd) };
         let ticket = match args[0].as_str() {
             Some("send" | "steer") => self.reservation(&key, Some(id), &fingerprint),
+            Some("command") if matches!(args[1].as_str(), Some("fork" | "side" | "compact" | "review")) =>
+                self.reservation(&key, Some(id), &fingerprint),
             _ => None,
         };
         let rx = {
@@ -3408,7 +3423,7 @@ impl HarnessManager {
             checkout_root: cwd.as_deref().and_then(worktree::checkout_root),
             thread_id, native_resume_id, provider, title, cwd, status: ThreadRunStatus::Idle,
             active_turn_id: None, settings, pending_approval_count: 0, epoch: uid(), last_seq: 0,
-            last_completed_seq: None, updated_at: now(), model, last_error: None, remote_shared,
+            last_completed_seq: None, last_completed_turn_id: None, updated_at: now(), model, last_error: None, remote_shared,
             api_credit_route: None, parent_thread_id: None, interrupted_reason: None,
             native_synced_at: None, native_synced_message_count: None, detached_from_native: false,
             cli_sessions: vec![],
@@ -4406,7 +4421,8 @@ impl HarnessManager {
         if !codex::THREAD_COMMANDS.contains(&command.as_str()) { return Err("unknown_thread_command".into()); }
         let argument = argument.map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned);
         let (m, tid, args) = (self.clone(), id.to_owned(), json!(["command", command, argument]));
-        match self.dispatch(id, cmd, args, async move {
+        let operation = command.clone();
+        let receipt = self.dispatch(id, cmd, args, async move {
             let response = if matches!(command.as_str(), "fork" | "side") {
                 let ephemeral = command == "side";
                 let child = m.fork(&tid, ephemeral).await?;
@@ -4415,7 +4431,18 @@ impl HarnessManager {
                 m.thread_command(&tid, &command, argument.as_deref()).await?
             };
             Ok(Receipt::Command(Box::new(response)))
-        }).await? {
+        }).await?;
+        // A durable replay has only a child reference or an acknowledgement, never the original arguments.
+        let receipt = match (receipt, operation.as_str()) {
+            (Receipt::Created(child), name @ ("fork" | "side")) => Receipt::Command(Box::new(ThreadCommandResponse {
+                ok: true, kind: if name == "side" { "side_forked" } else { "forked" }.into(), thread: Some(*child), text: None,
+            })),
+            (Receipt::Done, name @ ("compact" | "review")) => Receipt::Command(Box::new(ThreadCommandResponse {
+                ok: true, kind: if name == "compact" { "compacted" } else { "review_started" }.into(), thread: None, text: None,
+            })),
+            (other, _) => other,
+        };
+        match receipt {
             Receipt::Command(mut r) => {
                 // A replayed child may have changed or stopped being shared since the first request.
                 if let Some(child) = &mut r.thread {
@@ -6235,6 +6262,43 @@ mod tests {
         manager.set_remote_shared(&id, false).unwrap();
         assert_eq!(reader.thread_snooze(&id, None), Err("thread_not_found".into()));
         assert_eq!(writer.thread_snooze(&id, Some((&epoch, 0, until))), Err("thread_not_found".into()));
+    }
+
+    #[test]
+    fn snooze_respects_disabled_notifications_and_preserves_existing_reminders() {
+        let manager = HarnessManager::with_binaries("no-codex", "no-claude", "no-agy");
+        let id = uid();
+        let mut thread = HarnessManager::new_summary(id.clone(), None, Provider::Codex, "Test".into(), None,
+            ProviderSettings::default_for(Provider::Codex), None, true);
+        thread.remote_shared = true;
+        let epoch = thread.epoch.clone();
+        manager.insert(thread, uid()).unwrap();
+        manager.threads_mut().get_mut(&id).unwrap().ready = true;
+        let bus = manager.mobile_alerts();
+        let mut paired = bus.subscribe();
+        let writer = manager.with_remote_scope(true, false);
+        let until = writer.thread_snooze(&id, Some((&epoch, 15, 0))).unwrap();
+        bus.set_session_done_enabled(false);
+        assert_eq!(writer.thread_snooze(&id, Some((&epoch, 60, until))), Err("session_notifications_disabled".into()));
+        assert_eq!(writer.thread_snooze(&id, Some((&epoch, 0, until))), Ok(0));
+        assert_eq!(manager.thread_snooze(&id, Some((&epoch, 15, 0))), Err("session_notifications_disabled".into()));
+        let path = std::env::temp_dir().join(format!("snooze-{}.json", uid()));
+        std::fs::write(&path, serde_json::json!({id.clone():1}).to_string()).unwrap();
+        bus.snoozes.restore(path.clone());
+        manager.deliver_session_reminders_with(|_, _, _| panic!("disabled reminder delivered"));
+        assert!(paired.try_recv().is_err());
+        assert_eq!(bus.snoozes.until(&id), 1);
+        bus.snoozes.restore(path.clone());
+        bus.set_session_done_enabled(true);
+        let mut desktop = vec![];
+        for _ in 0..2 {
+            manager.deliver_session_reminders_with(|_, _, action| desktop.push(action.to_owned()));
+        }
+        assert_eq!(desktop, [format!("open_thread:{id}")]);
+        assert!(matches!(paired.try_recv().unwrap().target, MobileAlertTarget::Thread { thread_id, .. } if thread_id == id));
+        assert!(paired.try_recv().is_err());
+        assert_eq!(bus.snoozes.until(&id), 0);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

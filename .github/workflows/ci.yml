@@ -78,6 +78,7 @@ jobs:
         run: |
           set -euo pipefail
           ./macos/build-app.sh --self-test
+          ./macos/koasr/test.sh
           BIN="$(mktemp -t nocap-shell-tests)"
           trap 'rm -f "$BIN"' EXIT
           swiftc -target "$(uname -m)-apple-macos13.0" -D NOCAP_SHELL_TESTS \

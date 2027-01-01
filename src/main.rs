@@ -5169,7 +5169,7 @@ async fn run_session_done_watcher(state: Arc<AppState>) {
                         let provider = chat_api::map_provider(summary.provider);
                         if state.harness.snoozed_native_session(provider, &summary.id, summary.resume_id.as_deref()) { continue; }
                         if !state.harness.has_native_session(provider, &summary.id, summary.resume_id.as_deref()) {
-                            state.harness.mobile_alerts().publish(chat_protocol::MobileAlertCategory::SessionDone, Some(provider), "작업 완료", "데스크톱 세션의 응답이 완료되었습니다.", chat_protocol::MobileAlertTarget::Inbox);
+                            state.harness.mobile_alerts().publish_archive_completion(provider, &summary.id);
                         }
                         if pending_batch.is_empty() { pending_deadline = Some(Instant::now() + Duration::from_secs(30)); }
                         pending_batch.push((k.clone(), summary.clone()));

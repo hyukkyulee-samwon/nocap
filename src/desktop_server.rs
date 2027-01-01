@@ -37,6 +37,15 @@ fn can_stop(busy: bool, updating: bool) -> bool {
     !busy && !updating
 }
 
+// The redemption worker can own the lock during a tick. Only a known idle
+// state should release the previous sleep assertion.
+fn redemption_needs_awake<T>(state: &tokio::sync::Mutex<T>, asserted: bool, check: impl FnOnce(&T) -> bool) -> bool {
+    match state.try_lock() {
+        Ok(attempts) => check(&attempts),
+        Err(_) => asserted,
+    }
+}
+
 // The GUI also holds an assertion while open. The server must keep the same
 // features awake if the GUI exits. -w releases the assertion even on a crash.
 fn ensure_awake(child: &mut Option<Child>, awake: bool) {
@@ -74,8 +83,8 @@ pub(super) async fn wait_for_stop(control: Option<Control>, state: &AppState) ->
             _ = tick.tick() => {
                 let busy = state.remote.is_enabled() || state.harness.active_turn_count() > 0
                     || state.bots.has_active_work();
-                let awake = busy || state.auto_redeem_state.try_lock().is_ok_and(|attempts| {
-                    super::should_keep_awake_for_banked_redeem(&state.store.read_arc(), &attempts, chrono::Utc::now())
+                let awake = busy || redemption_needs_awake(&state.auto_redeem_state, assertion.is_some(), |attempts| {
+                    super::should_keep_awake_for_banked_redeem(&state.store.read_arc(), attempts, chrono::Utc::now())
                 });
                 ensure_awake(&mut assertion, awake);
                 continue;
@@ -93,6 +102,19 @@ pub(super) async fn wait_for_stop(control: Option<Control>, state: &AppState) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redemption_lock_contention_preserves_the_current_sleep_assertion() {
+        let state = tokio::sync::Mutex::new(true);
+        let tick = |asserted| redemption_needs_awake(&state, asserted, |pending| *pending);
+        assert!(tick(false));
+        let mut guard = state.try_lock().unwrap();
+        *guard = false;
+        assert!(tick(true));
+        assert!(!tick(false));
+        drop(guard);
+        assert!(!tick(true));
+    }
 
     #[test]
     fn requests_can_only_stop_an_idle_server_outside_an_update() {

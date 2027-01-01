@@ -466,7 +466,7 @@ internal data class ThreadLink(
                     !uri.rawPath.matches(Regex("/[^/]+"))) return null
                 uri.path.removePrefix("/").takeIf(String::isNotBlank)
             } ?: return null
-            val approvalId = approvalExtra?.takeIf(String::isNotBlank) ?: return ThreadLink(id)
+            val approvalId = approvalExtra?.takeIf(String::isNotBlank) ?: return ThreadLink(id, threadEpoch = epoch?.takeIf(String::isNotBlank))
             return ThreadLink(id, approvalId, epoch, openedSeq)
         }
     }
@@ -603,6 +603,9 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     private val runtime get() = nocapApp.coreRuntime
     private val alertPrefs by lazy { application.getSharedPreferences("nocap_mobile_alerts", Context.MODE_PRIVATE) }
     private val voicePreferences = application.getSharedPreferences("nocap_voice", Context.MODE_PRIVATE)
+    internal val koAsrDownload = KoAsrDownload(viewModelScope) { progress ->
+        KoAsrModel.download(application, progress)
+    }
     // The voice controller's existing auto_speak preference is exclusively for playback.
     internal var voiceAutoSend by mutableStateOf(voicePreferences.getBoolean("auto_send", false))
         private set
@@ -760,6 +763,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     // retain its result for the originating form across navigation and rotation.
     private val commands = mutableStateMapOf<String, TrackedCommand>()
     private val receiptChecks = mutableStateMapOf<String, ReceiptCheck>()
+    private val dismissedSends = mutableStateMapOf<String, String>()
+    internal fun dismissedSend(id: String) = dismissedSends[id]
     internal fun receiptStatus(id: String) = receiptChecks[id]?.status
     private var draftProfile = device?.profile ?: LEGACY_PROFILE
     private val drafts get() = nocapApp.draftsFor(draftProfile)
@@ -1099,11 +1104,17 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         syncActiveForegroundThread()
     }
 
-    internal fun openComputerAlert(profile: String, show: () -> Unit) {
+    internal fun openComputerAlert(profile: String, deviceId: String?, show: () -> Unit) {
         viewModelScope.launch {
             val ui = session.first { it.ready && !it.busy }
-            if (ui.pairedProfile == profile && device?.profile == profile && state.value.connection.status != "auth_revoked") show()
+            if (ui.matchesAlertPairing(device, profile, deviceId) && state.value.connection.status != "auth_revoked") show()
         }
+    }
+
+    internal fun openDesktopCompletion(link: DesktopCompletion) {
+        linkVersion++
+        dismissInvite(returnToChat = false)
+        openSessionPreview(link.preview(state.value.recentSessions))
     }
 
     internal fun openThreadLink(link: ThreadLink) {
@@ -1215,7 +1226,14 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      * until the Mac reports something different, even when the core cannot
      * clear its own copy.
      */
-    fun dismissError(shown: String? = null) {
+    fun dismissError(shown: String? = null, threadId: String? = null) {
+        val ack = state.value.lastCommandAck
+        val id = threadId ?: ack?.threadId
+        val send = id?.let { commands["composer:$it"] }
+        if (id != null && send?.ack?.ok == false && !send.uncertain && send.ack.error == shown &&
+            (threadId != null || ack?.commandId == send.id)) {
+            dismissedSends[id] = send.id
+        }
         dismissedProblem = shown
         createNavigation.dismiss(shown, state.value.lastCommandAck)
         if (!opening) resumeTarget = null
@@ -1296,6 +1314,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     private fun clearPairingUi() {
         receiptChecks.clear()
+        dismissedSends.clear()
         computerRefresh?.cancel()
         computerLoading.clear()
         pendingComputerSession = null
@@ -1491,7 +1510,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
                                     computerDenied.remove(other.profile)
                                     computerIndexes[other.profile] = updated
                                 }
-                                computerAccessDenied(reply.status, reply.error) -> {
+                                computerAccessDenied(reply.status, reply.error, other.deviceId, reply.json?.computerDeviceId()) -> {
                                     computerIndexes.remove(other.profile)
                                     computerDenied[other.profile] = true
                                 }
@@ -1517,7 +1536,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { vault.rename(profile, name) }
-                refreshComputers(false)
+                refreshComputers()
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
@@ -1989,6 +2008,11 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
         val pairing = session.value
         val effectiveAllowWrite = pairing.effectiveAllowWrite(uiState)
         val effectiveAllowApprovals = pairing.effectiveAllowApprovals(uiState)
+        if (turn != null) {
+            dismissedSends.remove(turn.threadId)
+            // A retry can reuse its command ID. Invalidate cached results and any older in-flight GET.
+            receiptChecks.remove(turn.threadId)
+        }
         val allowed = if (message is WsClientMsg.ResolveApproval) effectiveAllowApprovals else effectiveAllowWrite
         val error = when {
             !allowed -> text(R.string.vm_not_allowed)
@@ -2028,11 +2052,13 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             report(text(R.string.error_cwd_required))
             return null
         }
+        val previous = commands[CREATE]
         val sent = submit(CREATE, pendingCreate(attemptId, saved[KEY_CREATE])) {
             WsClientMsg.CreateThread(it, provider, cwd, createWorktree = createWorktree,
                 settings = settings, initialPrompt = initialPrompt)
         }
-        val attempt = commands.getValue(CREATE)
+        // Busy and profile-change guards can exit submit without recording an attempt.
+        val attempt = commands[CREATE]?.takeUnless { it === previous } ?: return attemptId
         if (sent) {
             resumeTarget = null
             saved[KEY_CREATE] = attempt.message.toWireJson()
@@ -2156,7 +2182,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
      */
     fun openSessionPreview(recent: RemoteRecentSession, activeWriterOnMac: Boolean = false) {
         if (recent.providerKind == null) return
-        rememberSearchSession(recent)
+        if (recent.resumeId.isNotBlank()) rememberSearchSession(recent)
         cancelNavigation()
         sessionState.update {
             it.copy(
@@ -2631,17 +2657,50 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
     }
 
     /** The files of a chat's messages, for its transcript. */
-    internal val attachmentFiles = AttachmentLoader(cached = ::cachedAttachment, download = ::ensureAttachmentCached)
+    internal val attachmentFiles = AttachmentLoader(
+        cached = ::cachedAttachment, download = ::ensureAttachmentCached, preview = ::loadPrivatePreview,
+    )
+
+    /** The Mac verifies session membership for each view. A path can disappear or be reused
+     * after a tool call, so do not reuse the regular attachment cache for these images. */
+    private suspend fun loadPrivatePreview(id: String, maxDimPx: Int): android.graphics.Bitmap? {
+        if (!ViewedImageRules.validId(id) || quotasState.value.privacy || state.value.connection.status != "connected") return null
+        val paired = restPairing() ?: return null
+        val directory = attachmentsDir()
+        val bitmap = try {
+            withContext(Dispatchers.IO) {
+                val file = File.createTempFile("preview-", ".tmp", directory)
+                try {
+                    val result = WireJson.decodeFromString<AttachmentDownloadReply>(
+                        NativeCore.nativeDownloadAttachment(paired.endpoint, paired.bearerToken, id, file.absolutePath)
+                    )
+                    ensureActive()
+                    if (result.ok) decodeSampledBitmap(file.absolutePath, maxDimPx) else null
+                } finally {
+                    file.delete()
+                }
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+        return bitmap?.takeIf {
+            paired.samePairing(device) && !quotasState.value.privacy && state.value.connection.status == "connected"
+        }
+    }
 
     private suspend fun cachedAttachment(attachmentId: String): File? {
-        if (!AttachmentRules.validId(attachmentId)) return null
+        if (!AttachmentRules.validId(attachmentId) || attachmentId.startsWith("preview1.")) return null
         val owner = draftProfile
         val file = File(attachmentsDir(), attachmentId)
         return withContext(Dispatchers.IO) { file.takeIf { it.isFile && it.length() > 0L } }?.takeIf { owner == draftProfile }
     }
 
     suspend fun ensureAttachmentCached(attachmentId: String): File? {
-        if (!AttachmentRules.validId(attachmentId)) return null
+        if (!AttachmentRules.validId(attachmentId) || attachmentId.startsWith("preview1.")) return null
         val paired = restPairing() ?: return null
         val destination = File(attachmentsDir(), attachmentId)
         cachedAttachment(attachmentId)?.let { return it }
@@ -2817,7 +2876,7 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
 
     // NativeCore exposes fixed quota/transcript methods only. Use the paired base path and the
     // same bearer + JSON contract over HTTPS. Never follow a redirect with pairing credentials.
-    internal suspend fun threadSnooze(thread: HarnessThreadSummary, minutes: Int? = null, expected: Long = 0L): Long? {
+    internal suspend fun threadSnooze(thread: HarnessThreadSummary, minutes: Int? = null, expected: Long = 0L): SnoozeResult? {
         val ui = state.value
         if (ui.connection.status != "connected" || ui.findLiveThread(thread.threadId)?.epoch != thread.epoch) return null
         if (minutes != null && !sessionState.value.effectiveAllowWrite(ui)) return null
@@ -2830,8 +2889,8 @@ class NocapViewModel(application: Application, private val saved: SavedStateHand
             val reply = requestPairedHttpsJson(paired, if (body == null) "GET" else "POST",
                 "/api/remote/threads/" + encodedPathSegment(thread.threadId) + "/snooze", body,
                 connectTimeoutMs = 8_000, readTimeoutMs = 12_000)
-            if (!paired.samePairing(device) || reply.error != null || reply.status !in 200..299) null
-            else (reply.json?.get("until_ms") as? JsonPrimitive)?.content?.toLongOrNull()
+            if (!paired.samePairing(device)) null
+            else snoozeResult(reply.status, reply.error, (reply.json?.get("until_ms") as? JsonPrimitive)?.content?.toLongOrNull())
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) { null }

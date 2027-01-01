@@ -595,7 +595,7 @@ mod tests {
             pending_approval_count: 0,
             epoch: "ep-1".into(),
             last_seq: 4,
-            last_completed_seq: None,
+            last_completed_seq: None, last_completed_turn_id: None,
             updated_at: "2026-12-19T12:00:00Z".into(),
             model: Some("claude-sonnet".into()),
             last_error: None,

@@ -4,13 +4,37 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/nocap.app"
 export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$PATH"
 
+# Keep native build numbers above the old 1.9.34 even on a 0.x beta.
+# Apple's numeric 4.2.2 fields hold (major + 1, minor), patch and beta
+# sequence respectively. A final build sorts after every beta of its patch.
+bundle_build_version() {
+  local pattern='^(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)(-beta\.(0|[1-9][0-9]?))?$'
+  if [[ ! "$1" =~ $pattern ]]; then
+    echo "Unsupported macOS version '$1'. Expected X.Y.Z or X.Y.Z-beta.N." >&2
+    return 1
+  fi
+  local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}" patch="${BASH_REMATCH[3]}" sequence="${BASH_REMATCH[5]:-99}"
+  if (( major > 98 )) || [[ "$1" == *-beta.99 ]]; then
+    echo "Version '$1' exceeds the macOS build range. Increment the patch after beta.98." >&2
+    return 1
+  fi
+  printf '%d.%d.%d\n' "$(( (major + 1) * 100 + minor ))" "$patch" "$sequence"
+}
+
 # Exercise packaging against a disposable project with synthetic build/signing tools.
 if [[ "${1:-}" == --self-test ]]; then
   fixture="$(mktemp -d)"
   trap 'rm -rf "$fixture"' EXIT
-  mkdir -p "$fixture"/{macos,web/dist,target/release,nocap.app}
+  mkdir -p "$fixture"/{macos/koasr/native,docs/licenses,web/dist,target/release,nocap.app}
   cp "$ROOT/macos/build-app.sh" "$fixture/macos/"
+  cp "$ROOT/macos/koasr/install-model.sh" "$fixture/macos/koasr/"
+  cp "$ROOT/docs/licenses/KoASR-Model-Licenses.txt" "$fixture/docs/licenses/"
   touch "$fixture/target/release/nocap" "$fixture/nocap.app/original"
+  touch "$fixture/macos/NocapApp.swift" "$fixture/macos/koasr/Decoder.swift" "$fixture/macos/koasr/native/KoASR.h"
+  cat > "$fixture/macos/koasr/build-native.sh" <<'KOASR'
+mkdir -p "$1"
+touch "$1/libnocap_asr.a" "$1/KoASR-Engine-Licenses.txt"
+KOASR
   echo 'version = "0.0.1"' > "$fixture/Cargo.toml"
   bun() { :; }
   cargo() { [[ "$1 $2 $3" == "build --release --locked" ]] || return 1; }
@@ -24,6 +48,10 @@ if [[ "${1:-}" == --self-test ]]; then
     [[ "$1" == -target && "$2" == "$(uname -m)-apple-macos13.0" ]] || return 1
     [[ " $* " == *" -framework Speech "* && " $* " == *" -framework AVFoundation "* ]] || return 1
     [[ " $* " == *" -framework Network "* ]] || return 1
+    if [[ "$(uname -m)" == arm64 ]]; then
+      [[ " $* " == *" -D NOCAP_KOASR "* && " $* " == *"/libnocap_asr.a "* ]] || return 1
+      [[ " $* " == *"/main.swift "* && " $* " == *"/koasr/Decoder.swift "* ]] || return 1
+    fi
     [[ "$fail_step" != compile ]] || return 1
     touch "${!#}"
   }
@@ -63,7 +91,26 @@ TOML
   fail_step=none
   bash "$fixture/macos/build-app.sh"
   [[ -f "$fixture/nocap.app/Contents/MacOS/nocap" && ! -e "$fixture/nocap.app/original" && ! -e "$osascript_marker" ]]
-  [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$fixture/nocap.app/Contents/Info.plist")" == "2.4.6" ]]
+  if [[ "$(uname -m)" == arm64 ]]; then
+    [[ -f "$fixture/nocap.app/Contents/Resources/KoASR-Engine-Licenses.txt" ]]
+    cmp "$ROOT/docs/licenses/KoASR-Model-Licenses.txt" "$fixture/nocap.app/Contents/Resources/KoASR-Model-Licenses.txt"
+    cmp "$ROOT/macos/koasr/install-model.sh" "$fixture/nocap.app/Contents/Resources/install-model.sh"
+  fi
+  plist="$fixture/nocap.app/Contents/Info.plist"
+  [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" == "2.4.6" ]]
+  [[ "$(plutil -extract NocapVersion raw -o - "$plist")" == "2.4.6" ]]
+  for major in 0 1; do
+    echo "version = \"$major.9.35-beta.1\"" > "$fixture/Cargo.toml"
+    bash "$fixture/macos/build-app.sh"
+    prefix=$(( (major + 1) * 100 + 9 ))
+    [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" == "$major.9.35" ]]
+    [[ "$(plutil -extract NocapVersion raw -o - "$plist")" == "$major.9.35-beta.1" ]]
+    [[ "$(plutil -extract CFBundleVersion raw -o - "$plist")" == "$prefix.35.1" ]]
+    [[ "$(bundle_build_version "$major.9.35-beta.10")" == "$prefix.35.10" ]]
+    [[ "$(bundle_build_version "$major.9.35")" == "$prefix.35.99" ]]
+    [[ "$(bundle_build_version "$major.9.36-beta.1")" == "$prefix.36.1" ]]
+  done
+  if bundle_build_version 0.9.35-beta.99 2>/dev/null; then exit 1; fi
   exit 0
 fi
 
@@ -92,6 +139,21 @@ if [ -f "$ROOT/macos/AppIcon.icns" ]; then
   cp "$ROOT/macos/AppIcon.icns" "$STAGED_APP/Contents/Resources/AppIcon.icns"
 fi
 
+swift_inputs=("$ROOT/macos/NocapApp.swift")
+if [[ "$(uname -m)" == arm64 ]]; then
+  voice="$ROOT/macos/koasr"
+  bash "$voice/build-native.sh" "$TARGET_DIR/koasr"
+  cp "$TARGET_DIR/koasr/KoASR-Engine-Licenses.txt" "$ROOT/docs/licenses/KoASR-Model-Licenses.txt" "$STAGED_APP/Contents/Resources/"
+  install -m 0644 "$voice/install-model.sh" "$STAGED_APP/Contents/Resources/"
+  # Multi-file Swift executables require top-level statements in main.swift.
+  cp "$ROOT/macos/NocapApp.swift" "$STAGING/main.swift"
+  swift_inputs=(
+    -D NOCAP_KOASR -import-objc-header "$voice/native/KoASR.h"
+    "$STAGING/main.swift" "$voice"/*.swift "$TARGET_DIR/koasr/libnocap_asr.a"
+    -lc++ -framework Accelerate -framework Foundation -framework Metal -framework MetalKit
+  )
+fi
+
 swiftc \
   -target "$(uname -m)-apple-macos13.0" -O \
   -framework AppKit \
@@ -101,7 +163,7 @@ swiftc \
   -framework Speech \
   -framework AVFoundation \
   -framework Network \
-  "$ROOT/macos/NocapApp.swift" \
+  "${swift_inputs[@]}" \
   -o "$STAGED_APP/Contents/MacOS/nocap"
 
 APP_VERSION="$(awk '
@@ -114,7 +176,7 @@ APP_VERSION="$(awk '
   }
   END { if (pkg != "") print pkg; else if (ws != "") print ws }
 ' "$ROOT/Cargo.toml")"
-APP_VERSION="${APP_VERSION:-1.0.0}"
+BUILD_VERSION="$(bundle_build_version "$APP_VERSION")"
 
 cat > "$STAGED_APP/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -128,8 +190,10 @@ cat > "$STAGED_APP/Contents/Info.plist" << EOF
   <key>CFBundleIdentifier</key>
   <string>local.nocap.app</string>
   <key>CFBundleVersion</key>
-  <string>${APP_VERSION}</string>
+  <string>${BUILD_VERSION}</string>
   <key>CFBundleShortVersionString</key>
+  <string>${APP_VERSION%%-*}</string>
+  <key>NocapVersion</key>
   <string>${APP_VERSION}</string>
   <key>CFBundleExecutable</key>
   <string>nocap</string>

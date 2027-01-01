@@ -499,12 +499,15 @@ fn codex_line_is_unrendered(line: &str) -> bool {
     if !matches!(kind, "event_msg" | "response_item") {
         return true;
     }
-    let Some((ptype, _)) = rest
+    let Some((ptype, payload)) = rest
         .strip_prefix(",\"payload\":{\"type\":\"")
         .and_then(|rest| rest.split_once('"'))
     else {
         return false;
     };
+    if (kind, ptype) == ("event_msg", "item_completed") {
+        return !payload.contains("\"ImageView\"") && !payload.contains("\"imageView\"");
+    }
     !matches!(
         (kind, ptype),
         ("event_msg", "user_message" | "agent_message" | "agent_reasoning" | "task_complete" | "turn_aborted")
@@ -514,6 +517,29 @@ fn codex_line_is_unrendered(line: &str) -> bool {
                     | "web_search_call" | "function_call_output" | "custom_tool_call_output"
             )
     )
+}
+
+fn codex_image_tool(name: &str) -> bool {
+    matches!(name, "view_image" | "image_view" | "viewImage" | "imageView")
+}
+
+pub(crate) fn codex_image_argument(payload: &Value) -> Option<String> {
+    if !codex_image_tool(payload["name"].as_str()?.trim()) { return None; }
+    let args = parse_maybe_json_value(&payload["arguments"]);
+    let raw = args["path"].as_str().or_else(|| args["file_path"].as_str())?;
+    Some(codex_image_path(raw)?.into_owned())
+}
+
+/// Rollouts may store a local file URL. Decode exactly once, leaving
+/// percent sequences in raw filesystem paths alone.
+pub(crate) fn codex_image_path(raw: &str) -> Option<Cow<'_, str>> {
+    let path = if let Some(url) = raw.strip_prefix("file://") {
+        if !url.starts_with('/') || url.len() > 3 * 4096 || url.contains(['?', '#']) { return None; }
+        percent_encoding::percent_decode_str(url).decode_utf8().ok()?
+    } else { Cow::Borrowed(raw) };
+    if !path.starts_with('/') || path.starts_with("//") || path.len() > 4096 || path.chars().any(char::is_control)
+        || path.contains('\\') || path.split('/').any(|s| matches!(s, "." | "..")) { return None; }
+    Some(path)
 }
 
 fn parse_plan_steps(val: &Value) -> Vec<PlanStep> {
@@ -1400,6 +1426,36 @@ impl RichItemAcc {
         if user { self.push_user_message(text, ts); } else { self.push_assistant_message(text, ts, false); }
     }
 
+    // Some Codex rollouts record only a completed ImageView. Others also contain
+    // a function call for the same ID, which should occupy just one transcript row.
+    fn codex_image_completed(&mut self, item: &Value, ts: String) {
+        if self.messages_only || !matches!(item["type"].as_str(), Some("ImageView" | "imageView")) { return; }
+        let Some(call) = item["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 512) else { return };
+        let Some(path) = item["path"].as_str().and_then(codex_image_path) else { return };
+        let metadata = json!({"type":"imageView", "id":call, "path":path});
+        if let Some(id) = self.tool_id_map.get(call).cloned()
+            && let Some(existing) = self.find_item_mut(&id)
+        {
+            if existing.kind != ChatItemKind::ToolCall || !existing.tool_name.as_deref().is_some_and(codex_image_tool)
+                || matches!(existing.status.as_deref(), Some("failed" | "stopped")) { return; }
+            existing.kind = ChatItemKind::Artifact;
+            existing.tool_name = Some("image_view".into());
+            existing.title = Some("Viewed image".into());
+            existing.status = Some("completed".into());
+            existing.text = path.into_owned();
+            existing.metadata = metadata;
+            return;
+        }
+        let id = self.next_id();
+        let pushed = self.push_item(ChatItem {
+            id, turn_id: Some(self.current_turn_id()), role: ChatRole::Assistant, kind: ChatItemKind::Artifact,
+            text: path.into_owned(), title: Some("Viewed image".into()), status: Some("completed".into()),
+            tool_name: Some("image_view".into()), command: None, cwd: None, diff: None,
+            parent_tool_use_id: None, plan_steps: Vec::new(), metadata, timestamp: ts,
+        });
+        self.tool_id_map.insert(call.into(), pushed);
+    }
+
     #[optimize(speed)]
     pub(crate) fn observe_codex_line(&mut self, line: &str) {
         if codex_line_is_unrendered(line) {
@@ -1417,6 +1473,7 @@ impl RichItemAcc {
         ];
 
         match (kind, ptype) {
+            ("event_msg", "item_completed") => self.codex_image_completed(&p["item"], ts),
             ("event_msg", "user_message") => {
                 if let Some(text) = p.get("message").and_then(Value::as_str).and_then(|s| clean_content_piece(s, true)) {
                     self.push_user_message(text, ts);
@@ -1486,6 +1543,9 @@ impl RichItemAcc {
                     return;
                 }
                 let call_id = p.get("call_id").and_then(Value::as_str).map(str::to_owned);
+                if codex_image_tool(name) && call_id.as_ref().is_some_and(|id| self.tool_id_map.contains_key(id)) {
+                    return;
+                }
                 let raw_args = p.get("arguments").or_else(|| p.get("input")).unwrap_or(&Value::Null);
                 let parsed_args = parse_maybe_json_value(raw_args);
 
@@ -1589,6 +1649,11 @@ impl RichItemAcc {
                     }
                 } else {
                     let compact = program.map_or_else(|| compact_params(&parsed_args, CODEX_ARG_KEYS), |s| json!({"input":clip_chars(s, 2000)}));
+                    let mut metadata = json!({ "arguments": compact });
+                    if codex_image_tool(name)
+                        && let Some(call) = call_id.as_deref().filter(|s| !s.is_empty() && s.len() <= 512) {
+                        metadata["call_id"] = json!(call);
+                    }
                     ChatItem {
                         id,
                         turn_id,
@@ -1603,7 +1668,7 @@ impl RichItemAcc {
                         diff: None,
                         parent_tool_use_id: None,
                         plan_steps: Vec::new(),
-                        metadata: json!({ "arguments": compact }),
+                        metadata,
                         timestamp: ts,
                     }
                 };
@@ -1673,6 +1738,7 @@ impl RichItemAcc {
                 {
                     let (failed, output) = codex_output_outcome(out_val);
                     item.status = Some(if failed { "failed" } else { "completed" }.into());
+                    if item.kind == ChatItemKind::Artifact && item.tool_name.as_deref() == Some("image_view") { return; }
                     if let Some(out) = output
                         && (item.kind != ChatItemKind::FileChange || item.tool_name.as_deref() == Some("exec") || item.diff.is_none() || failed)
                     {
@@ -1706,6 +1772,38 @@ impl RichItemAcc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_image_view_completed_decodes_local_urls_once_and_merges_duplicate_calls() {
+        let path = "/project/한글 폴더/output/2027-01-01/.capture/first%20.jpg";
+        let event = r#"{"timestamp":"t","type":"event_msg","payload":{"type":"item_completed","item":{"type":"ImageView","id":"img","path":"file:///project/%ED%95%9C%EA%B8%80%20%ED%8F%B4%EB%8D%94/output/2027-01-01/.capture/first%2520.jpg"}}}"#;
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"view_image","call_id":"img","arguments":{"path":path}}}).to_string();
+        let output = r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"img","output":"ok"}}"#;
+        let render = |rows: &[&str]| {
+            let mut acc = RichItemAcc::new("s".into(), "now".into());
+            for row in rows { acc.observe_codex_line(row); }
+            acc.finish().0
+        };
+        assert_eq!(render(&[&call, output])[0].metadata, json!({"call_id":"img","arguments":{"path":path}}));
+        for rows in [&[event][..], &[event, event], &[&call, event, output], &[&call, output, event], &[event, &call, output]] {
+            let items = render(rows);
+            let [item] = items.as_slice() else { panic!("{items:?}") };
+            assert_eq!((item.kind, item.role), (ChatItemKind::Artifact, ChatRole::Assistant));
+            assert_eq!((item.title.as_deref(), item.status.as_deref(), item.tool_name.as_deref()),
+                (Some("Viewed image"), Some("completed"), Some("image_view")));
+            assert_eq!(item.text, path);
+            assert_eq!(item.metadata, json!({"type":"imageView", "id":"img", "path":path}));
+        }
+        let raw = |src| json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"ImageView","id":"img","path":src}}}).to_string();
+        assert_eq!(render(&[&raw(path)])[0].text, path);
+        for src in ["file://host/unsafe.jpg", "file:////host/unsafe.jpg", "file:///a/%2e%2e/b.jpg",
+            "file:///bad%00.jpg", "file:///bad%ff.jpg", "https://host/a.jpg", ""] {
+            assert!(render(&[&raw(src)]).is_empty());
+        }
+        assert!(render(&[&event.replace("ImageView", "ImageGeneration")]).is_empty());
+        assert!(render(&[&event.replace("item_completed", "item_started")]).is_empty());
+        assert_eq!(render(&[event, &event.replace("\"img\"", "\"img2\"")]).len(), 2);
+    }
 
     #[test]
     fn exec_programs_display_literal_commands_patches_or_the_source() {

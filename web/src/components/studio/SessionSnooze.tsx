@@ -32,7 +32,11 @@ export function SessionSnooze({ id, epoch, ko, notify, className }: {
       const { until_ms } = await api.sessionSnooze(id, { epoch, minutes, expected_until_ms: until });
       notify(until_ms ? (ko ? time(until_ms) + '에 다시 알려드릴게요.' : 'Reminder set for ' + time(until_ms))
         : ko ? '알림 예약을 취소했습니다.' : 'Reminder cancelled.');
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('session_notifications_disabled')) {
+        notify(ko ? '설정에서 세션 완료 알림을 켠 뒤 다시 예약해 주세요.' : 'Turn on session completion notifications in Settings to schedule a reminder.');
+        return;
+      }
       notify(ko ? '저장 여부를 확인하지 못했습니다. 예약 시간을 다시 확인하세요.' : 'Could not confirm the change. Check the reminder again.');
     } finally {
       saving.current = false; setBusy(false); close();

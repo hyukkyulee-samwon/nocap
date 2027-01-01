@@ -11,6 +11,7 @@ internal object MobileTranscript {
 
     fun detail(item: ChatItem, next: ChatItem? = null): Boolean {
         if (item.isFromUser || item.isLocal || item.kind == "error" || item.isCliSwitch) return false
+        if (ViewedImageRules.matches(item)) return false
         if (item.kind in stepKinds || item.kind == "diff" || item.kind == "plan") return true
         val meta = item.metadata as? JsonObject
         if (item.kind == "artifact" && (item.title == "Viewed image" || (meta?.get("type") as? JsonPrimitive)?.content == "imageView")) return true
@@ -24,7 +25,8 @@ internal object MobileTranscript {
             !next.isLocal && !next.isCliSwitch)
     }
 
-    fun rows(items: List<ChatItem>): List<List<ChatItem>> = buildList {
+    fun rows(source: List<ChatItem>, privateMode: Boolean = false): List<List<ChatItem>> = buildList {
+        val items = if (privateMode) source.filterNot(ViewedImageRules::matches) else source
         var start = 0
         while (start < items.size) {
             val first = items[start]

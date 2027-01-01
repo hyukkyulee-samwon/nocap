@@ -1,7 +1,8 @@
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { ChatItem } from './types';
+import type { ChatItem, HarnessThreadSummary } from './types';
 import ChatItemRenderer, { ChatMessage, PlanCard } from './components/studio/ChatItemRenderer';
+import RequestTrail from './components/studio/RequestTrail';
 
 interface BunMatchers { toBe(expected: unknown): void; toEqual(expected: unknown): void; toContain(expected: string): void; not: BunMatchers; }
 interface BunTestApi {
@@ -130,6 +131,43 @@ describe('Chat turns readability & Korean line-wrapping', () => {
     expect(markup).toContain('mt-1.5 text-[11px] text-[var(--ink-muted)]/80');
   });
 
+  test('the instruction disclosure keeps all original messages in order without a second preview', () => {
+    const thread = { thread_id: 'finished', title: 'Project', provider: 'codex', status: 'idle', epoch: 'a' } as HarnessThreadSummary;
+    const items = Array.from({ length: 5 }, (_, i) => userMsg('u' + i, '원문 ' + (i + 1)));
+    const tree = createInteractiveTree(() => <RequestTrail thread={thread} items={items} ko refresh={async () => {}}/>);
+    const collapsed = tree.renderPass();
+    expect(collapsed).toContain('보낸 지시 5');
+    expect(collapsed).toContain('원문 5');
+    expect(collapsed).not.toContain('원문 1');
+    tree.states[0] = true;
+    const expanded = tree.renderPass();
+    expect(expanded).toContain('aria-expanded="true"');
+    expect(expanded).toContain('codex · Project');
+    expect(expanded.match(/원문 \d/g)).toEqual(items.map(i => i.text));
+  });
+
+  test('a single finished edit reveals its original path and patch when selected', () => {
+    const edit = make('edit', { kind: 'file_change', title: 'app.ts', diff: '--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-old\n+new\n' });
+    let selection: { id: string } | undefined;
+    const tree = createInteractiveTree(() => <ChatItemRenderer items={[edit]} provider="codex" ko streaming={false} selection={selection}/>);
+    const collapsed = tree.renderPass();
+    expect(collapsed).not.toContain('app.ts');
+    expect(collapsed).not.toContain('+new');
+    selection = { id: edit.id };
+    tree.renderPass();
+    const expanded = tree.renderPass();
+    expect(expanded).toContain('app.ts');
+    expect(expanded).toContain('+new');
+    expect(expanded).toContain('>+1<');
+  });
+
+  test('a running command still opens its output when the agent gave it no description', () => {
+    const command = make('cmd', { command: 'bun test', text: 'Running tests', status: 'running' });
+    const row = (item: ChatItem) => renderToStaticMarkup(<ChatItemRenderer items={[item]} provider="claude" ko streaming/>);
+    expect(row(command)).toContain('aria-expanded="true"');
+    expect(row({ ...command, title: 'Run the tests' })).toContain('aria-expanded="false"');
+  });
+
   test('collapsed ActivityGroup renders calm low-noise bar when healthy and switches to bordered card when open or halted', () => {
     const stepA = make('s1', { command: 'ls -la', title: 'List workspace' });
     const stepB = make('s2', {
@@ -137,7 +175,7 @@ describe('Chat turns readability & Korean line-wrapping', () => {
       diff: '--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1,2 @@\n-old\n+new\n+line\n',
     });
 
-    // 1. Healthy collapsed ActivityGroup -> calm low-noise bar, preserves button, aria-expanded, aria-controls, counts, breakdown, DiffStat
+    // 1. The collapsed bar shows the kinds of work, without line counts.
     let selection: { id: string } | undefined;
     const tree = createInteractiveTree(() => (
       <ChatItemRenderer items={[stepA, stepB]} provider="claude" ko={false} streaming={false} selection={selection}/>
@@ -153,8 +191,9 @@ describe('Chat turns readability & Korean line-wrapping', () => {
     expect(collapsed).toContain('2 steps');
     expect(collapsed).toContain('1 command');
     expect(collapsed).toContain('1 edit');
-    expect(collapsed).toContain('+2');
-    expect(collapsed).toContain('−1');
+    expect(collapsed).not.toContain('>+2<');
+    expect(collapsed).not.toContain('>−1<');
+    expect(collapsed).not.toContain('src/app.ts');
 
     // 2. Selecting a step inside ActivityGroup triggers useReveal -> setOpen(true), switching section to bordered card
     selection = { id: 's1' };
@@ -165,6 +204,8 @@ describe('Chat turns readability & Korean line-wrapping', () => {
     expect(expandedSectionClass).toContain('bg-[var(--chat-card-bg)]');
     expect(expanded).toContain('aria-expanded="true"');
     expect(expanded).toContain('aria-hidden="false"');
+    expect(expanded).toContain('>+2<');
+    expect(expanded).toContain('>−1<');
 
     // 3. Toggling open back to false collapses ActivityGroup back into the calm low-noise bar
     selection = undefined;

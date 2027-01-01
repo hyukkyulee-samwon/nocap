@@ -3,7 +3,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { api } from './api';
 import type { ApprovalRequest, ChatItem, ProviderCapabilities, ProviderKind, RemoteStatus, SwarmSnapshot } from './types';
 import MarkdownContent, { isLocalPreview, renderMarkdownLink, safeMarkdownUrlTransform, type NocapCustomLinkDetail } from './components/MarkdownContent';
-import { decodeFileUriPath } from './components/SessionsView';
+import { decodeFileUriPath, turnDiff } from './components/SessionsView';
+import RequestTrail from './components/studio/RequestTrail';
 import SwarmBoardModal from './components/studio/SwarmBoardModal';
 import ChatItemRenderer, { failedPatchMessage } from './components/studio/ChatItemRenderer';
 import ProviderControlsBar, { apiCreditSettings, apiDefaultModel, apiEfforts, codexApiDefault, defaultSettingsFor } from './components/studio/ProviderControlsBar';
@@ -58,6 +59,40 @@ const edit: ChatItem = { id: 'edit', role: 'tool', kind: 'file_change', status: 
 const command: ChatItem = { id: 'cmd', role: 'tool', kind: 'command', status: 'completed', text: '', timestamp: '' };
 const chat = (items: ChatItem[], ko: boolean, provider: ProviderKind = 'codex') =>
   renderToStaticMarkup(<ChatItemRenderer items={items} provider={provider} ko={ko} streaming={false}/>);
+
+test('a large finished turn ends with its instructions, keeping file stats and patches in review', () => {
+  const thread = { thread_id: 'summary', epoch: 'epoch', title: 'Project name', provider: 'codex', status: 'idle' } as StudioSnapshot['thread'];
+  const prompts = Array.from({ length: 5 }, (_, i): ChatItem => ({
+    id: 'user-' + i, role: 'user', kind: 'message', text: 'Request number ' + (i + 1), turn_id: 'turn', timestamp: '2026-01-01T00:00:00Z',
+  }));
+  const edits = Array.from({ length: 58 }, (_, i): ChatItem => ({
+    ...edit, id: 'edit-' + i, turn_id: 'turn', status: 'completed', diff: diff.replaceAll('f.ts', 'candidate/file-' + i + '.ts'),
+  }));
+  const answer: ChatItem = { id: 'answer', turn_id: 'turn', role: 'assistant', kind: 'message', status: 'completed', text: 'Finished.', timestamp: '2026-01-01T01:52:00Z' };
+  const items = [...prompts, ...edits, answer];
+  for (const ko of [false, true]) {
+    const html = chat(items, ko);
+    expect(html).toContain(ko ? '1시간 52분 동안 작업함' : 'Worked for 1h 52m');
+    for (const clutter of ['변경된 파일', 'Changed files', '모두 펼치기', 'Expand all', 'candidate/file-', '>+58<', '>−58<']) {
+      expect(html).not.toContain(clutter);
+    }
+    const trail = (items: ChatItem[], props: Partial<typeof thread> = {}, privacy = false) =>
+      renderToStaticMarkup(<RequestTrail items={items} thread={{ ...thread, ...props }} ko={ko} privacy={privacy} refresh={async () => {}}/>);
+    const sent = trail(items);
+    expect(sent).toContain(ko ? '보낸 지시 5' : 'Instructions 5');
+    expect(sent).toContain('Request number 5');
+    expect(sent).not.toContain(thread.title);
+    expect(trail(items, { parent_thread_id: 'original' })).toContain(thread.title);
+    expect(trail(items, {}, true)).not.toContain('Request number');
+    const single = [prompts[0], edits[0], answer];
+    expect(trail(single)).toContain('Request number 1');
+    expect(trail(single, { status: 'running', active_turn_id: 'turn' })).toBe('');
+    expect(chat(single, ko)).not.toContain('>+1<');
+    expect(chat(single, ko)).not.toContain('+after');
+  }
+  const review = turnDiff({ items });
+  for (let i = 0; i < 58; i++) expect(review).toContain('candidate/file-' + i + '.ts');
+});
 
 test('textless Codex limit errors show the localized usage message without internal codes', () => {
   for (const ko of [false, true]) {
@@ -130,19 +165,24 @@ test('saved stopped edits use the interrupted label and count, without claiming 
     expect(group).not.toContain(heading);
     expect(group).not.toContain('>+1<');
     const mixed = chat([edit, { ...edit, id: 'done', status: 'completed' }], ko);
-    expect(mixed).toContain('>+1<');
+    expect(mixed).not.toContain('>+1<');
+    expect(mixed).toContain(ko ? '중단 1개' : '1 stopped');
     expect(mixed).not.toContain('>+2<');
     expect(chat([command, { ...edit, status: 'failed' }], ko)).not.toContain('>−1<');
-    expect(chat([command, { ...edit, status: 'completed' }], ko)).toContain(heading);
+    expect(chat([command, { ...edit, status: 'completed' }], ko)).not.toContain(heading);
   }
 });
 
-test('Claude edit requests only appear in Changed files after the tool succeeds', () => {
+test('Claude edit requests keep their step and no longer gain a file summary on success', () => {
   const block = { type: 'tool_use', name: 'Edit', input: { file_path: '/tmp/edit.ts' } };
   const request: ChatItem = { ...command, kind: 'tool_call', tool_name: 'Edit', metadata: { block } };
   expect(chat([request], false, 'claude')).not.toContain('Changed files');
   const done = { ...request, metadata: { block, tool_result: { type: 'tool_result' } } };
-  expect(chat([done], false, 'claude')).toContain('Changed files');
+  const finished = chat([done], false, 'claude');
+  expect(finished).not.toContain('Changed files');
+  expect(finished).toContain('File edit');
+  expect(finished).not.toContain('/tmp/edit.ts');
+  expect(finished).toContain('aria-expanded="false"');
 });
 
 test('an interrupted plan step is distinct from a pending step in both languages', () => {

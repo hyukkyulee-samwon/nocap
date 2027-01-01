@@ -47,6 +47,7 @@ internal class NextTurnRequest(
         if (thread.activeTurnId == source.activeTurnId && thread.activeTurnId != null &&
             thread.status in setOf("running", "needs_approval")) return FollowUpStep.Wait
         if (thread.activeTurnId != null || thread.status != "idle" || thread.awaitingApproval ||
+            source.activeTurnId == null || thread.lastCompletedTurnId != source.activeTurnId ||
             (thread.lastCompletedSeq ?: 0uL) <= source.lastSeq) return FollowUpStep.KeepDraft
         return FollowUpStep.Send
     }

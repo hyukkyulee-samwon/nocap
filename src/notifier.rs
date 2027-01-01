@@ -693,6 +693,14 @@ fn enqueue_reset_notification(reset: ResetNotice, title: &str, body: &str) {
     enqueue_notification_with_target(title, body, "open_dashboard", None, Some(reset), true);
 }
 
+// Two chats can finish with the same title and description in the same poll.
+fn notification_destination(action: &str, session: Option<&NotificationSessionTarget>) -> String {
+    match session {
+        Some(target) => format!("{action}:{:?}:{}", target.provider, target.session_id),
+        None => action.to_owned(),
+    }
+}
+
 fn enqueue_notification_with_target(
     title: &str,
     body: &str,
@@ -707,7 +715,8 @@ fn enqueue_notification_with_target(
         if q.recent.len() > 64 {
             q.recent.retain(|_, t| now.duration_since(*t) < BURST_DEDUP_WINDOW);
         }
-        let key = (action.to_owned(), title.to_owned(), body.to_owned(), reset.clone());
+        let destination = notification_destination(action, session_target.as_ref());
+        let key = (destination, title.to_owned(), body.to_owned(), reset.clone());
         if dedup && q.recent.get(&key).is_some_and(|t| now.duration_since(*t) < BURST_DEDUP_WINDOW) {
             None
         } else {
@@ -1475,6 +1484,24 @@ mod tests {
     fn perk_alerts(a: &[(String, String)]) -> Vec<&(String, String)> { a.iter().filter(|(t, _)| t.starts_with("🎁 ") && t.contains("API 크레딧")).collect() }
     fn svc(ind: &str, desc: &str, at: DateTime<Utc>) -> ServiceStatusItem {
         ServiceStatusItem { provider: ProviderKind::Claude, name: "Claude".into(), indicator: ind.into(), description: desc.into(), url: "https://status.claude.com".into(), updated_at: at }
+    }
+
+    #[test]
+    fn identical_completion_text_only_coalesces_for_the_same_destination() {
+        let mut target = NotificationSessionTarget {
+            provider: ProviderKind::Claude, session_id: "first".into(), resume_id: None,
+            cwd: None, bundle_id: None, deep_link_url: None, claude_profile_dir: None,
+        };
+        let key = |t: &NotificationSessionTarget| notification_destination("open_session_chat", Some(t));
+        let first = key(&target);
+        target.cwd = Some("/example".into());
+        assert_eq!(first, key(&target));
+        target.session_id = "second".into();
+        assert_ne!(first, key(&target));
+        target.session_id = "first".into();
+        target.provider = ProviderKind::Codex;
+        assert_ne!(first, key(&target));
+        assert_ne!(notification_destination("open_thread:a", None), notification_destination("open_thread:b", None));
     }
 
     #[test]

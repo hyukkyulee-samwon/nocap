@@ -1,8 +1,17 @@
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+// The app version belongs to the Rust package, not the private web package.
+const manifest = readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8');
+const readVersion = (section: RegExp) => manifest.split(section)[1]?.split(/^\[/m)[0]
+  ?.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+const appVersion = readVersion(/^\[package\]\s*$/m) ?? readVersion(/^\[workspace\.package\]\s*$/m);
+if (!appVersion) throw new Error('Missing nocap version in Cargo.toml');
+
 export default defineConfig({
+  define: { __NOCAP_WEB_VERSION__: JSON.stringify(appVersion) },
   plugins: [react(), tailwindcss()],
   build: {
     rollupOptions: {

@@ -25,13 +25,17 @@ internal fun ComputerMenu(studio: NocapViewModel, home: Boolean = false, onLeave
     val profile = session.pairedProfile ?: return
     var shown by remember(profile) { mutableStateOf(false) }
     val active = studio.computers.firstOrNull { it.id == profile }
-    val title = if (home && studio.computers.size < 2) "nocap" else
+    val showBrand = home && studio.computers.size < 2
+    val title = if (showBrand) "nocap" else
         active?.name?.takeUnless { quotas.privacy } ?: tr("컴퓨터", "Computers")
     Row(Modifier.heightIn(min = 48.dp).clickable(onClickLabel = tr("컴퓨터별 세션", "Sessions by computer")) { shown = true },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         if (!home) Icon(Icons.Default.Computer, null, Modifier.size(18.dp))
-        Text(title, Modifier.weight(1f, fill = false), style = if (home) MaterialTheme.typography.titleLarge else MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Column(Modifier.weight(1f, fill = false)) {
+            Text(title, style = if (home) MaterialTheme.typography.titleLarge else MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (showBrand && betaBuild) InstrumentLabel(tr("베타", "Beta"), color = MaterialTheme.colorScheme.primary)
+        }
         Icon(Icons.Default.ExpandMore, tr("컴퓨터 전환", "Switch computer"), Modifier.size(19.dp))
     }
     if (!shown) return
@@ -57,6 +61,7 @@ internal fun ComputerMenu(studio: NocapViewModel, home: Boolean = false, onLeave
             LazyColumn(Modifier.weight(1f, fill = false)) {
                 for ((position, host) in studio.computers.withIndex()) {
                     val selected = host.id == profile
+                    val canOpen = selected || canChange
                     val live = selected && current.connection.status == "connected"
                     val denied = studio.computerDenied[host.id] == true || (selected && current.connection.status == "auth_revoked")
                     val data = if (denied) null else if (live) index else studio.computerIndexes[host.id]
@@ -70,7 +75,7 @@ internal fun ComputerMenu(studio: NocapViewModel, home: Boolean = false, onLeave
                     }
                     item(key = host.id) {
                         Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Row(Modifier.weight(1f).heightIn(min = 54.dp).clickable(enabled = canChange) {
+                            Row(Modifier.weight(1f).heightIn(min = 54.dp).clickable(enabled = canOpen) {
                                 leave(); studio.selectComputer(host.id)
                             }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Icon(if (selected) Icons.Default.CheckCircle else Icons.Default.Computer, null, tint = MaterialTheme.colorScheme.primary)
@@ -87,7 +92,7 @@ internal fun ComputerMenu(studio: NocapViewModel, home: Boolean = false, onLeave
                     }
                     if (data != null && !quotas.privacy) {
                         items(data.rows.take(5)) { row ->
-                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = canChange) {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = canOpen) {
                                 leave(); studio.selectComputer(host.id, row)
                             }.padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -100,7 +105,7 @@ internal fun ComputerMenu(studio: NocapViewModel, home: Boolean = false, onLeave
                             }
                         }
                         if (data.rows.size > 5) item {
-                            TextButton(enabled = canChange, onClick = { leave(); studio.selectComputer(host.id) }) {
+                            TextButton(enabled = canOpen, onClick = { leave(); studio.selectComputer(host.id) }) {
                                 Text(tr("세션 전체 보기", "View all sessions") + "  ›")
                             }
                         }

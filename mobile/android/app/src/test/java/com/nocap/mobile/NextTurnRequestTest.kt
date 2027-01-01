@@ -18,7 +18,7 @@ class NextTurnRequestTest {
     )
     private val request = NextTurnRequest(source, listOf(approval), "하나 더", null)
     private val done = source.copy(activeTurnId = null, pendingApprovalCount = 0uL, status = "idle",
-        lastSeq = 14uL, lastCompletedSeq = 12uL)
+        lastSeq = 14uL, lastCompletedSeq = 12uL, lastCompletedTurnId = "a")
 
     @Test fun onlyExplicitOfferedDeclineCanBeUsed() {
         assertEquals("decline", request.decline)
@@ -51,6 +51,13 @@ class NextTurnRequestTest {
             source.copy(activeTurnId = "another"), source.copy(status = "stopping"))) {
             assertEquals(FollowUpStep.KeepDraft, request.step(invalid))
         }
+    }
+
+    @Test fun missedInterruptionAndLaterSuccessCannotReleaseAnOlderInstruction() {
+        assertEquals(FollowUpStep.KeepDraft, request.step(done.copy(lastCompletedTurnId = "unrelated")))
+        assertEquals(FollowUpStep.KeepDraft, request.step(done.copy(lastCompletedTurnId = null)))
+        val wire = WireJson.encodeToString(HarnessThreadSummary.serializer(), done)
+        assertEquals(FollowUpStep.Send, request.step(WireJson.decodeFromString<HarnessThreadSummary>(wire)))
     }
 
     @Test fun keyboardQueueCannotSilentlyWithdrawAnApproval() {

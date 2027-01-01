@@ -5,6 +5,7 @@ import type { AttachmentKind, ChatAttachmentMeta, ChatItem, JsonValue, PlanStep,
 import { formatShortDate } from '../../utils';
 import { BrokenImage, ImageLightbox, type LightboxItem } from '../ImageLightbox';
 import { LazyMarkdownContent } from '../LazyMarkdownContent';
+import { isLocalPreview, LocalImagePreview } from '../LocalImagePreview';
 import { attachmentKindLabel, formatAttachmentSize, inferAttachmentKind } from './ComposerExtras';
 import { DiffStat, UnifiedDiff } from './DiffDrawer';
 import { isChangePhase, phaseOf, type Phase } from './itemPhase';
@@ -62,12 +63,12 @@ export const PlanCard = memo(function PlanCard({ steps, text, ko, streaming = tr
 
 const msgAction = 'inline-flex min-h-7 items-center gap-1 rounded-md px-1.5 enabled:cursor-pointer enabled:hover:bg-[var(--surface-hover)] enabled:hover:text-[var(--ink)] focus-visible:outline focus-visible:outline-1 disabled:opacity-50';
 
-function CopyButton({ text, ko }: { text: string; ko: boolean }) {
+function CopyButton({ text, ko, label }: { text: string; ko: boolean; label?: string }) {
   const [fb, setFb] = useState<{ copied: boolean }>();
   useEffect(() => { if (!fb) return; const t = window.setTimeout(() => setFb(undefined), 1500); return () => clearTimeout(t); }, [fb]);
   const Icon = fb?.copied ? Check : fb ? TriangleAlert : Copy;
   return <button type="button" className={msgAction} onClick={async () => { try { await navigator.clipboard.writeText(text); setFb({ copied: true }); } catch { setFb({ copied: false }); } }}>
-    <Icon size={12} aria-hidden="true"/><span aria-live="polite">{fb?.copied ? L(ko, 'Copied', '복사됨') : fb ? L(ko, 'Copy failed', '복사 실패') : L(ko, 'Copy', '복사')}</span>
+    <Icon size={12} aria-hidden="true"/><span aria-live="polite">{fb?.copied ? L(ko, 'Copied', '복사됨') : fb ? L(ko, 'Copy failed', '복사 실패') : label ?? L(ko, 'Copy', '복사')}</span>
   </button>;
 }
 
@@ -619,16 +620,22 @@ export function failedPatchMessage(phase: Phase | undefined, text: string, patch
 const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, children }: { item: ChatItem; provider: ProviderKind; ko: boolean; streaming: boolean; children?: ReactNode }) {
   const [choice, setChoice] = useState<boolean>(), [raw, setRaw] = useState(false), hasChildren = Children.count(children) > 0;
   useReveal([item], setChoice);
-  const { icon, name, say, detail, call, runsCommand: isCmd, command, output: legacyOut } = toolSummary(item, provider, ko, streaming);
+  const summary = toolSummary(item, provider, ko, streaming);
+  const { runsCommand: isCmd, command, output: legacyOut } = summary;
   const text = item.text || legacyOut || '', status = statusOf(item), phase = phaseOf(status), patch = stepDiff(item), stats = subagentStats(item, ko);
-  const folded = useContext(FoldContext).has(item.id), patchLines = countLines(patch);
+  const folded = useContext(FoldContext).has(item.id), nested = useContext(IndentContext) > 0;
+  // Keep finished edits behind their disclosure. A deliberate reveal or a
+  // failed edit still shows the patch where the work happened.
+  const previewEdit = (streaming || nested || phase === 'failed') && countLines(patch) <= AUTO_DIFF_LINES;
   // A running command opens to show its output, but not when the agent has put into words what it does.
   const open = choice ?? ((hasChildren && !folded)
-    || ((item.kind === 'file_change' || item.kind === 'diff' || Boolean(patch)) && patchLines <= AUTO_DIFF_LINES)
-    || ((item.kind === 'command' || Boolean(isCmd) || runsCommand(item)) && ((streaming && isActivePhase(phase) && !say) || phase === 'failed')));
+    || ((item.kind === 'file_change' || item.kind === 'diff' || Boolean(patch)) && previewEdit)
+    || ((item.kind === 'command' || Boolean(isCmd) || runsCommand(item)) && ((streaming && isActivePhase(phase) && !summary.say) || phase === 'failed')));
   const lines = provider === 'claude' && !patch && (item.kind === 'tool_call' || item.kind === 'command') ? text.trim().split('\n') : [];
   const preview = lines[0] ? <><pre className={outCls + ' max-h-[5.2em] overflow-hidden'}>{lines.slice(0, 3).join('\n').slice(0, 480)}</pre>{lines.length > 3 && <p className="text-[var(--ink-muted)]">{L(ko, `… +${lines.length - 3} lines`, `… +${lines.length - 3}줄`)}</p>}</> : undefined;
   const failure = failedPatchMessage(phase, item.text, patch);
+  const { icon, name, say, detail, call } = summary.icon === Pencil && !open && !streaming && !nested && phase === 'done' && (patch || item.metadata)
+    ? { ...summary, name: L(ko, 'File edit', '파일 수정'), say: undefined, detail: undefined, call: false } : summary;
   const content: ReactNode = patch ? <>{failure && <pre className={outCls + ' max-h-60'}>{failure}</pre>}<UnifiedDiff diff={patch} ko={ko}/></>
     : (item.kind === 'command' || Boolean(isCmd) || runsCommand(item) || command) && (command || item.cwd || text) ? <div className="overflow-hidden rounded-[8px] border border-[var(--chat-term-border)] bg-[var(--chat-term-bg)] font-mono text-[11.5px] leading-relaxed text-[var(--chat-term-ink)]">
       {command && <p className="whitespace-pre-wrap break-all border-b border-dashed border-[var(--chat-term-border)] px-3 py-2"><span aria-hidden="true" className="select-none text-[var(--chat-term-muted)]">$ </span>{command}</p>}
@@ -636,7 +643,7 @@ const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, childre
       {text && <pre className="max-h-96 overflow-auto p-3">{text}</pre>}
     </div> : text ? (item.kind === 'subagent' || item.kind === 'reasoning' ? <LazyMarkdownContent compact text={text}/> : <pre className={outCls + ' max-h-60'}>{text}</pre>) : undefined;
   return <Step ko={ko} streaming={streaming} icon={icon} name={name} say={say} detail={detail} call={call} status={status} denied={isAutoDenied(item, provider)}
-    duration={stats ? undefined : durationOf(item)} stat={patch ? <DiffStat diff={patch}/> : stats && <span title={stats} className="min-w-0 shrink-[99] truncate font-[family-name:var(--chat-font)] text-[11.5px] text-[var(--ink-muted)]">{stats}</span>}
+    duration={stats ? undefined : durationOf(item)} stat={patch ? open && <DiffStat diff={patch}/> : stats && <span title={stats} className="min-w-0 shrink-[99] truncate font-[family-name:var(--chat-font)] text-[11.5px] text-[var(--ink-muted)]">{stats}</span>}
     open={open} onToggle={() => setChoice(!open)} preview={preview}>
     {/* A click inside keeps the agent open: folding it later would unmount what was opened there. */}
     {content}{hasChildren && <div className="space-y-2" onClickCapture={() => setChoice(true)}>{children}</div>}
@@ -647,6 +654,45 @@ const WorkStep = memo(function WorkStep({ item, provider, ko, streaming, childre
   </Step>;
 });
 
+type PreviewSource = { threadId?: string; codexSessionId?: string };
+const PreviewContext = createContext<PreviewSource>({});
+
+// Live Codex uses imageView. In a saved transcript the matching tool's text
+// holds its result, so take the path from the structured argument instead.
+const imageTools = new Set(['view_image', 'image_view', 'viewImage', 'imageView']);
+function viewedImage(item: ChatItem) {
+  if (item.role !== 'assistant' && item.role !== 'tool') return;
+  if (item.kind === 'artifact') {
+    const meta = rec(item.metadata);
+    if (meta?.type === 'imageView' || (item.tool_name === 'image_view' && item.title === 'Viewed image')) {
+      return str(meta?.path) ?? str(item.text);
+    }
+  }
+  if (item.kind === 'tool_call' && imageTools.has(item.tool_name ?? '')) {
+    const args = rec(rec(item.metadata)?.arguments);
+    return str(args?.path) ?? str(args?.file_path);
+  }
+}
+
+function ViewedImage({ path, viewId, ko, fallback }: { path: string; viewId?: string; ko: boolean; fallback?: string }) {
+  const source = useContext(PreviewContext);
+  let displayPath = path;
+  if (path.startsWith('file:///')) {
+    try { displayPath = decodeURIComponent(path.slice('file://'.length)); } catch { /* Show the recorded value. */ }
+  }
+  const name = displayPath.slice(displayPath.lastIndexOf('/') + 1);
+  return <figure className="w-fit min-w-0 max-w-full">
+    {fallback ? <span className="text-xs text-[var(--ink-secondary)]">{fallback}</span> :
+      <LocalImagePreview {...source} src={path} viewId={viewId} alt={name} ko={ko}
+        className="block max-h-80 max-w-full rounded-lg border border-[var(--chat-card-border)] object-contain"/>}
+    <figcaption className="mt-1 flex min-w-0 items-center gap-2 text-[11.5px] text-[var(--ink-muted)]">
+      <ImageIcon size={13} className="shrink-0" aria-hidden="true"/>
+      <span className="min-w-0 truncate" title={displayPath}>{name}</span>
+      <span className="ml-auto shrink-0"><CopyButton text={displayPath} ko={ko} label={L(ko, 'Copy path', '경로 복사')}/></span>
+    </figcaption>
+  </figure>;
+}
+
 const Block = memo(function Block({ item, provider, ko, redacted, bare, lead, live, streaming, activeTurnId, children }: {
   item: ChatItem; provider: ProviderKind; ko: boolean; redacted?: boolean; bare?: boolean; lead?: boolean; live?: boolean; streaming: boolean; activeTurnId?: string; children?: ReactNode;
 }) {
@@ -655,6 +701,22 @@ const Block = memo(function Block({ item, provider, ko, redacted, bare, lead, li
   if (kind === 'plan') return item.plan_steps?.length || text?.trim() ? <PlanCard steps={item.plan_steps ?? []} text={text} ko={ko} streaming={streaming}/> : null;
   const switched = cliSwitch(item);
   if (switched) return <Divider>{switched.from && switched.to ? L(ko, `${providerNames[switched.to]} continues from here`, `여기서부터 ${providerNames[switched.to]}`) : text}</Divider>;
+  const path = viewedImage(item);
+  if (path && redacted) return null;
+  if (path) {
+    if (isLocalPreview(path) && (!item.status || item.status === 'completed' || item.status === 'success')) {
+      const meta = rec(item.metadata);
+      const viewId = str(kind === 'artifact' ? meta?.id : meta?.call_id);
+      return <><ViewedImage key={path} path={path} viewId={viewId} ko={ko}/>{children}</>;
+    }
+    if (kind === 'artifact' && !text?.trim()) {
+      const phase = phaseOf(item.status);
+      const fallback = phase === 'failed' ? L(ko, 'Could not view image', '이미지를 열지 못했습니다')
+        : isActivePhase(phase) ? L(ko, 'Viewing image…', '이미지를 확인하고 있어요…')
+        : L(ko, 'Preview unavailable', '미리보기 없음');
+      return <ViewedImage path={path} ko={ko} fallback={fallback}/>;
+    }
+  }
   if (kind === 'artifact') return isCompactBoundary(item) ? <Divider>{L(ko, 'Conversation compacted', '대화 컨텍스트가 요약되었습니다')}</Divider> : text?.trim() ? <details className={card + ' px-3.5 py-2.5 text-[13px]'}><summary className="cursor-pointer font-medium text-[var(--ink-secondary)]"><FileText size={14} className="mr-2 inline"/>{title || L(ko, 'Artifact', '산출물')}</summary><div className="pt-2"><LazyMarkdownContent text={text}/></div></details> : null;
   if (kind === 'error') {
     const limit = title === 'codex_error' && text === 'subscription_limit';
@@ -681,12 +743,12 @@ export function cliSwitch(it: ChatItem): { from?: ProviderKind; to?: ProviderKin
 const isBreak = (it: ChatItem) => isPrompt(it) || isCompactBoundary(it) || !!cliSwitch(it);
 /** Switched away and back with nothing said in between. */
 const isIdleSwitch = (it: ChatItem) => { const s = cliSwitch(it); return !!s?.from && s.from === s.to; };
-const isHiddenArtifact = (it: ChatItem) => isIdleSwitch(it) || (it.kind === 'artifact' && !isCompactBoundary(it) && !it.text?.trim()) || (it.kind === 'reasoning' && !it.text?.trim()) || (it.kind === 'plan' && !it.plan_steps?.length && !it.text?.trim());
+const isHiddenArtifact = (it: ChatItem) => isIdleSwitch(it) || (it.kind === 'artifact' && !isCompactBoundary(it) && !it.text?.trim() && !viewedImage(it)) || (it.kind === 'reasoning' && !it.text?.trim()) || (it.kind === 'plan' && !it.plan_steps?.length && !it.text?.trim());
 export const stepKinds = new Set<ChatItem['kind']>(['reasoning', 'command', 'file_change', 'diff', 'tool_call', 'subagent']);
 
 function activityRuns(items: ChatItem[]) {
   const rows: ChatItem[][] = []; let run: ChatItem[] | undefined;
-  for (const it of items) { if (stepKinds.has(it.kind)) { if (!run || it.turn_id !== run[0].turn_id) rows.push(run = []); run.push(it); } else { run = undefined; rows.push([it]); } }
+  for (const it of items) { if (stepKinds.has(it.kind) && !viewedImage(it)) { if (!run || it.turn_id !== run[0].turn_id) rows.push(run = []); run.push(it); } else { run = undefined; rows.push([it]); } }
   return rows;
 }
 
@@ -694,16 +756,15 @@ const TRAIL = 3;
 function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[]>, provider: ProviderKind, ko: boolean, streaming: boolean) {
   let count = 0, running = 0, busy = 0, cut = 0, cmds = 0, reads = 0, searches = 0, edits = 0, agents = 0, failed = 0, denied = 0, stopped = 0, duration: number | undefined;
   let only: StepSummary | undefined;
-  const patches: string[] = [], ended: { id: string; failed: boolean; summary: StepSummary }[] = [];
+  const ended: { id: string; failed: boolean; summary: StepSummary }[] = [];
   const visit = (item: ChatItem, top: boolean) => {
     // A thought is not a step, or the parts would not add up to the count.
     if (!stepKinds.has(item.kind) || item.kind === 'reasoning') return;
-    const s = toolSummary(item, provider, ko, streaming), p = phaseOf(statusOf(item)), sec = durationOf(item), patch = stepDiff(item);
+    const s = toolSummary(item, provider, ko, streaming), p = phaseOf(statusOf(item)), sec = durationOf(item);
     only = count++ ? undefined : s; if (s.runsCommand) cmds++; if (s.icon === FileText) reads++; if (s.icon === Search) searches++; if (s.icon === Pencil) edits++; if (isSubagentCall(item)) agents++;
     if (streaming && (!p || isActivePhase(p))) running++; else if (isActivePhase(p)) cut++; else if (top) ended.push({ id: item.id, failed: p === 'failed', summary: s });
     if (p === 'failed') failed++; if (isAutoDenied(item, provider)) denied++; else if (p === 'stopped') stopped++;
     if (sec !== undefined) duration = (duration ?? 0) + sec;
-    if (patch && isChangePhase(p)) patches.push(patch);
     descendants.get(item.id)?.forEach(it => visit(it, false));
   };
   for (const it of items) { const before = running; visit(it, true); if (running > before) busy++; }
@@ -712,7 +773,7 @@ function summarizeActivity(items: ChatItem[], descendants: Map<string, ChatItem[
     searches && L(ko, `${searches} search${searches === 1 ? '' : 'es'}`, `검색 ${searches}회`), edits && L(ko, `${edits} edit${edits === 1 ? '' : 's'}`, `수정 ${edits}개`),
     agents && agents < count && L(ko, `${agents} agent${agents === 1 ? '' : 's'}`, `에이전트 ${agents}개`),
   ], problems = [failed && L(ko, `${failed} failed`, `실패 ${failed}개`), denied && L(ko, `${denied} auto-denied`, `자동 거부 ${denied}개`), stopped && L(ko, `${stopped} stopped`, `중단 ${stopped}개`)];
-  return { count, only, running, busy, cut, failed, denied, stopped, breakdown: [...(only ? [] : parts), ...problems].filter(Boolean) as string[], trail: ended.slice(-TRAIL), duration, diff: patches.join('\n') };
+  return { count, only, running, busy, cut, failed, denied, stopped, breakdown: [...(only ? [] : parts), ...problems].filter(Boolean) as string[], trail: ended.slice(-TRAIL), duration };
 }
 
 /** What every node of a run needs to draw itself and its nested steps. */
@@ -756,7 +817,7 @@ const ActivityGroup = memo(function ActivityGroup({ items, current, children, ..
   const { childrenMap: descendants, provider, ko } = ctx, streaming = isStreamingStep(items[0], ctx);
   const [open, setOpen] = useState<boolean>(), panel = useId(), level = useContext(IndentContext), indent = level < INDENT_LEVELS;
   const revealing = useReveal(items, setOpen);
-  const { count, only, running, busy, cut, failed, denied, stopped, breakdown, trail, duration, diff } = useMemo(() => summarizeActivity(items, descendants, provider, ko, streaming), [items, descendants, provider, ko, streaming]);
+  const { count, only, running, busy, cut, failed, denied, stopped, breakdown, trail, duration } = useMemo(() => summarizeActivity(items, descendants, provider, ko, streaming), [items, descendants, provider, ko, streaming]);
   const halted = failed || denied || stopped, Icon = halted ? TriangleAlert : Check, working = streaming && (!!current || running > 0);
   // Nothing reads as "done" while the turn runs, when the agent is only between two steps, or when a step never came to an end.
   const done = !halted && !streaming && !cut;
@@ -773,7 +834,6 @@ const ActivityGroup = memo(function ActivityGroup({ items, current, children, ..
         {only && (only.say ? <span title={only.say} className="min-w-0 max-w-full truncate">{only.say}</span> : only.detail && <code title={only.detail} className="max-w-full truncate rounded bg-[var(--surface-subtle)] px-1 font-mono text-[11px]">{briefOf(only.detail)}</code>)}
         {breakdown.map(label => <span key={label} className="whitespace-nowrap text-[var(--ink-muted)]">· {label}</span>)}
         {duration !== undefined && <span className="font-mono text-[10.5px] tabular-nums text-[var(--ink-muted)]">({durationLabel(duration, ko)})</span>}
-        {diff && <DiffStat diff={diff}/>}
       </span>
       <ChevronRight size={14} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform motion-reduce:transition-none ' + (open ? 'rotate-90' : '')}/>
     </button>
@@ -824,79 +884,6 @@ const RunRow = memo(function RunRow({ run, childrenMap, provider, skin, ko, reda
 }, (a, b) => a.provider === b.provider && a.ko === b.ko && a.redacted === b.redacted && a.lead === b.lead && a.live === b.live && a.current === b.current && a.streaming === b.streaming && a.gap === b.gap &&
   a.activeTurnId === b.activeTurnId && a.skin === b.skin && a.run.length === b.run.length && a.run.every((it, i) => it === b.run[i] && sameDescendants(it.id, a.childrenMap, b.childrenMap)));
 
-/* ── Changed files: the summary card that closes a finished turn ── */
-
-/** What one item did to one file. `body` is the patch without its file headers; it is empty when only the path is known. */
-interface FileEdit { path: string; from?: string; body: string[]; added: number; removed: number; }
-interface ChangedFile { key: string; path: string; title: string; added: number; removed: number; diff: string; }
-
-const editTools = new Set(Object.keys(toolIcons).filter(name => toolIcons[name] === Pencil));
-const pathKeys = ['file_path', 'filePath', 'notebook_path', 'path', 'Path', 'TargetFile'];
-const patchStart = /^(?:diff --git |@@ -\d|--- .*\r?\n\+\+\+ |\*\*\* (?:Add|Update|Delete) File: )/m, applyHeader = /^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/;
-const gitHeader = /^diff --git ("(?:\\.|[^"\\])*"|.+?) ("(?:\\.|[^"\\])*"|b\/.*|\S+)$/, hunkHeader = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
-const gitEscapes: Record<string, string> = { a: '\x07', b: '\b', t: '\t', n: '\n', v: '\v', f: '\f', r: '\r' }, utf8 = new TextDecoder(), noPaths: ReadonlySet<string> = new Set();
-
-const tidy = (p: string) => p.trim().normalize('NFC').replace(/\/(?:\.?\/)+/g, '/').replace(/^(?:\.\/)+/, '');
-const isAbsolute = (p: string) => /^(?:[/~]|[A-Za-z]:[\\/])/.test(p);
-const endsWithPath = (long: string, tail: string) => long === tail || long.endsWith('/' + tail.replace(/^\//, ''));
-/** Two spellings of one item's file: relative and absolute, or (Antigravity's headers) without the leading slash. */
-const samePath = (a: string, b: string) => endsWithPath(a, b) || endsWithPath(b, a);
-const pathOf = (v: JsonValue | undefined) => { const o = rec(v); return o && pathKeys.map(k => str(o[k])).find(Boolean); };
-/** `apply_patch` takes the patch itself as input: a bare string, or a field of it. */
-const patchText = (v: JsonValue | undefined): string => typeof v === 'string' ? (patchStart.test(v) ? v : '') : v && typeof v === 'object' ? Object.values(v).map(patchText).find(Boolean) ?? '' : '';
-
-/** Git quotes unusual paths and writes their bytes in octal. */
-const headerPath = (raw: string) => {
-  const p = raw.split('\t', 1)[0];
-  return p.length > 1 && p.startsWith('"') && p.endsWith('"')
-    ? p.slice(1, -1).replace(/(?:\\[0-3][0-7]{2})+|\\(.)/g, (bytes, ch?: string) => (ch ? gitEscapes[ch] ?? ch : utf8.decode(Uint8Array.from(bytes.split('\\').slice(1), o => parseInt(o, 8))))) : p;
-};
-/** `a/` and `b/` are git's own prefixes, unless the tool reported a path that really starts that way. */
-function pairPaths(a: string, b: string, known: ReadonlySet<string>) {
-  const none = '/dev/null', git = (a === none || a.startsWith('a/')) && (b === none || b.startsWith('b/'));
-  const clean = (p: string) => (p === none ? '' : git && !known.has(tidy(p)) ? tidy(p.slice(2)) : tidy(p));
-  const from = clean(a); return { path: clean(b) || from, from: from || undefined };
-}
-
-/** Splits a patch by file and counts its changed lines. Reads git diffs, bare `---`/`+++` pairs, `apply_patch` text and a lone unnamed hunk. */
-function parsePatch(text: string, known: ReadonlySet<string>): FileEdit[] {
-  const files: FileEdit[] = [], lines = text.split(/\r?\n/); if (lines.at(-1) === '') lines.pop();
-  let cur: FileEdit | undefined, awaitsPair = false, applying = false, oldLeft = 0, newLeft = 0;
-  const open = (path = '', from?: string) => { const f: FileEdit = { path, from, body: [], added: 0, removed: 0 }; files.push(f); awaitsPair = applying = false; oldLeft = newLeft = 0; return f; };
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i], sign = line[0], hunk = hunkHeader.exec(line);
-    if (line.startsWith('*** ')) { // Other markers (`*** End Patch`, `*** End of File`) only frame the patch.
-      const [, verb, path] = applyHeader.exec(line) ?? [];
-      if (verb === 'Move to') { if (cur) { cur.from = cur.path; cur.path = tidy(path); } }
-      else if (verb) { cur = open(tidy(path)); applying = true; }
-      continue;
-    }
-    if (line.startsWith('diff ')) {
-      const g = gitHeader.exec(line), pair = g ? pairPaths(headerPath(g[1]), headerPath(g[2]), known) : undefined;
-      cur = open(pair?.path, pair?.from); awaitsPair = true; continue;
-    }
-    if (!applying && line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
-      const { path, from } = pairPaths(headerPath(line.slice(4)), headerPath(lines[i + 1].slice(4)), known);
-      // Inside a hunk these are a removed "-- " and an added "++ " line. Archived Codex hunks carry made-up counts, so a reported path still wins.
-      if ((!oldLeft && !newLeft) || known.has(path)) {
-        if (cur && awaitsPair) { cur.path = path; cur.from = from; awaitsPair = false; } else cur = open(path, from);
-        i++; continue;
-      }
-    }
-    const file = cur ??= open();
-    if (hunk) { oldLeft = +(hunk[1] ?? 1); newLeft = +(hunk[2] ?? 1); }
-    else if (sign === '+') { file.added++; if (newLeft) newLeft--; }
-    else if (sign === '-') { file.removed++; if (oldLeft) oldLeft--; }
-    else if (sign === ' ' || !line) { // An empty context line may have lost its leading space.
-      if (!line && !applying && !oldLeft && !newLeft) continue;
-      if (oldLeft) oldLeft--; if (newLeft) newLeft--;
-    } // Anything else, such as "\ No newline at end of file", is a note and not a line of the file.
-    if (hunk || (sign && '+- '.includes(sign))) awaitsPair = false;
-    file.body.push(line || ' ');
-  }
-  return files;
-}
-
 /** An added or deleted file may arrive as its plain content, which is a one-sided hunk without the signs. */
 function contentPatch(text: string, sign: '+' | '-', plain = false) {
   const lines = text.split(/\r?\n/); if (lines.at(-1) === '') lines.pop();
@@ -937,112 +924,6 @@ export function reviewDiff(item: ChatItem) {
   if (patch === undefined) reviewCache.set(item, patch = namedPatch(item));
   return patch;
 }
-
-function readEdits(item: ChatItem): FileEdit[] {
-  const { kind, title = '' } = item, tool = item.tool_name ?? '', call = kind === 'tool_call';
-  if (!call && kind !== 'file_change' && kind !== 'diff') return [];
-  const meta = rec(item.metadata), result = rec(meta?.tool_use_result);
-  const inputs = [meta?.tool_input, rec(meta?.block)?.input, meta?.input, rec(meta?.tool_info)?.parameters];
-  // Without a diff, the text of a file change is usually the tool's plain output.
-  let patch = call || kind === 'diff' || item.diff != null || patchStart.test(item.text) ? itemDiff(item) : '';
-  if (call && !patch) {
-    // Claude marks the request completed before approval. An interrupted request can have no result.
-    if (!editTools.has(tool) || (rec(meta?.block)?.type === 'tool_use' && !meta?.tool_result && !result)) return [];
-    if (tool === 'apply_patch') patch = inputs.map(patchText).find(Boolean) ?? '';
-    else if (result?.type === 'create' && typeof result.content === 'string' && result.content) patch = reviewDiff(item) || contentPatch(result.content, '+', true);
-  }
-  const changes = (Array.isArray(meta?.changes) ? meta.changes : []).map(c => rec(c)).filter(c => !!c);
-  if (changes.some(c => typeof c.diff === 'string')) return changes.flatMap(c => { // Codex: `item.diff` is these patches joined.
-    const { path, body } = codexChange(c);
-    if (!path) return [];
-    const parts = parsePatch(body, noPaths);
-    return { path: tidy(path), body: parts.flatMap(p => p.body), added: parts.reduce((n, p) => n + p.added, 0), removed: parts.reduce((n, p) => n + p.removed, 0) };
-  });
-  const listed = changes.flatMap(c => str(c.path) ?? []), only = listed.length ? undefined : [result, meta, ...inputs].map(pathOf).find(Boolean);
-  const known = Array.from(new Set((only ? [only] : listed).map(tidy)));
-  // An Antigravity edit may carry its path in the title alone.
-  const names = known.length || call || !/^(?:\/.+|[^\s…]*[./][^\s…]*)$/.test(title) ? known : [tidy(title)], unseen = new Set(known), edits: FileEdit[] = [];
-  const reported = (p: string) => { const near = names.filter(n => samePath(n, p)); return near.includes(p) ? p : near.length === 1 ? near[0] : undefined; };
-  for (const edit of parsePatch(patch, new Set(names))) {
-    const own = edit.path ? reported(edit.path) : names[0], path = own && own.length > edit.path.length ? own : edit.path; if (!path) continue;
-    edits.push({ ...edit, path });
-    for (const p of [own, edit.from && reported(edit.from)]) if (p) unseen.delete(p);
-  }
-  for (const path of edits.length ? unseen : names) edits.push({ path, body: [], added: 0, removed: 0 });
-  return edits;
-}
-const editCache = new WeakMap<ChatItem, FileEdit[]>();
-function itemEdits(item: ChatItem) {
-  let edits = editCache.get(item);
-  if (!edits) editCache.set(item, edits = readEdits(item));
-  return edits;
-}
-
-/** Every file the items and their nested steps changed, in first-seen order, one entry per file however its path was written. */
-function changedFiles(items: ChatItem[], descendants: Map<string, ChatItem[]>, provider: ProviderKind, cwd?: string): ChangedFile[] {
-  const edits: (FileEdit & { cwd?: string })[] = [], cwds = new Set<string>(), dir = (p?: string) => (p ? tidy(p).replace(/\/+$/, '') : '') || undefined;
-  const visit = (it: ChatItem) => {
-    const own = dir(it.cwd); if (own) cwds.add(own);
-    if (countsAsChange(it, provider)) for (const e of itemEdits(it)) edits.push({ ...e, cwd: own });
-    descendants.get(it.id)?.forEach(visit);
-  };
-  items.forEach(visit);
-  if (!edits.length) return [];
-  const fallback = dir(cwd); if (!cwds.size && fallback) cwds.add(fallback);
-  const absolute = new Set(edits.map(e => e.path).filter(isAbsolute)), inside = (d: string) => Array.from(absolute).filter(p => p.startsWith(d + '/')).length;
-  // Commands may run in subfolders: the workspace is the folder that holds the most edits, the outermost one on a tie.
-  const roots = Array.from(cwds).sort((a, b) => inside(b) - inside(a) || a.length - b.length), root = roots[0], files = new Map<string, ChangedFile>();
-  for (const e of edits) {
-    const spots = isAbsolute(e.path) ? [] : (e.cwd ? [e.cwd, ...roots] : roots).map(d => `${d}/${e.path}`), key = spots.find(p => absolute.has(p)) ?? spots[0] ?? e.path;
-    const path = root && key.startsWith(root + '/') ? key.slice(root.length + 1) : key;
-    let f = files.get(key); if (!f) files.set(key, f = { key, path, title: absolute.has(key) ? key : path, added: 0, removed: 0, diff: '' });
-    f.added += e.added; f.removed += e.removed;
-    // Each patch gets its own git header, which makes UnifiedDiff restart its hunk counters.
-    if (e.body.length) f.diff += `${f.diff && '\n'}diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n${e.body.join('\n')}`;
-  }
-  return Array.from(files.values());
-}
-
-const LineCounts = ({ added, removed }: { added: number; removed: number }) => <span className="shrink-0 font-mono text-[11px] tabular-nums"><span className="text-[var(--ok-ink)]">+{added}</span> <span className="text-[var(--danger-ink)]">−{removed}</span></span>;
-
-const ChangedFilesCard = memo(function ChangedFilesCard({ items, descendants, provider, ko, cwd }: {
-  items: ChatItem[]; descendants: Map<string, ChatItem[]>; provider: ProviderKind; ko: boolean; cwd?: string;
-}) {
-  const [open, setOpen] = useState<ReadonlySet<string>>(() => new Set()), id = useId();
-  const files = useMemo(() => changedFiles(items, descendants, provider, cwd), [items, descendants, provider, cwd]);
-  if (!files.length) return null;
-  const added = files.reduce((n, f) => n + f.added, 0), removed = files.reduce((n, f) => n + f.removed, 0);
-  const previews = files.filter(f => f.diff), allOpen = previews.every(f => open.has(f.key));
-  const toggle = (key: string) => setOpen(cur => { const next = new Set(cur); if (!next.delete(key)) next.add(key); return next; });
-  return <section className={card + ' mt-3.5 overflow-hidden'}>
-    <header className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2">
-      <Pencil size={13} aria-hidden="true" className="shrink-0 text-[var(--ink-muted)]"/>
-      <h3 className="te-label">{L(ko, 'Changed files', '변경된 파일')}</h3>
-      <span className="font-mono text-[11px] tabular-nums text-[var(--ink-muted)]">{L(ko, `${files.length} file${files.length === 1 ? '' : 's'}`, `파일 ${files.length}개`)}</span>
-      {added + removed > 0 && <LineCounts added={added} removed={removed}/>}
-      {previews.length > 1 && <button type="button" onClick={() => setOpen(new Set(allOpen ? [] : previews.map(f => f.key)))} className="ml-auto cursor-pointer rounded-md px-1 text-[11.5px] font-medium text-[var(--ink-muted)] underline-offset-2 transition-colors hover:text-[var(--ink)] hover:underline">
-        {allOpen ? L(ko, 'Collapse all', '모두 접기') : L(ko, 'Expand all', '모두 펼치기')}
-      </button>}
-    </header>
-    <ul className="divide-y divide-[var(--chat-card-border)] border-t border-[var(--chat-card-border)]">{files.map((f, i) => {
-      const cut = Math.max(f.path.lastIndexOf('/'), f.path.lastIndexOf('\\')) + 1, shown = !!f.diff && open.has(f.key), panel = `${id}-${i}`;
-      const cls = 'flex w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left';
-      const row = <>
-        {f.diff ? <ChevronRight size={13} aria-hidden="true" className={'shrink-0 text-[var(--ink-muted)] transition-transform motion-reduce:transition-none ' + (shown ? 'rotate-90' : '')}/>
-          : <span aria-hidden="true" className="grid size-[13px] shrink-0 place-items-center"><span className="size-1 rounded-full bg-[var(--border-strong)]"/></span>}
-        <span title={f.title} className="flex min-w-0 flex-1 font-mono text-[12px]">
-          {cut > 0 && <span dir="rtl" className="min-w-0 truncate text-left text-[var(--ink-muted)]"><bdi>{f.path.slice(0, cut)}</bdi></span>}
-          <span className="max-w-full shrink-0 truncate font-medium text-[var(--ink)]">{f.path.slice(cut)}</span>
-        </span>
-        {f.added + f.removed > 0 && <LineCounts added={f.added} removed={f.removed}/>}
-      </>;
-      return <li key={f.key} className="min-w-0">
-        {f.diff ? <button type="button" aria-expanded={shown} aria-controls={shown ? panel : undefined} onClick={() => toggle(f.key)} className={cls + ' cursor-pointer transition-colors hover:bg-[var(--surface-hover)] focus-visible:-outline-offset-2'}>{row}</button> : <div className={cls}>{row}</div>}
-        {shown && <div id={panel} className="border-t border-dashed border-[var(--chat-card-border)] bg-[var(--chat-code-bg)]/40 px-3 py-2"><UnifiedDiff diff={f.diff} file={f.path} ko={ko}/></div>}
-      </li>;
-    })}</ul>
-  </section>;
-}, (a, b) => a.provider === b.provider && a.ko === b.ko && a.cwd === b.cwd && a.items.length === b.items.length && a.items.every((it, i) => it === b.items[i] && sameDescendants(it.id, a.descendants, b.descendants)));
 
 interface Turn { id?: string; first: number; last: number; items: ChatItem[]; /** It was stopped while the agent thought without a word. No row shows that thought. */ mute?: boolean; }
 /** Turns by the index of their last row. A prompt or a compaction ends a turn, and so does the next turn id; rows without an id stay with their neighbours. */
@@ -1103,14 +984,15 @@ export function chatTree(items: ChatItem[]) {
   return { roots, childMap, parentIds };
 }
 
-export default memo(function ChatItemRenderer({ items, provider, ko, redacted, streaming, activeTurnId, selection }: {
+export default memo(function ChatItemRenderer({ items, provider, ko, redacted, streaming, activeTurnId, selection, threadId, codexSessionId }: PreviewSource & {
   selection?: TapeSelection;
   items: ChatItem[]; provider: ProviderKind; ko: boolean; redacted?: boolean; streaming?: boolean; activeTurnId?: string;
 }) {
-  const { roots, rows, turns, children, parentIds, cwd } = useMemo(() => {
+  const source = useMemo(() => ({ threadId, codexSessionId }), [threadId, codexSessionId]);
+  const { roots, rows, turns, children, parentIds } = useMemo(() => {
     const { roots, childMap, parentIds } = chatTree(items);
     const rows = activityRuns(roots);
-    return { roots, rows, turns: turnsByLastRow(rows, items), children: childMap, parentIds, cwd: items.find(it => it.cwd)?.cwd };
+    return { roots, rows, turns: turnsByLastRow(rows, items), children: childMap, parentIds };
   }, [items]);
   const rowProviders = useMemo(() => {
     const out: ProviderKind[] = []; let at = provider;
@@ -1134,21 +1016,20 @@ export default memo(function ChatItemRenderer({ items, provider, ko, redacted, s
   const visible = start > 0 ? rows.slice(start) : rows;
   const working = (its: ChatItem[]): boolean => its.some(it => isActivePhase(phaseOf(it.status)) || working(children.get(it.id) ?? []));
   const inActiveTurn = (it: ChatItem) => !activeTurnId || !it.turn_id || it.turn_id === activeTurnId;
-  const afterTurn = (i: number) => {
-    const turn = turns.get(i); if (!turn) return [];
+  const elapsedTime = (i: number) => {
+    const turn = turns.get(i); if (!turn) return null;
     // The running turn is the one with the active id. While that id, or the turn's own, is unknown, it is the last one.
     const current = activeTurnId && turn.id ? turn.id === activeTurnId : i === rows.length - 1;
-    if (streaming && (current || working(turn.items))) return [];
+    if (streaming && (current || working(turn.items))) return null;
     const id = turn.items[0].id, sec = workedFor(rows, turn);
-    return [sec !== undefined && <p key={'worked:' + id} className="mt-1.5 text-[11px] text-[var(--ink-muted)]/80">{L(ko, `Worked for ${durationLabel(sec, ko)}`, `${durationLabel(sec, ko)} 동안 작업함`)}</p>,
-      !redacted && <ChangedFilesCard key={'files:' + id} items={turn.items} descendants={children} provider={rowProviders[i]} ko={ko} cwd={cwd}/>];
+    return sec !== undefined && <p key={'worked:' + id} className="mt-1.5 text-[11px] text-[var(--ink-muted)]/80">{L(ko, `Worked for ${durationLabel(sec, ko)}`, `${durationLabel(sec, ko)} 동안 작업함`)}</p>;
   };
-  return <RevealContext.Provider value={reveal}><FoldContext.Provider value={folded}><div>
+  return <PreviewContext.Provider value={source}><RevealContext.Provider value={reveal}><FoldContext.Provider value={folded}><div>
     {start > 0 && <EarlierBtn hidden={start} ko={ko} onMore={() => more(WINDOW_STEP)} onAll={() => more(start)}/>}
     {visible.flatMap((run, idx) => {
       const i = start + idx, it = run[0], before = rows[i - 1]?.[0];
       return [<RunRow key={it.id} run={run} childrenMap={children} provider={rowProviders[i]} skin={rowProviders[i] === provider ? undefined : rowProviders[i]} ko={ko} redacted={redacted} lead={!isBreak(it) && (!before || isBreak(before))} live={i === latest && inActiveTurn(it)} current={!!streaming && i === rows.length - 1 && inActiveTurn(it)} streaming={streaming ?? true}
-        gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-8' : 'mt-3.5'} activeTurnId={activeTurnId}/>, ...afterTurn(i)];
+        gap={!before ? '' : isBreak(it) || isBreak(before) ? 'mt-8' : 'mt-3.5'} activeTurnId={activeTurnId}/>, elapsedTime(i)];
     })}
-  </div></FoldContext.Provider></RevealContext.Provider>;
+  </div></FoldContext.Provider></RevealContext.Provider></PreviewContext.Provider>;
 });

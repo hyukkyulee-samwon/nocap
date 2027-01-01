@@ -10,7 +10,7 @@ interface Row {
   status: 'idle' | 'running' | 'needs_approval' | 'stopping' | 'error';
   updated_at: string;
 }
-interface Connection extends Host { rows: Row[]; offline?: boolean }
+interface Connection extends Host { rows: Row[]; offline?: boolean; loading?: boolean }
 interface Entry extends Row { peer: Host }
 interface Message { role: 'user' | 'assistant'; text: string }
 
@@ -67,29 +67,58 @@ function PeerDialog({ title, ko, close }: { title: string; ko: boolean; close: (
   useEffect(() => {
     const controller = new AbortController(), signal = controller.signal;
     let timer: number;
+    const loadError = l('Could not load shared sessions. Verify the connection and sharing permissions.', '공유 세션을 가져오지 못했습니다. 연결과 공유 권한을 확인하세요.');
+    function disconnected(id: string) {
+      setConnections(previous => previous.filter(c => c.id !== id));
+      if (selected?.peer.id === id) { setMessages(undefined); setSelected(undefined); }
+      setNotice(l('A computer disconnected. Pair it again to continue.', '연결이 해제됐습니다. 다시 페어링해 주세요.'));
+    }
+    function unshared() {
+      setMessages(undefined); setSelected(undefined);
+      setNotice(l('This session is no longer shared.', '더 이상 공유되지 않는 세션입니다.'));
+    }
+    function offline(host: Host) {
+      // Keep the last confirmed title for the open chat, but clear its messages
+      // and exclude the offline computer from search until it reconnects.
+      setConnections(previous => previous.map(c => c.id !== host.id ? c : {
+        ...host, offline: true, rows: c.rows.filter(row => row.thread_id === selected?.thread_id),
+      }));
+      if (selected) setMessages(undefined);
+    }
+    async function loadHost(host: Host) {
+      const update = (connection: Connection) => setConnections(previous => previous.map(c => c.id === host.id ? connection : c));
+      try {
+        // The local server requires a fresh list from this peer before reading its transcript.
+        const rows = await local<Row[]>(host.id + '/threads', signal);
+        if (signal.aborted) return;
+        update({ ...host, rows });
+        if (!selected || selected.peer.id !== host.id) return;
+        if (!rows.some(row => row.thread_id === selected.thread_id)) { unshared(); return; }
+        const history = await local<Message[]>(host.id + '/threads/' + selected.thread_id, signal);
+        if (!signal.aborted) setMessages(history);
+      } catch (e) {
+        if (signal.aborted) return;
+        if (e === 410) { disconnected(host.id); return; }
+        if (selected && e === 404) { unshared(); return; }
+        offline(host);
+      }
+    }
     async function load() {
       setLoading(true);
       try {
         const hosts = await local<Host[]>('hosts', signal);
-        const all = await Promise.all(hosts.map(async host => {
-          try {
-            const rows = await local<Row[]>(host.id + '/threads', signal);
-            return { ...host, rows, offline: false };
-          } catch (e) { return { ...host, rows: [], offline: true, revoked: e === 410 }; }
-        }));
         if (signal.aborted) return;
-        setConnections(all.filter(h => !('revoked' in h && h.revoked)));
-        if (all.some(h => 'revoked' in h && h.revoked)) setNotice(l('A computer disconnected. Pair it again to continue.', '연결이 해제됐습니다. 다시 페어링해 주세요.'));
-        if (selected) {
-          const current = all.find(c => c.id === selected.peer.id)?.rows.find(row => row.thread_id === selected.thread_id);
-          if (!current) throw new Error();
-          const history = await local<Message[]>(selected.peer.id + '/threads/' + selected.thread_id, signal);
-          if (!signal.aborted) setMessages(history);
-        }
+        setNotice(previous => previous === loadError ? '' : previous);
+        const visible = selected ? hosts.filter(h => h.id === selected.peer.id) : hosts;
+        if (selected && !visible.length) { disconnected(selected.peer.id); return; }
+        setConnections(previous => visible.map(host => previous.find(c => c.id === host.id) ?? { ...host, rows: [], loading: true }));
+        // Each host publishes its own rows. Only the polling timer waits for the group.
+        await Promise.all(visible.map(loadHost));
       } catch {
         if (signal.aborted) return;
-        setConnections([]); setMessages(undefined); setSelected(undefined);
-        setNotice(l('Could not load shared sessions. Verify the connection and sharing permissions.', '공유 세션을 가져오지 못했습니다. 연결과 공유 권한을 확인하세요.'));
+        if (selected) offline(selected.peer);
+        else setConnections([]);
+        setNotice(loadError);
       } finally {
         if (!signal.aborted) { setLoading(false); timer = window.setTimeout(refresh, 30_000); }
       }
@@ -126,23 +155,25 @@ function PeerDialog({ title, ko, close }: { title: string; ko: boolean; close: (
   }
 
   const matches = peerMatches(connections, query);
+  const peer = selected && connections.find(c => c.id === selected.peer.id);
+  const current = peer?.rows.find(row => row.thread_id === selected?.thread_id) ?? selected;
   return <ModalShell label={title} framed className="max-w-2xl" canClose={() => !inFlight.current} onClose={close}>
     <header className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3">
       {selected && <button className={button} aria-label={l('Back', '뒤로')} onClick={back}><ArrowLeft size={14}/></button>}
-      <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">{selected?.title || title}</h2>
+      <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">{current?.title || title}</h2>
       <span className="text-xs text-[var(--ink-muted)]">{l('Read only', '읽기 전용')}</span>
       <button className={button} disabled={saving || loading} aria-label={l('Refresh', '새로고침')} onClick={() => { setNotice(''); refresh(); }}><RefreshCw size={14}/></button>
       <button className={button} disabled={saving} aria-label={l('Close', '닫기')} onClick={close}><X size={14}/></button>
     </header>
     {notice && <p role="status" className="px-4 pt-3 text-xs text-[var(--warn-ink)]">{notice}</p>}
     <div className="min-h-0 space-y-3 overflow-y-auto p-4">
-      {selected ? <>
-        <p className="text-xs text-[var(--ink-muted)]">{selected.peer.host} · {selected.provider} · {l('Last 20 messages', '최근 메시지 20개')}</p>
+      {selected && current ? <>
+        <p className="text-xs text-[var(--ink-muted)]">{selected.peer.host} · {current.provider} · {l('Last 20 messages', '최근 메시지 20개')}</p>
         {messages?.map((m, i) => <article key={i} className="rounded-lg bg-[var(--surface-subtle)] px-4 py-3">
-          <h3 className="mb-1 text-xs font-semibold">{m.role === 'user' ? l('You', '사용자') : selected.provider}</h3>
+          <h3 className="mb-1 text-xs font-semibold">{m.role === 'user' ? l('You', '사용자') : current.provider}</h3>
           <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">{m.text}</p>
         </article>)}
-        {!messages?.length && <p className="text-sm">{loading ? l('Loading…', '불러오는 중…') : l('No messages.', '메시지가 없습니다.')}</p>}
+        {!messages?.length && <p className="text-sm">{peer?.offline ? l('Offline', '오프라인') : loading ? l('Loading…', '불러오는 중…') : l('No messages.', '메시지가 없습니다.')}</p>}
       </> : <>
         <p className="text-xs leading-relaxed text-[var(--ink-secondary)]">{l('Copy a pairing link from the other computer. Connections are kept only in memory until disconnected or the local server restarts.',
           '다른 컴퓨터의 모바일 페어링에서 링크를 복사하세요. 연결은 메모리에만 보관되며 연결을 끊거나 이 서버를 다시 시작하면 사라집니다.')}</p>
@@ -159,7 +190,7 @@ function PeerDialog({ title, ko, close }: { title: string; ko: boolean; close: (
         </div>}
         {connections.map(c => <div key={c.id} className="flex items-center gap-2 text-xs">
           <Monitor size={14}/><span className="min-w-0 flex-1 truncate font-mono">{c.host}</span>
-          <span>{c.offline ? l('Offline', '오프라인') : c.rows.length}</span>
+          <span>{c.loading ? l('Loading…', '불러오는 중…') : c.offline ? l('Offline', '오프라인') : c.rows.length}</span>
           <button className={button} disabled={saving} onClick={() => void change('remove', c.id)}><Unplug size={12}/>{l('Disconnect', '연결 해제')}</button>
         </div>)}
         {!!connections.length && <div className="flex"><input type="search" className={input} value={query} onChange={e => setQuery(e.target.value)}

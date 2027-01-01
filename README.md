@@ -23,6 +23,10 @@
 
 </div>
 
+> **[Try v1.9.35-beta.1 on Mac and Android](https://github.com/hyukkyulee-samwon/nocap/releases/tag/v1.9.35-beta.1)** · [한국어 릴리스 노트](https://github.com/hyukkyulee-samwon/nocap/releases/tag/v1.9.35-beta.1) · [Latest stable release](https://github.com/hyukkyulee-samwon/nocap/releases/latest)
+>
+> Dictate Korean mixed with English coding terms, review the text as you speak and open the session directly from a completion alert. [Set up optional on-device dictation](#on-device-dictation).
+
 ---
 
 ## `nocap` in 5 Seconds: Native Mac Apps Stay Primary
@@ -32,7 +36,7 @@
 - **1. Multi-Account Quota & Cook Order (Native Apps Primary):** Use **OpenAI Codex App / CLI**, **Anthropic Claude Desktop / Code**, and **Google Antigravity App / CLI** directly on Mac so you never lose native UX or day-one upstream features. `nocap` tracks every connected login side-by-side, computes real token/dollar urgency, protects reserve capacity, and switches active CLI/app credentials in 1 click.
 - **2. Hands-Off Banked Reset & 5h Window Automation:** Auto-starts idle 100% 5h rolling timers with a 1-token ping, auto-redeems expiring Claude/Codex Banked Resets (holding macOS awake when needed), and fires `1h · 15m · 5m · 1m` manual expiry countdown alerts when Auto-Redeem is off.
 - **3. Zero-Injection Quota-Gated Bots (`04 · Bots` & `Needs You`):** Put true surplus capacity to work without touching your active coding reserve. Schedule read-only-by-default background runs on official native CLIs (`codex exec --ephemeral`, `claude -p`, `agy -p`) with **zero prompt/skill injection** and Cook-Order trap protection — routing findings or isolated Git worktree diffs into a **`Needs You`** decision inbox.
-- **4. QR-Paired Mobile Remote & Safe 1-Click Recovery:** Pair the native **Android Companion** over Cloudflare Quick Tunnel or Tailscale HTTPS (`remote.sock`) to monitor live sessions, approve tool calls, resolve **`Needs You`** bot items, or trigger **Manual 1-Click Interrupted Session Recovery** (never silent auto-replay) away from your desk.
+- **4. QR-paired Android companion** — Monitor sessions, send follow-ups, review approvals and handle interrupted work from your phone. [세션 관리 사용법](docs/sessions.ko.md)
 
 ---
 
@@ -153,6 +157,19 @@ Switching is manual by default. In **Settings → General & Updates → Automati
 
 ---
 
+## Try the beta on Mac and Android
+
+[v1.9.35-beta.1](https://github.com/hyukkyulee-samwon/nocap/releases/tag/v1.9.35-beta.1) is opt-in. Stable Mac installations stay on the stable channel. The beta Mac updater looks for later 1.x betas. Install a stable build manually to leave the beta.
+
+| Device | Download from the beta release | Installation |
+| --- | --- | --- |
+| Apple silicon, macOS 13+ | `nocap-macos-arm64.zip` | Update the Mac first. Once work and updates finish, choose **Stop Server and Quit**. Unzip the download, replace `nocap.app` in Applications and reopen it. |
+| Android 8.0+, arm64 | `nocap-android-arm64.apk` | Install the APK. For a new pairing, scan the QR code on your Mac and select the permissions for that phone. Keep the QR code and pairing link private. |
+
+Download the matching `.sha256` file beside each package. From that folder on a Mac, run `shasum -a 256 -c nocap-macos-arm64.zip.sha256` or `shasum -a 256 -c nocap-android-arm64.apk.sha256`. Continue only if the check reports `OK`. The Mac build uses an ad hoc signature and has no Apple notarization.
+
+⌘Q keeps the Mac server running. If you manage a separate CLI server, update and restart it too. The release-mode Android APK uses the same development certificate as the previous GitHub APK for in-place updates. Android may block installation of an older APK over the beta. Uninstalling clears local data, including device pairings.
+
 ## Install (macOS)
 
 ### Option 1 — Homebrew Cask (Recommended)
@@ -171,7 +188,7 @@ Clone https://github.com/hyukkyulee-samwon/nocap into ~/apps/nocap and follow AG
 ```
 
 ### Option 4 — Build from Source
-Requires **Rust 1.101+** (`rustup`), **Bun** (or Node.js), and **Xcode Command Line Tools** (`swiftc`, only for `.app` packaging):
+Requires **Rust 1.101+** (`rustup`), **Bun** (or Node.js), and **Xcode Command Line Tools** (`swiftc`, only for `.app` packaging). Apple Silicon app builds also use **CMake** or **uv** to build the pinned dictation engine.
 
 ```bash
 git clone https://github.com/hyukkyulee-samwon/nocap.git
@@ -182,6 +199,19 @@ open nocap.app
 ```
 
 *(Web server only without `.app`: run `./start.sh` and open `http://127.0.0.1:4747`.)*
+
+## On-device dictation
+
+The beta can transcribe Korean mixed with English on each device. [KoASR Nano 450M Q8](https://huggingface.co/minpeter/koasr-nano-450m-gguf) is a separate **503 MiB** download per device. Each installer checks the file size and SHA-256 against a pinned model revision. Allow additional memory for inference.
+
+- **Mac** — With the app in Applications, run `/bin/bash /Applications/nocap.app/Contents/Resources/install-model.sh` in Terminal. From a source checkout, run `./macos/koasr/install-model.sh` instead. Use the Korean interface. To switch back to system speech, move the model out of `~/Library/Application Support/nocap/Models/` and reopen the app when idle.
+- **Android** — In a chat where you can send messages, tap **⋮ → KoASR dictation → Download · 503 MiB**. Choose **Auto** or **Korean** for voice input. The model stays in the app’s private storage.
+
+Look for **KoASR** while dictating. The app can prepare the model in advance without activating your microphone. The same model previews text and refines it as you speak. Stop dictation to review a draft or press **Send** to wait for the final words. Check names, commands and code before sending.
+
+KoASR processes microphone audio on the device. English mode and installations without the model use system speech services, which may send audio to the recognition provider. Sending a message shares the resulting text with the selected session and provider.
+
+Run `./macos/koasr/test.sh` for offline tests. To replay local audio through the recognition pipeline, run `./macos/koasr/test.sh /path/to/model.gguf /path/to/sample.wav --realtime`. It prints timings and character counts. Add `--show-text` only when you want to print the transcript.
 
 ---
 
@@ -221,7 +251,7 @@ nocap cook
 | **3-Channel AI Mixer & Burn Priority** | Track multiple **OpenAI Codex**, **Anthropic Claude**, and **Google Antigravity** (independent Gemini/Claude pools) accounts side-by-side in a fixed 3-channel Field Instrument mixer (`01 CODEX · 02 CLAUDE · 03 ANTIGRAVITY`). Set per-account **Protected Capacity** reserves, run preflight `ExecutionPlan` duration risk checks, and compute real token/dollar capacity (`Pro Max $500`, `Pro $200`, `Max 20x/5x`, `AI Ultra $250`), Banked Reset expiry math, and non-renewing subscription cutoffs. |
 | **Playable Sequencer, 14/30-Day Timeline & ROI Analytics** | Scrub forward through a **Playable `6H` / `24H` Recovery Sequencer** to simulate future quota recovery and next-cook flips, alongside the heat-coded Gantt burn-pressure timeline (`7d`/`14d`/`30d`), **14D Field Spectrum Analyzer**, permanent local `history.json` utilization & ROI archive (`30d`/`90d`/`1y`/`All`), per-account LED recovery % vs. idle USD, top models/projects, and CSV/JSON export. |
 | **Zero-Injection Quota-Gated Bots & `Needs You` Inbox** | Schedule background tasks on official native CLIs (`codex exec --ephemeral`, `claude -p --no-session-persistence`, `agy -p`) with **zero prompt/skill injection**, scrubbed API-key env vars, **`ReadOnly` default** (`WorktreeWrite` opt-in), and 5 EN/KO templates. **Cook-Order trap protection** requires fresh quota sync, 5h headroom, and strict surplus above `Protected Capacity + safety_margin` (blocking `<= 1%` depleted accounts even with expiring Banked Resets). Powered by a **pure-Rust 5-field cron & interval scheduler** with **1-shot sleep catch-up** and bounded failure backoff; Worktree diffs route into a 24h **`Needs You` Decision Inbox** across **Web Channel `04 · Bots`**, **Android 4th `Bots` tab**, **Telegram** (`/bots`, `/bot_run`, `/needs_you`), **CLI** (`nocap bots`), and **macOS keep-awake**. |
-| **Manual 1-Click Interrupted Session Recovery** | Safe human-in-the-loop recovery card whenever a turn is interrupted (`interrupted_by_restart` or `transport_closed`): **zero silent auto-replay** and automatic clearing of stale tool approvals. Displays a Vault-redacted last prompt preview, bounded Git workspace snapshot (`branch`, `HEAD`, dirty count, redacted `status`/`diff --stat` excluding secret/config files, masked in Privacy Mode), and editable resume prompt — requiring explicit 1-click user confirmation (`command_id`) to resume the exact native session (`native_resume_id`) across **Web**, **Android** (`View only` vs `Write` scope-gated), and **macOS Menu Bar** (`InterruptedQueue` deep-link). |
+| **Interrupted sessions** | On restart, the server can continue a turn that was running at shutdown once. For other interruptions, review the last prompt and workspace summary, edit the recovery message and resume the session manually. Reconnecting the UI does not resend a message. |
 | **Guarded Cross-Provider Relay & Punched-Tape Sessions** | Reviewable **Cross-Provider Relay Handoff** (`Codex ↔ Claude ↔ Antigravity`) enforcing a **mandatory cached Vault-redacted `preview_id`** (rejecting unreviewed, expired, or mismatched handoffs) and **target Protected Capacity / Banked Reset readiness checks** (`409` guard unless an eligible alternative account exists) with lineage preservation (`parent_thread_id`) — plus a **Punched-Tape Execution Strip**, 2-pane Split View, Git Worktree isolation, live Diff Drawer, `/btw` SideChat, and 1-click **Demo / Presentation Mode**. |
 | **Hands-Off Automation & 1m Expiry Parity** | **3-Provider 5h Session Timer Auto-Start** (wakes idle 100% 5h clocks with a 1-token ping), **Expiring Banked Reset Auto-Redeem** (Claude & Codex, with automatic macOS idle-sleep prevention) plus **`1h · 15m · 5m · 1m` manual Banked Reset expiry countdown alerts** when Auto-Redeem is disabled, opt-in **Automatic account switching** (respecting Protected Capacity), **1-Click CLI/App Account Switching**, and **Isolated Multi-Profile `Claude.app`** launching. |
 | **Personal AI Vault & Local AI Recap** | **Zstd-compressed local conversation vault** across Claude, Codex, and Antigravity with automatic secret redaction, full-text search, and SFT ChatML / RAG JSONL export — plus serverless **9:16 AI Recap cards** (`#d=` hash viewer). |
@@ -243,7 +273,7 @@ nocap cook
 │   ├── advisor.rs              # Value-weighted Burn Priority engine (EN/KO), 30d timeline & simulation
 │   ├── routing.rs              # Unified ExecutionPlan preflight, duration risk & Protected Capacity
 │   ├── relay.rs                # Strict preview_id & Protected Capacity-guarded Relay Handoff + redaction
-│   ├── recovery.rs             # Manual 1-click interrupted session recovery, redacted git snapshot & resume
+│   ├── recovery.rs             # Restart continuation, manual recovery and redacted Git snapshot
 │   ├── bots/                   # Zero-Injection Quota-Gated Bots (models, gate, pure-Rust cron, runner, templates, api)
 │   ├── bots_client.rs          # Loopback-guarded `nocap bots` CLI client & Telegram `/bots` `/needs_you` UX
 │   ├── analytics.rs            # Permanent history.json quota utilization & ROI analytics engine
@@ -274,11 +304,11 @@ nocap cook
 
 ## Security & Privacy
 
-- **100% Local Vault:** Credentials, quotas, billing metadata, and usage archives never leave your machine (`~/Library/Application Support/nocap/store.json` with `0600` permissions); API keys are stored exclusively in **macOS Keychain**.
+- **Account data** — nocap keeps its local account store on your Mac and uses macOS Keychain for API Studio keys. Provider requests use your connected accounts. Paired devices can access sessions and quota data according to their permissions.
 - **Read-Only Local Discovery:** Auto-discovery never silently rotates or breaks your native app credentials, and session parsing is strictly read-only.
 - **Loopback + Private Socket:** The HTTP API binds strictly to `127.0.0.1:4747`; optional mobile remote access routes over a local `0600` Unix socket (`remote.sock`) with per-device permission scopes and ephemeral pairing codes.
 - **3-Provider Local-Only Privacy Guard:** Audits and locks down upstream cloud remote-control bridges (such as Claude Remote Control) so local Mac sessions stay strictly under your control.
-- **Explicit Human-in-the-Loop & Zero-Injection Safety:** Cross-provider Relay Handoffs enforce a cached Vault-redacted `preview_id` and target Protected Capacity readiness; interrupted sessions never auto-replay or restore stale approvals without explicit 1-click user confirmation; and Quota-Gated Bots run `ReadOnly` by default with zero prompt/skill injection, scrubbed API-key env vars, and `Needs You` review gates on isolated Git worktrees.
+- **Recovery and automation** — Restart continuation never replays the original prompt, slash commands or stale approvals. Cross-provider handoffs require a redacted preview. Quota-gated bots default to `ReadOnly`, with `Needs You` review for changes in isolated Git worktrees.
 - **1-Click Privacy Mode:** Instantly masks account identities, emails, prompts, workspace diffs, and responses across the entire UI for safe screen sharing and screenshots.
 
 ---
@@ -298,4 +328,4 @@ nocap cook
 
 ## License
 
-[MIT](LICENSE)
+nocap is available under the [MIT License](LICENSE). The speech engine uses [transcribe.cpp](https://github.com/minpeter/transcribe.cpp) (MIT). The optional [KoASR Nano model by minpeter](https://huggingface.co/minpeter/koasr-nano-450m) uses [Apache 2.0](docs/licenses/KoASR-Model-Licenses.txt). Both packages include `KoASR-Engine-Licenses.txt` and `KoASR-Model-Licenses.txt` in the Mac app’s `Contents/Resources` or the APK’s `assets`.

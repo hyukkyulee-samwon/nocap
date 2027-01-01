@@ -1,4 +1,4 @@
-import { isViewedCompletion } from './sessionVisibility';
+import { isViewedCompletion, sessionNotificationRoute, type SessionNotificationRoute } from './sessionVisibility';
 import { Component, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, ArrowLeftRight, ArrowUpCircle, Bell, BellOff, Bot, Brain, Command, Eye, EyeOff, Gauge, KeyRound, Loader2, Moon, Plus, Presentation, Radar, RefreshCw, Search, Settings, Smartphone, Sparkles, Sun, Terminal, X } from 'lucide-react';
@@ -22,6 +22,7 @@ import { AdvisorHero } from './components/AdvisorHero';
 import { autoRedeemAttempt, demoAutoRedeem, notificationMasker, TimelineStrip } from './components/TimelineStrip';
 import { AccountCard, type AccountCardActions } from './components/AccountCard';
 import { LogoMark } from './components/Logo';
+import { displayBuild } from './buildVersion';
 import { CommandPalette, HardwareLed, type CommandItem } from './components/InstrumentPrimitives';
 import { useWindowFileDropGuard } from './components/studio/composerInput';
 import type { SettingsTab } from './components/SetupGuideModal';
@@ -81,6 +82,7 @@ declare global {
     __nocapOnLiveNotifications?: (items: LiveNotification[]) => void;
     __nocapOpenView?: (view: 'quotas' | 'sessions' | 'api' | 'bots') => void;
     __nocapOpenBots?: (tab?: 'bots' | 'needs_you', id?: string) => void;
+    __nocapOpenSession?: (provider: ProviderKind, sessionId: string, resumeId?: string) => void;
     __nocapOpenThread?: (threadId: string) => void; __nocapSwitchAccount?: (accountId: string) => void; __nocapNewChat?: () => void; __nocapOpenPairing?: () => void;
     __nocapOnGoogleBillingSynced?: (payload: BillingSyncResult) => void;
     __nocapOnClaudeBillingSynced?: (payload: BillingSyncResult) => void;
@@ -296,8 +298,9 @@ function bodyMentionsAccount(body: string, account?: string | null): boolean {
   return masked.length > 0 && body.includes(masked);
 }
 
-const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationMode, onOpenHistory, onSwitch }: {
+const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationMode, onOpenHistory, onOpenSession, onSwitch }: {
   data: DashboardResponse | null; lang: Lang; privacy: boolean; presentationMode: boolean; onOpenHistory: () => void; onSwitch: () => void;
+  onOpenSession: (route: SessionNotificationRoute, notificationId: string) => void;
 }) {
   const t = tr(lang);
   const [liveAlert, setLiveAlert] = useState<(LiveAlert & { stickyOutcome?: boolean }) | null>(null);
@@ -342,7 +345,7 @@ const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationM
     seen.current.add(item.id);
     return false;
   }, []);
-  const showNotification = useCallback(({ id, title, body, action }: LiveNotification, at: number) => {
+  const showNotification = useCallback(({ id, title, body, action, session_target }: LiveNotification, at: number) => {
     const tone = notificationTone(title);
     const outcome = /자동 사용|auto[- ]?redeem/i.test(title)
       ? tone === 'ok' ? 'redeemed'
@@ -350,7 +353,7 @@ const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationM
           : tone === 'danger' ? 'failed'
             : /건너뜀|skip/i.test(title) ? 'skipped' : undefined
       : undefined;
-    show({ id, title, body, action, tone }, at, outcome);
+    show({ id, title, body, action, session_target, tone }, at, outcome);
   }, [show]);
 
   useEffect(() => {
@@ -420,24 +423,37 @@ const LiveAlerts = memo(function LiveAlerts({ data, lang, privacy, presentationM
   const safe = privacy ? notificationMasker([
     ...(data?.accounts.map(a => a.label) ?? []), status?.last_attempt_account_label, status?.next_account_label,
   ]) : (text: string) => text;
+  const route = sessionNotificationRoute(liveAlert);
+  const openLabel = route?.kind === 'sessions' ? t('통합 세션 보기', 'Open Sessions') : t('세션 열기', 'Open session');
+  const content = <>
+    <span className="flex min-h-7 items-center gap-2 pr-9">
+      <HardwareLed tone={liveAlert.tone === 'info' ? 'signal' : liveAlert.tone} />
+      <strong className="min-w-0 flex-1 text-[13px] wrap-anywhere">{safe(title)}</strong>
+    </span>
+    {body && <span className="mt-1 block max-h-[30vh] overflow-y-auto text-xs leading-relaxed wrap-anywhere whitespace-pre-line">{safe(body)}</span>}
+  </>;
   return (
     <div role="status" aria-atomic="true" data-tone={liveAlert.tone}
-      className="absolute top-full right-3 mt-2 w-[min(25rem,calc(100vw-1.5rem))] rounded-[9px] border border-(--border-strong) border-l-4 border-l-(--t-ink) bg-(--surface) px-3.5 py-3 text-(--ink) shadow-xl sm:right-5">
-      <div className="flex items-center gap-2">
-        <HardwareLed tone={liveAlert.tone === 'info' ? 'signal' : liveAlert.tone} />
-        <strong className="min-w-0 flex-1 text-[13px] wrap-anywhere">{safe(title)}</strong>
-        <button type="button" onClick={dismiss} aria-label={t('알림 닫기', 'Dismiss alert')}
-          className="te-key inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[5px]">
-          <X size={15} aria-hidden />
-        </button>
-      </div>
-      {body && <p className="mt-1 max-h-[30vh] overflow-y-auto text-xs leading-relaxed wrap-anywhere whitespace-pre-line">{safe(body)}</p>}
-      <div className="mt-2 flex justify-end border-t border-dashed border-(--border) pt-2">
-        <button type="button" className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1.5 text-xs font-semibold"
-          onClick={() => { dismiss(); onOpenHistory(); }}>
-          <Bell size={13} aria-hidden />{t('알림 기록', 'Alerts')}
-        </button>
-      </div>
+      className="absolute top-full right-3 mt-2 w-[min(25rem,calc(100vw-1.5rem))] rounded-[9px] border border-(--border-strong) border-l-4 border-l-(--t-ink) bg-(--surface) text-(--ink) shadow-xl sm:right-5">
+      {route ? <button type="button" className="block w-full cursor-pointer rounded-[8px] px-3.5 py-3 text-left hover:bg-(--surface-hover) focus-visible:outline-2"
+        onClick={() => { dismiss(); onOpenSession(route, liveAlert.id); }}>
+        {content}
+        <span className="mt-2 flex items-center justify-end gap-1.5 border-t border-dashed border-(--border) pt-2 text-xs font-semibold">
+          <Terminal size={13} aria-hidden />{openLabel}
+        </span>
+      </button> : <div className="px-3.5 py-3">
+        {content}
+        <div className="mt-2 flex justify-end border-t border-dashed border-(--border) pt-2">
+          <button type="button" className="te-key inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] px-2.5 py-1.5 text-xs font-semibold"
+            onClick={() => { dismiss(); onOpenHistory(); }}>
+            <Bell size={13} aria-hidden />{t('알림 기록', 'Alerts')}
+          </button>
+        </div>
+      </div>}
+      <button type="button" onClick={dismiss} aria-label={t('알림 닫기', 'Dismiss alert')}
+        className="te-key absolute top-3 right-3.5 inline-flex size-7 cursor-pointer items-center justify-center rounded-[5px]">
+        <X size={15} aria-hidden />
+      </button>
     </div>
   );
 });
@@ -602,6 +618,7 @@ export default function App() {
   const [autoCheckUpdateSeq, setAutoCheckUpdateSeq] = useState(0);
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const build = displayBuild(updateStatus?.current_version);
   const [editing, setEditing] = useState<PublicAccount | null>(null);
   const [perksAccountId, setPerksAccountId] = useState<string | null>(null);
   const [claimingPerkId, setClaimingPerkId] = useState<string | null>(null);
@@ -988,6 +1005,10 @@ export default function App() {
     window.__nocapNewChat = () => navigate({ kind: 'new' });
     window.__nocapOpenPairing = () => navigate({ kind: 'pairing' });
     window.__nocapOpenThread = id => { if (id) navigate({ kind: 'thread', threadId: id }); };
+    window.__nocapOpenSession = (provider, sessionId, resumeId) => {
+      const route = sessionNotificationRoute({ action: 'open_session_chat', session_target: { provider, session_id: sessionId, resume_id: resumeId } });
+      if (route?.kind === 'session') navigate(route);
+    };
     window.__nocapSwitchAccount = id => {
       if (!id) return;
       if (blockDemo) return blockDemo();
@@ -1000,7 +1021,7 @@ export default function App() {
     window.__nocapOnClaudeBillingSynced = billingBridge('nocap-claude-billing-synced');
     window.__nocapOnApiCreditBalanceSynced = billingBridge('nocap-api-credit-balance-synced');
     return () => {
-      delete window.__nocapOpenSettings; delete window.__nocapOpenNotifications; delete window.__nocapOpenView; delete window.__nocapOpenBots; delete window.__nocapOpenThread;
+      delete window.__nocapOpenSettings; delete window.__nocapOpenNotifications; delete window.__nocapOpenView; delete window.__nocapOpenBots; delete window.__nocapOpenThread; delete window.__nocapOpenSession;
       delete window.__nocapSwitchAccount; delete window.__nocapNewChat; delete window.__nocapOpenPairing; delete window.__nocapOnGoogleBillingSynced;
       delete window.__nocapOnClaudeBillingSynced; delete window.__nocapOnApiCreditBalanceSynced;
       delete window.__nocapOpenCommandPalette;
@@ -1504,8 +1525,38 @@ export default function App() {
     return () => { cancelled = true; };
   }, [pendingSwitchAccountId, view, cmdkOpen, otherOverlayOpen, activatingId, confirmBusy, refreshSwitch, handleActivateProvider, showToast, lang, blockDemo]);
 
+  const notificationLookup = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => notificationLookup.current?.abort(), [view, presentationMode, sessionsNavigation]);
+  // Opening history supersedes a pending lookup. Closing it may be part of the very click starting one.
+  useLayoutEffect(() => { if (notifHistoryOpen) notificationLookup.current?.abort(); }, [notifHistoryOpen]);
+  const openNotificationSession = useCallback((route: SessionNotificationRoute, liveId?: string) => {
+    notificationLookup.current?.abort();
+    notificationLookup.current = null;
+    setNotifHistoryOpen(false);
+    if (route.kind === 'lookup' && liveId) {
+      const controller = new AbortController();
+      notificationLookup.current = controller;
+      void api.getNotificationHistory('session', 500, controller.signal).then(({ items }) =>
+        items.find(item => item.id === liveId && item.action === 'open_session_chat')
+      ).catch(() => undefined).then(item => {
+        if (controller.signal.aborted) return;
+        notificationLookup.current = null;
+        const recovered = item && sessionNotificationRoute(item);
+        if (recovered?.kind === 'session') openChats(recovered);
+        else openSessionsView();
+      });
+    } else if (route.kind === 'sessions' || route.kind === 'lookup') openSessionsView();
+    else openChats(route);
+    // History rows manage their own read state. A live banner must not wait on this request.
+    if (liveId && !presentationMode) {
+      void api.markNotificationsRead({ id: liveId }).then(result => handleUnreadNotifsChange(result.unread_count)).catch(() => {});
+    }
+  }, [openSessionsView, openChats, presentationMode, handleUnreadNotifsChange]);
+
   const handleNotificationAction = useCallback((item: NotificationHistoryItem) => {
     if (blockDemo && demoBlocksNotification(item.action)) return blockDemo();
+    const route = sessionNotificationRoute(item);
+    if (route) { openNotificationSession(route); return; }
     setNotifHistoryOpen(false);
     if (item.action.startsWith('switch_account:')) {
       setSetupOpen(false);
@@ -1517,18 +1568,6 @@ export default function App() {
         : rest.trim();
       if (view !== 'quotas') setView('quotas');
       if (accountId) setPendingSwitchAccountId(accountId);
-      return;
-    }
-    if (item.action.startsWith('open_thread:')) {
-      const threadId = item.action.slice('open_thread:'.length).trim();
-      if (threadId) { setView('sessions'); setSessionsNavigation({ kind: 'thread', threadId }); return; }
-    }
-    if (item.action === 'open_session_chat' && item.session_target) {
-      const target = item.session_target;
-      void api.openNativeApp({
-        provider: target.provider, resume_id: target.resume_id ?? target.session_id,
-        cwd: target.cwd ?? undefined, auto_paste: false, auto_send: false,
-      }).catch(() => setView('sessions'));
       return;
     }
     if (item.action.startsWith('bot_needs_you:')) {
@@ -1550,11 +1589,10 @@ export default function App() {
       setView('bots');
       return;
     }
-    if (item.action === 'open_sessions') { setView('sessions'); return; }
     if (item.action === 'open_account_switching') { openAutoFailover(); return; }
     if (item.action === 'open_update') { openSettings('general', true); return; }
     if (view !== 'quotas') setView('quotas');
-  }, [openSettings, openAutoFailover, setView, view, blockDemo]);
+  }, [openSettings, openAutoFailover, openNotificationSession, setView, view, blockDemo]);
 
   const handleToggleNotifications = useCallback(async () => {
     if (!data || togglingNotif) return;
@@ -1788,7 +1826,11 @@ export default function App() {
             <div className="flex min-w-0 items-center gap-2">
               <HardwareLed tone="signal" size="sm" />
               <LogoMark size={22} className="shrink-0 rounded-[5px]" />
-              <span className="font-mono-num text-[13.5px] font-bold tracking-[0.06em] uppercase">nocap</span>
+              <span className="inline-flex flex-col items-center font-mono-num text-[13.5px] leading-tight font-bold tracking-[0.06em] uppercase"
+                title={build.version ? `nocap v${build.version}` : undefined}>
+                nocap
+                {build.beta && <span className="text-[10px] tracking-[0.12em] text-(--ink-secondary)">{t('베타', 'Beta')}</span>}
+              </span>
             </div>
             <nav className="te-well flex max-w-full items-center gap-0.5 overflow-x-auto p-0.5 text-xs" aria-label={t('주요 뷰', 'Primary views')}>
               {([
@@ -1999,7 +2041,7 @@ export default function App() {
         {view !== 'quotas' && data?.account_store_unavailable && (
           <DashboardRefreshWarning accountsUnavailable error={loadError} lang={lang} retry={loadDashboard} />
         )}
-        <LiveAlerts data={data} lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenHistory={openNotifHistory} onSwitch={refreshSwitch} />
+        <LiveAlerts data={data} lang={lang} privacy={privacy} presentationMode={presentationMode} onOpenHistory={openNotifHistory} onOpenSession={openNotificationSession} onSwitch={refreshSwitch} />
       </header>
 
       {/* Always mounted: screen readers only announce changes inside an existing live region. */}

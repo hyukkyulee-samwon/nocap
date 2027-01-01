@@ -2,6 +2,7 @@ import { createElement, type ComponentProps } from 'react';
 import * as React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { api } from './api';
+import { displayBuild } from './buildVersion';
 import RecapModal, { currentRecap, recapKeyDown, recapPreview, recapSaveFolder, sharedRecapPayload } from './components/RecapModal';
 import SetupGuideModal, { automationPill, demoSettingsActionAllowed, handleSettingsTestAlert, notificationSettings, settingsDisabled, switchMode, telegramPairingWarning, updateCheckFailed, updateControls, updateVersionLabel } from './components/SetupGuideModal';
 import VaultModal, { finishVaultSearch, recentVaultSessions, shouldBootstrapVault, syncVaultOnce, vaultMarkdown, vaultSearchRequest } from './components/VaultModal';
@@ -384,6 +385,19 @@ describe('Settings', () => {
   const failed = { ...status, current_version: '1', current_commit: 'a', latest_version: null, latest_commit: null,
     update_available: false, update_kind: null, release_notes: null, release_url: null, download_url: null,
     install_mode: 'app_bundle' as const, can_self_update: true, progress: null, last_error: 'offline', checked_at: null };
+
+  test('the beta label follows the local build even while a previous server is running', () => {
+    const version = '1.9.35-beta.1';
+    expect(displayBuild('1.9.34', version)).toEqual({ version, beta: true, mismatch: true });
+    expect(displayBuild(undefined, version).beta).toBe(true);
+    expect(displayBuild(version, version).mismatch).toBe(false);
+    expect(displayBuild('1.9.35+test-beta.1', '').beta).toBe(false);
+    expect(displayBuild('1.9.35-rc.1', '').beta).toBe(false);
+    const updateStatus = { ...failed, current_version: version };
+    expect(settingsHtml({ updateStatus, lang: 'ko' }).includes(`베타 · v${version}`)).toBe(true);
+    expect(settingsHtml({ updateStatus, lang: 'en' }).includes(`Beta · v${version}`)).toBe(true);
+    expect(settingsHtml({ updateStatus: failed, lang: 'en' }).includes('Beta · ')).toBe(false);
+  });
 
   test('a successful HTTP response containing a lookup error cannot claim the app is current', () => {
     expect(updateCheckFailed(failed)).toBe(true);

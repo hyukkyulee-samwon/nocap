@@ -37,10 +37,10 @@ internal fun HarnessThreadSummary.attention(delivery: AttentionReason? = null): 
     else -> null
 }
 
-internal fun TrackedCommand?.deliveryProblem(dismissed: String?): AttentionReason? = when {
+internal fun TrackedCommand?.deliveryProblem(dismissedCommandId: String?): AttentionReason? = when {
     this == null || message.userTurn == null -> null
     uncertain -> AttentionReason.Unconfirmed
-    ack?.ok == false && (dismissed == null || dismissed != ack.error) -> AttentionReason.Rejected
+    ack?.ok == false && id != dismissedCommandId -> AttentionReason.Rejected
     else -> null
 }
 
@@ -57,13 +57,16 @@ internal fun nextAttention(
     return null
 }
 
+private val slashCommand = Regex("""^/[A-Za-z][A-Za-z0-9_:-]*(?:\s|$)""")
+internal fun isCommandPrompt(text: String) = slashCommand.containsMatchIn(text.trimStart())
+
 internal data class OriginalRequest(val text: String, val recorded: Boolean)
 
 /** Keep transcript order and repeated identical inputs. An accepted steer can precede its echo. */
 internal fun turnRequests(items: List<ChatItem>, active: String?, accepted: List<TrackedCommand>): List<OriginalRequest> {
     val requests = items.filter {
         it.kind == "message" && it.role == "user" && it.parentToolUseId.isNullOrBlank() &&
-            !it.isLocal && !it.id.startsWith("hist:") && it.text.isNotBlank() && !it.text.trimStart().startsWith("/")
+            !it.isLocal && !it.id.startsWith("hist:") && it.text.isNotBlank() && !isCommandPrompt(it.text)
     }
     val id = active ?: requests.lastOrNull()?.turnId
     val current = if (id == null) requests.takeLast(1) else requests.filter { it.turnId == id }
@@ -72,7 +75,7 @@ internal fun turnRequests(items: List<ChatItem>, active: String?, accepted: List
         current.forEach { add(OriginalRequest(it.text, true)) }
         for (command in accepted) {
             val steer = command.message as? WsClientMsg.SteerTurn ?: continue
-            if (command.ack?.ok != true || steer.expectedTurnId != id || steer.prompt.trimStart().startsWith("/")) continue
+            if (command.ack?.ok != true || steer.expectedTurnId != id || isCommandPrompt(steer.prompt)) continue
             val echo = current.firstOrNull {
                 it.id !in matched && it.id !in command.knownItemIds && it.text.trim() == steer.prompt.trim()
             }

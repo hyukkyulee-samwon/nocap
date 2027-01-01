@@ -1,3 +1,4 @@
+import { isSlashCommandText } from './promptText';
 import { pendingFor, receiptFor, subscribeReceipts } from './pendingReceipts';
 import { useSyncExternalStore } from 'react';
 import type { ChatItem, HarnessThreadSummary } from '../../types';
@@ -14,8 +15,8 @@ const labels: Record<Attention, [string, string]> = {
 export const attentionLabel = (reason: Attention, ko: boolean) => labels[reason][ko ? 0 : 1];
 
 type Delivery = {
-  receiptId?: string; text: string; turn?: string; status: 'accepted' | 'uncertain' | 'failed' | 'writer';
-  seen: ReadonlySet<string>;
+  receiptId?: string; confirmed?: 'accepted' | 'rejected'; text: string; turn?: string; status: 'accepted' | 'uncertain' | 'failed' | 'writer';
+  seen: ReadonlySet<string>; previousMessage?: string;
 };
 type History = readonly Delivery[];
 const empty: History = [];
@@ -58,23 +59,32 @@ function update(t: HarnessThreadSummary, list: History) {
   listeners.forEach(fn => fn());
 }
 const prompt = (it: ChatItem) => it.kind === 'message' && it.role === 'user' && !it.parent_tool_use_id &&
-  !/^(hist|local):/.test(it.id) && !!it.text.trim() && !it.text.trimStart().startsWith('/');
+  !/^(hist|local):/.test(it.id) && !!it.text.trim() && !isSlashCommandText(it.text);
 export function recordDelivery(t: HarnessThreadSummary, text: string, status: Delivery['status'], before: ChatItem[], turn = t.active_turn_id, receiptId?: string) {
-  if (!text.trim() || text.trimStart().startsWith('/')) return;
-  const list = historyFor(t).filter(d => d.status === 'accepted' ? d.turn === turn : d.text !== text);
-  const seen = new Set(before.filter(it => prompt(it) && it.text.trim() === text.trim()).map(it => it.id));
-  update(t, [...list, { text, turn, status, seen, receiptId }]);
+  if (!text.trim() || isSlashCommandText(text)) return;
+  const history = historyFor(t);
+  // A verified retry can arrive after its echo. Preserve the original baseline, even if the draft survived a route change.
+  const retry = receiptId ? history.find(d => d.receiptId === receiptId) : undefined;
+  const list = history.filter(d => d !== retry &&
+    (d.status === 'accepted' ? d.turn === turn : d.text !== text || !!(d.receiptId && receiptFor(d.receiptId))));
+  // If the page was reloaded there is no local baseline, but a replay is never a second send.
+  const messages = before.filter(prompt);
+  const seen = retry?.seen ?? (receiptId && (status === 'accepted' || receiptFor(receiptId)?.restored) ? new Set<string>()
+    : new Set(messages.filter(it => it.text.trim() === text.trim()).map(it => it.id)));
+  const previousMessage = retry ? retry.previousMessage : messages.at(-1)?.id;
+  update(t, [...list, { text, turn: turn ?? retry?.turn, status, seen, receiptId, previousMessage }]);
 }
 export function deliveryStatus(d: Delivery): Delivery['status'] {
-  const outcome = d.receiptId && receiptFor(d.receiptId)?.outcome;
+  const outcome = d.confirmed ?? (d.receiptId && receiptFor(d.receiptId)?.outcome);
   return outcome === 'accepted' ? 'accepted' : outcome === 'rejected' ? 'failed' : d.status;
 }
-export function confirmDelivery(t: HarnessThreadSummary, id: string, outcome: 'accepted' | 'rejected') {
+export function confirmDelivery(t: HarnessThreadSummary, id: string, outcome: 'accepted' | 'rejected', turn?: string) {
   const entry = receiptFor(id);
-  if (!entry || entry.thread !== t.thread_id || entry.outcome === outcome) return;
-  entry.outcome = outcome;
-  // Keep the guard for the unsent-looking draft until retry or explicit dismissal.
-  update(t, historyFor(t));
+  if (entry && entry.thread !== t.thread_id) return;
+  if (entry) entry.outcome = outcome;
+  // Keep the verified status even if another window clears the receipt.
+  update(t, historyFor(t).map(d => d.receiptId === id
+    ? { ...d, confirmed: outcome, turn: turn ?? d.turn } : d));
 }
 export function clearDelivery(t: HarnessThreadSummary, entry: Delivery) {
   const list = historyFor(t);
@@ -83,14 +93,16 @@ export function clearDelivery(t: HarnessThreadSummary, entry: Delivery) {
 
 export function turnHistory(items: ChatItem[], active: string | undefined, log: History) {
   const messages = items.filter(prompt);
-  const turn = active ?? messages.at(-1)?.turn_id;
+  const last = messages.at(-1);
+  const gap = log.filter(d => deliveryStatus(d) === 'accepted' && d.turn && d.previousMessage === last?.id).at(-1);
+  const turn = active ?? gap?.turn ?? last?.turn_id;
   const recorded = turn ? messages.filter(m => m.turn_id === turn) : messages.slice(-1);
   const matched = new Set<string>();
   const missing = log.filter(d => {
-    if (d.status !== 'accepted') return true;
-    const hit = recorded.find(it => it.turn_id === d.turn && !d.seen.has(it.id) && !matched.has(it.id) && it.text.trim() === d.text.trim());
+    if (deliveryStatus(d) !== 'accepted') return true;
+    const hit = recorded.find(it => (!d.turn || it.turn_id === d.turn) && !d.seen.has(it.id) && !matched.has(it.id) && it.text.trim() === d.text.trim());
     if (hit) matched.add(hit.id);
-    return !hit && (d.turn === turn || (!active && !turn));
+    return !hit && (!d.turn || d.turn === turn || (!active && !turn));
   });
   return { recorded, missing };
 }

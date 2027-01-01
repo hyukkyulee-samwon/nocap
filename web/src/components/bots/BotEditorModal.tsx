@@ -66,7 +66,9 @@ export interface BotEditorSeed {
   template?: BotTemplate;
   defaultCwd?: string;
   fromChat?: boolean;
-  /** Edits restored on top of the seed (Undo after a discard). The seed itself stays the baseline, so they still count as unsaved. */
+  /** Undo keeps the original chat defaults separate from the user's restored edits. */
+  chatDefaults?: BotDraftForm;
+  /** Values prefilled from chat or restored by Undo. */
   draft?: Partial<BotDraftForm>;
 }
 
@@ -262,7 +264,7 @@ export function formFromSeed(seed: BotEditorSeed, ko: boolean): BotDraftForm {
   const g = s?.gate ?? tpl?.default_gate ?? defaultQuotaGatePolicy();
   const sk = sched.schedule;
   const permissionMode = s?.permission_mode ?? tpl?.default_permission ?? 'read_only';
-  return {
+  const defaults: BotDraftForm = {
     name: s ? s.name : tpl ? (ko ? tpl.name_ko : tpl.name_en) : '',
     description: s ? (s.description ?? '') : tpl ? (ko ? tpl.summary_ko : tpl.summary_en) : '',
     templateId: (s ? s.template_id : tpl?.id) ?? null,
@@ -297,6 +299,9 @@ export function formFromSeed(seed: BotEditorSeed, ko: boolean): BotDraftForm {
     notifySuccess: s?.notify_on_success ?? false,
     notifyNeedsYou: s?.notify_on_needs_you ?? true,
   };
+  // A new chat automation opens with prefilled fields. Only later edits need a discard prompt.
+  if (seed.mode === 'create' && seed.fromChat) return seed.chatDefaults ?? { ...defaults, ...seed.draft };
+  return defaults;
 }
 
 function formsDiffer(a: BotDraftForm, b: BotDraftForm): boolean {
@@ -319,6 +324,7 @@ export function restoreBotDraft(snapshot: BotDraftSnapshot, fleet: readonly BotV
   const { seed, form, name, description, cwd, prompt } = snapshot;
   const draft: Partial<BotDraftForm> = form ? { ...form } : { name, description, cwd, prompt };
   const bot = seed.mode === 'edit' && seed.bot && fleet.find(b => b.spec.id === seed.bot?.spec.id);
+  if (seed.mode === 'create' && seed.fromChat) return { ...seed, draft, chatDefaults: snapshot.baseline };
   if (!bot) return { ...seed, draft };
   const before = snapshot.baseline ?? formFromSeed(seed, false);
   for (const key of Object.keys(draft) as (keyof BotDraftForm)[]) {

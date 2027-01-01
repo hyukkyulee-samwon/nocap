@@ -70,7 +70,7 @@ fn thread(id: &str) -> HarnessThreadSummary {
         pending_approval_count: 0,
         epoch: "epoch".into(),
         last_seq: 1,
-        last_completed_seq: None,
+        last_completed_seq: None, last_completed_turn_id: None,
         updated_at: "now".into(),
         model: None,
         last_error: None,

@@ -962,7 +962,7 @@ mod wire {
             pending_approval_count: 0,
             epoch: epoch.into(),
             last_seq: seq,
-            last_completed_seq: None,
+            last_completed_seq: None, last_completed_turn_id: None,
             updated_at: TIME.into(),
             model: None,
             last_error: None,

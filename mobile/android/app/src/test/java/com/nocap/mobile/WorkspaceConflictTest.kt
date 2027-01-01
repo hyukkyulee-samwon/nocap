@@ -41,6 +41,22 @@ class WorkspaceConflictTest {
         assertEquals(other, workspaceConflicts(threads, sessions + other, live.cwd, live).single().session)
     }
 
+    @Test fun activeSubfolderUsesAnExactPeerRootForBothRecentAndOlderThread() {
+        val current = live.copy(threadId = "current", cwd = "/project", nativeResumeId = null, status = "idle")
+        val peer = live.copy(threadId = "peer", cwd = "/project/web/", nativeResumeId = null, status = "idle")
+        val threads = listOf(current, peer)
+        val old = live.copy(checkoutRoot = null)
+        assertEquals(recent, workspaceConflicts(threads, listOf(recent), current.cwd, current).single().session)
+        assertEquals(old, workspaceConflicts(threads + old, emptyList(), current.cwd, current).single().thread)
+        val running = current.copy(status = "running")
+        assertEquals(running, workspaceConflicts(listOf(running, peer), listOf(recent), recent.cwd, preview = recent).single().thread)
+        val nested = peer.copy(threadId = "nested", checkoutRoot = "/project/web")
+        for (known in listOf(listOf(nested), listOf(peer, nested), listOf(nested, peer))) {
+            assertTrue(workspaceConflicts(known, listOf(recent), current.cwd, current).isEmpty())
+        }
+        assertTrue(workspaceConflicts(threads, listOf(recent.copy(cwd = "/project/web/child")), current.cwd, current).isEmpty())
+    }
+
     @Test fun privateModeDoesNotLeakTitles() {
         for (target in listOf(WorkspaceTarget(thread = live), WorkspaceTarget(session = recent))) {
             assertEquals(Provider.Codex.label, target.title(true))

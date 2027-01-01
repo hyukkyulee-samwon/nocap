@@ -1,3 +1,4 @@
+import { isSlashCommandText } from '../studio/promptText';
 import type { ChatItem, ProviderKind } from '../../types';
 import type { BotEditorSeed } from './BotEditorModal';
 
@@ -10,7 +11,7 @@ export function chatBotSeed(messages: readonly Message[], provider: ProviderKind
     const m = messages[i];
     if (m.role !== 'user' || (m.kind && m.kind !== 'message') || m.parent_tool_use_id || m.id?.startsWith('local:')) continue;
     const text = m.text.split('\n').filter(line => !line.trim().startsWith('[Attached ')).join('\n').trim();
-    if (!text || text.startsWith('/') || text.includes('--- end of earlier conversation ---') ||
+    if (!text || isSlashCommandText(text) || text.includes('--- end of earlier conversation ---') ||
         /^(You are taking over this chat|Another assistant carried this chat|This chat continues an earlier )/.test(text)) continue;
     prompt = text;
     break;

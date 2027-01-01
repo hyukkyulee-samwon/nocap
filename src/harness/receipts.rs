@@ -74,6 +74,11 @@ fn digest(value: &[u8]) -> String {
     format!("{:x}", Sha256::digest(value))
 }
 
+// Thread commands share an id across devices. Keep their namespace separate from per-device turn ids.
+pub(super) fn thread_command_key(command: &str) -> String {
+    digest(json!(["thread-command", null, command]).to_string().as_bytes())
+}
+
 #[derive(Clone)]
 pub(super) struct Reservation {
     path: PathBuf,
@@ -192,6 +197,15 @@ impl Reservation {
                 created = Some(digest(t.thread_id.as_bytes()));
                 Outcome::Created
             }
+            // Use existing ledger outcomes for compatibility with earlier builds. Never persist response text.
+            Ok(Receipt::Command(response)) if response.ok => {
+                if let Some(child) = &response.thread {
+                    created = Some(digest(child.thread_id.as_bytes()));
+                    Outcome::Created
+                } else {
+                    Outcome::Steered
+                }
+            }
             Err(code) if rejected(code) => Outcome::Rejected(code.clone()),
             _ => Outcome::Unconfirmed,
         };
@@ -220,6 +234,32 @@ mod tests {
         m.insert(t, uid()).unwrap();
         m.threads_mut().get_mut("chat").unwrap().ready = true;
         (m, path)
+    }
+
+    #[tokio::test]
+    async fn fork_replay_after_restart_returns_the_same_visible_child_across_devices() {
+        let (m, path) = fixture();
+        let child = HarnessManager::new_summary("child-id".into(), None, Provider::Claude, "child-title".into(),
+            None, ProviderSettings::default_for(Provider::Claude), None, true);
+        m.insert(child.clone(), uid()).unwrap();
+        m.threads_mut().get_mut("child-id").unwrap().ready = true;
+        m.flush_persistence().await.unwrap();
+        m.dispatch("chat", "private-fork-id", json!(["command","fork",null]), async move {
+            Ok(Receipt::Command(Box::new(super::super::ThreadCommandResponse {
+                ok: true, kind: "forked".into(), thread: Some(child), text: None,
+            })))
+        }).await.unwrap();
+        let restarted = HarnessManager::with_binaries("-", "-", "-").with_persistence(&path);
+        let phone = restarted.with_remote_device(true, true, "other-device");
+        let reply = phone.run_thread_command_once("chat", "/fork", None, "private-fork-id").await.unwrap();
+        assert_eq!(reply.thread.unwrap().thread_id, "child-id");
+        assert_eq!(reply.kind, "forked");
+        assert_eq!(phone.run_thread_command_once("chat", "side", None, "private-fork-id").await.unwrap_err(), "command_id_conflict");
+        restarted.set_remote_shared("child-id", false).unwrap();
+        assert_eq!(phone.run_thread_command_once("chat", "fork", None, "private-fork-id").await.unwrap_err(), "thread_not_found");
+        let data = fs::read_to_string(path.with_extension("receipts.json")).unwrap();
+        for sensitive in ["child-id", "child-title", "private-fork-id"] { assert!(!data.contains(sensitive)); }
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test]

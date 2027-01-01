@@ -419,7 +419,7 @@ export interface CliSession {
 export interface HarnessThreadSummary {
   thread_id: string; native_resume_id?: string; provider: ProviderKind; title: string; cwd?: string; checkout_root?: string; status: ThreadRunStatus;
   active_turn_id?: string; settings: ProviderSettings; pending_approval_count: number; epoch: string; last_seq: number;
-  last_completed_seq?: number; updated_at: string; model?: string; last_error?: string; remote_shared: boolean; api_credit_route?: ApiCreditRouteInfo;
+  last_completed_seq?: number; last_completed_turn_id?: string | null; updated_at: string; model?: string; last_error?: string; remote_shared: boolean; api_credit_route?: ApiCreditRouteInfo;
   parent_thread_id?: string | null;
   interrupted_reason?: 'interrupted_by_restart' | 'transport_closed' | string | null;
   native_synced_at?: string;

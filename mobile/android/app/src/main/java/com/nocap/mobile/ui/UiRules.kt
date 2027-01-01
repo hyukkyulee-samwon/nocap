@@ -280,7 +280,7 @@ internal object TranscriptRules {
     fun visible(item: ChatItem): Boolean =
         (item.role != "system" || item.kind == "error" || (item.kind == "artifact" && item.text.isNotBlank())) &&
             !isFocus(item) &&
-            !(item.kind == "artifact" && item.text.isBlank() && item.title.isNullOrBlank())
+            !(item.kind == "artifact" && item.text.isBlank() && item.title.isNullOrBlank() && !ViewedImageRules.matches(item))
 
     /** Antigravity's own line on what it is about. The bar on top shows it, not the transcript. */
     fun isFocus(item: ChatItem) = item.kind == "artifact" && item.title == "focus"

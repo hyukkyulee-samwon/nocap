@@ -127,3 +127,65 @@ test('reloading storage preserves unresolved receipts past old expiration and ca
     const lookup = await restored.matchingReceipt('old', JSON.stringify(['turn', 'old', prompt, null]));
     expect(lookup.previous.id).toBe(id);
   }));
+
+test('accepted delivery survives another window dismissing its receipt and an idempotent retry', () =>
+  browser('seen', async () => {
+    const { recordDelivery, historyFor, turnHistory } = await import('./components/studio/requestHistory');
+    const thread = { thread_id: 'seen', epoch: 'X', active_turn_id: 'old' } as HarnessThreadSummary;
+    const id = await lost('seen');
+    const item = { id: 'echo', turn_id: 'old', text: prompt, kind: 'message' as const, role: 'user' as const, timestamp: '' };
+    recordDelivery(thread, prompt, 'uncertain', [], 'old', id);
+    confirmDelivery(thread, id, 'accepted', 'old');
+    expect(turnHistory([item], 'old', historyFor(thread)).missing).toHaveLength(0);
+    finishReceipt(id, true);
+    expect(attentionFor(thread)).toBeUndefined();
+    recordDelivery(thread, prompt, 'accepted', [item], 'old', id);
+    expect(turnHistory([item], 'old', historyFor(thread))).toEqual({ recorded: [item], missing: [] });
+  }));
+
+test('in-flight sends in another window guard retries without displaying a delivery failure', () =>
+  browser('sibling', async saved => {
+    let onStorage: (event: Partial<StorageEvent>) => void = () => {};
+    window.addEventListener = ((event: string, fn: typeof onStorage) => { if (event === 'storage') onStorage = fn; }) as typeof window.addEventListener;
+    const path = './components/studio/pendingReceipts.ts?sibling-test';
+    const sibling = await import(/* @vite-ignore */ path);
+    const intent = JSON.stringify(['turn','sibling',prompt,null]);
+    const match = await sibling.matchingReceipt('sibling', intent);
+    const r = { id: 'other-window', thread: 'sibling', digest: match.digest, at: Date.now(), route: { steer: 'old' } };
+    const key = 'nocap-receipt-v1:' + r.id;
+    const emit = (sending: boolean) => {
+      const newValue = JSON.stringify({ ...r, sending });
+      saved.set(key, newValue);
+      onStorage({ key, newValue, storageArea: localStorage });
+    };
+    emit(true);
+    expect(sibling.pendingFor('sibling')).toHaveLength(0);
+    expect(match.previous.id).toBe(r.id);
+    emit(false);
+    expect(sibling.pendingFor('sibling')).toHaveLength(1);
+    sibling.finishReceipt(r.id, true);
+  }));
+
+test('reloading or retrying a lookup after an echo never counts the server receipt as a second send', () =>
+  browser('restored-echo', async () => {
+    const { recordDelivery, historyFor, turnHistory } = await import('./components/studio/requestHistory');
+    const id = await lost('restored-echo');
+    const thread = { thread_id: 'restored-echo', epoch: 'before', active_turn_id: 'old' } as HarnessThreadSummary;
+    const item = { id: 'echo', turn_id: 'old', text: prompt, kind: 'message' as const, role: 'user' as const, timestamp: '' };
+    recordDelivery(thread, prompt, 'uncertain', [], 'old', id);
+    recordDelivery(thread, prompt, 'uncertain', [item], 'old', id);
+    confirmDelivery(thread, id, 'accepted');
+    expect(turnHistory([item], 'old', historyFor(thread)).missing).toHaveLength(0);
+    const restored = { ...thread, epoch: 'reloaded' };
+    const { receiptFor } = await import('./components/studio/pendingReceipts');
+    receiptFor(id)!.restored = true;
+    // The first post-reload lookup is unavailable, although its echo is already in the transcript.
+    recordDelivery(restored, prompt, 'uncertain', [item], 'old', id);
+    api.turnReceipt = async () => ({ status: 'accepted' });
+    let replay: { id: string; turn?: string } | undefined;
+    await createCommands()('new-window', ['turn', thread.thread_id, prompt], async () => { throw Error('unexpected send'); },
+      { flattened: false }, (id, turn) => { replay = { id, turn }; });
+    expect(replay).toEqual({ id, turn: 'old' });
+    recordDelivery(restored, prompt, 'accepted', [item], replay?.turn, replay?.id);
+    expect(turnHistory([item], 'old', historyFor(restored))).toEqual({ recorded: [item], missing: [] });
+  }));

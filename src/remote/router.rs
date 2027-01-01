@@ -773,6 +773,7 @@ fn snooze_response(result: Result<i64, String>) -> Response {
     match result {
         Ok(until) => json(json!({ "until_ms": until })),
         Err(e) if e == "snooze_changed" => error(StatusCode::CONFLICT, "snooze_changed"),
+        Err(e) if e == "session_notifications_disabled" => error(StatusCode::CONFLICT, "session_notifications_disabled"),
         Err(e) if e == "invalid_snooze" => error(StatusCode::BAD_REQUEST, "invalid_snooze"),
         Err(e) => command_failed(&e),
     }

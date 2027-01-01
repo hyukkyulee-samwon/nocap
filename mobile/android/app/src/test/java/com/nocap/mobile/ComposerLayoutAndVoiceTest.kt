@@ -12,11 +12,14 @@ import com.nocap.mobile.core.WsClientMsg
 import com.nocap.mobile.core.toWireJson
 import com.nocap.mobile.ui.ComposerRules
 import com.nocap.mobile.ui.Draft
+import com.nocap.mobile.ui.LocalVoiceEnd
 import com.nocap.mobile.ui.MobileAlertRules
 import com.nocap.mobile.ui.PendingAttachment
 import com.nocap.mobile.ui.RibbonPermissions
 import com.nocap.mobile.ui.SavedDraft
 import com.nocap.mobile.ui.SettingsRules
+import com.nocap.mobile.ui.VoiceLanguage
+import com.nocap.mobile.ui.VoiceSendTarget
 import com.nocap.mobile.ui.VoiceStopDeadline
 import com.nocap.mobile.ui.composerModelFallback
 import com.nocap.mobile.ui.ribbonModel
@@ -33,6 +36,65 @@ import org.junit.Test
 import org.xml.sax.InputSource
 
 class ComposerLayoutAndVoiceTest {
+    @Test fun localDictationRequiresTheOptionalModelAndRespectsEnglishMode() {
+        for (language in VoiceLanguage.entries) assertFalse(language.useLocal(modelInstalled = false))
+        assertTrue(VoiceLanguage.Auto.useLocal(modelInstalled = true))
+        assertTrue(VoiceLanguage.Korean.useLocal(modelInstalled = true))
+        assertFalse(VoiceLanguage.English.useLocal(modelInstalled = true))
+    }
+
+    @Test fun anIncompleteLocalResultAlwaysStopsForReviewEvenDuringALanguageChange() {
+        for (end in LocalVoiceEnd.entries) {
+            assertEquals(end, end.resolve(needsReview = false, overTime = false, silent = false))
+            assertEquals(LocalVoiceEnd.Review, end.resolve(needsReview = true, overTime = false, silent = false))
+            assertEquals(LocalVoiceEnd.Review, end.resolve(needsReview = false, overTime = true, silent = false))
+        }
+        assertEquals(LocalVoiceEnd.ChangeLanguage, LocalVoiceEnd.ChangeLanguage.resolve(false, false, silent = true))
+        assertEquals(LocalVoiceEnd.Review, LocalVoiceEnd.Done.resolve(false, false, silent = true))
+    }
+
+    @Test fun voiceRequiresAConfirmedResultForTheSameTargetAndDraftEvenOnExplicitSend() {
+        val target = VoiceSendTarget("thread", "epoch", "turn", 1uL, ProviderSettings.Codex(), null, "typed", listOf("file"))
+        assertFalse(target.canSend(target, confirmed = true, autoSend = false, explicit = false))
+        assertTrue(target.canSend(target, confirmed = true, autoSend = false, explicit = true))
+        assertTrue(target.canSend(target, confirmed = true, autoSend = true, explicit = false))
+        for (explicit in listOf(false, true)) {
+            assertFalse(target.canSend(target, confirmed = false, autoSend = true, explicit = explicit))
+            for (changed in listOf(
+                target.copy(threadId = "other"), target.copy(epoch = "new"), target.copy(turn = null),
+                target.copy(lastCompleted = 2uL), target.copy(settings = ProviderSettings.Claude()),
+                target.copy(turnSettings = ProviderSettings.Codex()), target.copy(typed = "restored"),
+                target.copy(attachmentIds = emptyList()),
+            )) assertFalse(target.canSend(changed, confirmed = true, autoSend = true, explicit = explicit))
+        }
+    }
+
+    @Test fun microphoneAlwaysOwnsStopDuringDictation() {
+        for (running in listOf(false, true)) {
+            assertEquals(ComposerRules.Stop.Dictation, ComposerRules.stopTarget(true, false, running))
+            assertEquals(ComposerRules.Stop.AudioMemo, ComposerRules.stopTarget(false, true, running))
+        }
+        assertEquals(ComposerRules.Stop.None, ComposerRules.stopTarget(false, false, false))
+        assertEquals(ComposerRules.Stop.Task, ComposerRules.stopTarget(false, false, true))
+        val dictating = ComposerRules.stopTarget(true, false, true)
+        val dock = ComposerRules.dock(208f, 1f, editing = true, stop = dictating == ComposerRules.Stop.Task, send = true)
+        assertEquals(96, dock.trailingDp)
+        assertFalse(dock.split)
+    }
+
+    @Test fun fastSpeechCompletionCannotTurnADoubleTapIntoInterruptOrRestart() {
+        val guard = ComposerRules.VoiceStopGuard()
+        assertTrue(guard.ready(0))
+        assertTrue(guard.finish(1000))
+        assertFalse(guard.finish(1000))
+        assertFalse(guard.ready(1150))
+        assertFalse(guard.ready(1449))
+        assertTrue(guard.ready(1450))
+        assertTrue(guard.finish(1450))
+        assertFalse(guard.ready(1650))
+    }
+
+
     @Test fun earlyPartialLeavesTimeForTheCorrectedFinal() {
         val done = 10_000L
         val deadline = VoiceStopDeadline(done, hasPartial = false)

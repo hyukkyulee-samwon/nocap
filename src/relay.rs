@@ -1202,7 +1202,7 @@ while read -r _; do :; done
             pending_approval_count: 0,
             epoch: "epoch".into(),
             last_seq: 0,
-            last_completed_seq: None,
+            last_completed_seq: None, last_completed_turn_id: None,
             updated_at: "2026-01-01T00:00:00Z".into(),
             model: None,
             last_error: None,

@@ -432,6 +432,7 @@
     <string name="voice_permission_denied">음성 입력을 사용하려면 앱 설정에서 마이크 권한을 허용해 주세요.</string>
     <string name="voice_input_unavailable">이 기기에서 사용할 수 있는 음성 인식 서비스가 없어요.</string>
     <string name="voice_input_error">음성 입력이 중단됐어요. 마이크를 눌러 다시 시도해 주세요.</string>
+    <string name="voice_review_required">일부 단어가 빠졌을 수 있어요. 보내기 전에 초안을 확인해 주세요.</string>
     <string name="voice_playback_error">답변을 읽을 수 없어요. 기기 설정에서 음성 합성 엔진과 지원 언어를 확인해 주세요.</string>
     <string name="voice_code_omitted">코드 블록 생략.</string>
     <string name="allow_once">한 번만 허용</string>
@@ -459,6 +460,18 @@
     <string name="composer_controls">추가 설정</string>
     <string name="voice_read_aloud">답변 읽어주기</string>
     <string name="voice_auto_send">받아쓰기 자동 전송</string>
+    <string name="koasr_title">KoASR 음성 입력</string>
+    <string name="koasr_description">설치 후 자동·한국어 모드에서는 기기 안에서 음성을 글자로 바꿉니다. 영어 모드에서는 Android 음성 인식을 사용합니다.</string>
+    <string name="koasr_source">Hugging Face에서 다운로드 · minpeter의 KoASR Nano 450M · Apache 2.0</string>
+    <string name="koasr_fallback">설치 전에는 Android 음성 인식을 사용합니다.</string>
+    <string name="koasr_download">다운로드 · 503 MiB</string>
+    <string name="koasr_recheck">설치 확인</string>
+    <string name="koasr_installed">설치됨 · 파일이 손상된 경우 설치 확인을 누르면 다시 다운로드합니다(503 MiB).</string>
+    <string name="koasr_verified">설치 및 파일 확인 완료 · 503 MiB</string>
+    <string name="koasr_progress">다운로드 중 · %1$d%%</string>
+    <string name="koasr_cancel">다운로드 취소</string>
+    <string name="koasr_stopping">취소 중…</string>
+    <string name="koasr_error">모델을 설치하지 못했습니다. 인터넷 연결과 저장 공간을 확인한 뒤 다시 시도해 주세요.</string>
     <string name="voice_auto_badge">자동 전송</string>
     <string name="voice_review_badge">검토 후 전송</string>
     <string name="banner_offline">오프라인 · 초안 저장됨</string>

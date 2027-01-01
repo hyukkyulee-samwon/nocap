@@ -15,6 +15,19 @@ import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.launch
 
+internal sealed interface SnoozeResult {
+    data class Saved(val untilMs: Long) : SnoozeResult
+    data object Disabled : SnoozeResult
+    data object Changed : SnoozeResult
+}
+
+internal fun snoozeResult(status: Int, error: String?, untilMs: Long?): SnoozeResult? = when {
+    status == 409 && error == "session_notifications_disabled" -> SnoozeResult.Disabled
+    status == 409 && error == "snooze_changed" -> SnoozeResult.Changed
+    status in 200..299 && error == null && untilMs != null && untilMs >= 0 -> SnoozeResult.Saved(untilMs)
+    else -> null
+}
+
 @Composable
 internal fun SessionSnoozeDialog(thread: HarnessThreadSummary, studio: NocapViewModel, korean: Boolean, dismiss: () -> Unit) {
     val context = LocalContext.current
@@ -23,7 +36,7 @@ internal fun SessionSnoozeDialog(thread: HarnessThreadSummary, studio: NocapView
     var saving by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     LaunchedEffect(thread.threadId, thread.epoch) {
-        until = studio.threadSnooze(thread)
+        until = (studio.threadSnooze(thread) as? SnoozeResult.Saved)?.untilMs
         failed = until == null
     }
     fun time(ms: Long) = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
@@ -35,10 +48,15 @@ internal fun SessionSnoozeDialog(thread: HarnessThreadSummary, studio: NocapView
             val result = studio.threadSnooze(thread, minutes, previous)
             val notice = when (result) {
                 null -> if (korean) "저장 여부를 확인하지 못했어요. 예약 시간을 다시 확인하세요." else "Could not confirm the change. Check the reminder again."
-                0L -> if (korean) "알림 예약을 취소했어요." else "Reminder cancelled."
-                else -> if (korean) time(result) + "에 다시 알려드릴게요." else "Reminder set for " + time(result)
+                SnoozeResult.Disabled -> if (korean) "Mac에서 세션 완료 알림을 켠 뒤 다시 예약하세요."
+                    else "Enable session completion notifications on your Mac before setting a reminder."
+                SnoozeResult.Changed -> if (korean) "예약이 변경되었습니다. 다시 열어 시간을 확인하세요."
+                    else "The reminder changed. Reopen it to check the time."
+                is SnoozeResult.Saved -> if (result.untilMs == 0L) {
+                    if (korean) "알림 예약을 취소했어요." else "Reminder cancelled."
+                } else if (korean) time(result.untilMs) + "에 다시 알려드릴게요." else "Reminder set for " + time(result.untilMs)
             }
-            Toast.makeText(context, notice, Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, notice, if (result is SnoozeResult.Saved) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
             dismiss()
         }
     }

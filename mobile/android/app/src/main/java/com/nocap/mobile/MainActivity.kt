@@ -42,6 +42,9 @@ internal fun shouldOpenPairLink(
 class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_COMPUTER = "computer_profile"
+        const val EXTRA_ALERT_DEVICE = "alert_device"
+        const val EXTRA_DESKTOP_PROVIDER = "desktop_provider"
+        const val EXTRA_DESKTOP_SESSION = "desktop_session"
         const val EXTRA_THREAD_ID = "thread_id"
         const val EXTRA_APPROVAL_ID = "approval_id"
         const val EXTRA_THREAD_EPOCH = "thread_epoch"
@@ -192,7 +195,15 @@ class MainActivity : ComponentActivity() {
             val profile = intent.getStringExtra(EXTRA_COMPUTER)
             if (profile != null) {
                 val scoped = Intent(intent).apply { removeExtra(EXTRA_COMPUTER) }
-                studio.openComputerAlert(profile) { consumeLink(scoped, newIntent) }
+                val deviceId = intent.getStringExtra(EXTRA_ALERT_DEVICE)
+                val completion = if (intent.action == MobileAlertNotifier.ACTION_OPEN_ALERT && deviceId != null &&
+                    intent.getStringExtra(MobileAlertNotifier.EXTRA_TARGET_TAB) == "inbox"
+                ) DesktopCompletion.parse(intent.getStringExtra(EXTRA_DESKTOP_PROVIDER), intent.getStringExtra(EXTRA_DESKTOP_SESSION))
+                else null
+                setIntent(Intent(this, MainActivity::class.java))
+                studio.openComputerAlert(profile, deviceId) {
+                    if (completion != null) studio.openDesktopCompletion(completion) else consumeLink(scoped, newIntent)
+                }
                 return
             }
             val targetTab = intent.getStringExtra(MobileAlertNotifier.EXTRA_TARGET_TAB)

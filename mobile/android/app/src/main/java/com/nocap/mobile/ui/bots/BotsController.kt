@@ -623,20 +623,20 @@ class BotsController(
     internal val pairingGeneration get() = generation
     internal val sourceThreads = mutableStateMapOf<String, String>()
 
-    internal suspend fun saveChatBot(form: ChatBotForm): Boolean {
-        val creds = credentials ?: return false
-        if (generation != form.generation || !permissions.canCreateChatBot || !form.valid) return false
-        val botId = decodeCall<String?>(null) {
+    internal suspend fun saveChatBot(form: ChatBotForm): ChatBotSave {
+        val creds = credentials ?: return ChatBotSave.Rejected("offline")
+        if (generation != form.generation) return ChatBotSave.Rejected("pairing_changed")
+        if (!permissions.online) return ChatBotSave.Rejected("offline")
+        if (!permissions.canCreateChatBot) return ChatBotSave.Rejected("insufficient_scope")
+        if (!form.valid) return ChatBotSave.Rejected("invalid_bot_draft")
+        val result = decodeCall<ChatBotSave>(ChatBotSave.Unknown) {
             val raw = transport.createChatBot(creds.endpointCandidates, creds.bearerToken, form.threadId, form.wire())
-            val response = WireJson.parseToJsonElement(raw).jsonObject
-            if (response["ok"]?.jsonPrimitive?.booleanOrNull == true)
-                response["bot_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            else null
-        } ?: return false
-        if (generation != form.generation) return false
-        sourceThreads[botId] = form.threadId
-        refresh(force = true)
-        return true
+            chatBotSaveResult(WireJson.parseToJsonElement(raw).jsonObject)
+        }
+        if (generation != form.generation) return ChatBotSave.Unknown
+        if (result is ChatBotSave.Saved) sourceThreads[result.botId] = form.threadId
+        if (result !is ChatBotSave.Rejected) refresh(force = true)
+        return result
     }
 
     /**

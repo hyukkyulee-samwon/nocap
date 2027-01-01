@@ -22,6 +22,7 @@ import { composerAttachments, type ComposedTurn } from './components/studio/Comp
 import { enqueueTurn, queueBaseline, queueCanSteer, readQueues, removeQueued, restoreDrafts } from './components/studio/promptQueue';
 import SideChatPanel from './components/studio/SideChatPanel';
 import * as harnessStream from './components/studio/useHarnessStream';
+import * as voiceModule from './components/studio/useVoice';
 import type { ChatItem, HarnessThreadSummary, ProviderSettings, PublicAccount, SessionSummary } from './types';
 
 interface BunTestApi {
@@ -67,18 +68,20 @@ function unmountSessions() {
 afterEach(unmountSessions);
 
 function savedChat(beside?: SessionSummary, inside = false, selected = summary, saved = savedDraft, key = selected.provider + ':' + selected.id, items?: ChatItem[],
-  overrides?: Partial<React.ComponentProps<typeof SessionsView>>) {
+  overrides?: Partial<React.ComponentProps<typeof SessionsView>>, composerRefs?: React.RefObject<unknown>[]) {
   const state: unknown[] = [beside ? [selected, beside] : [selected]];
   const stored: Record<string, string | undefined> = { 'nocap-sessions-selected': key, 'nocap-sessions-drafts-v1': saved,
     ...(beside && { 'nocap-sessions-split-open': '1', 'nocap-sessions-split-key': beside.provider + ':' + beside.id }) };
   let panel = sidePanelAfter(null, archive);
   const refs: React.RefObject<unknown>[] = [];
-  return (privacy = false, pendingApiSessionLaunch?: React.ComponentProps<typeof SessionsView>['pendingApiSessionLaunch'], presentationMode = false) => {
+  return (privacy = false, pendingApiSessionLaunch?: React.ComponentProps<typeof SessionsView>['pendingApiSessionLaunch'], presentationMode = false,
+    archiveDetail?: Awaited<ReturnType<typeof api.getSessionDetail>>) => {
     let index = 0, side!: Side, main!: Composer, composer: React.ReactNode, other: Composer['chrome'] | undefined, closePane!: () => void, open!: (s: SessionSummary) => void;
     let reloadSessions!: () => void, scroll: any, listen!: () => () => void, restore!: () => void, retry: (() => void) | undefined, refIndex = 0;
     const layouts: (() => void | (() => void))[] = [];
     let diffButton: { pressed: boolean; onClick(): void } | undefined, diffDrafts: any, search: any, approval: React.ComponentProps<typeof ApprovalCard> | undefined;
     let notice: React.ReactNode, badge: React.ReactElement<any> | undefined, timeline: React.ReactElement<any> | undefined, unread: boolean | undefined;
+    let composerNode: React.ReactElement<any> | undefined, paneContent: React.ReactNode;
     const hooks = [
       spyOn(React, 'useState').mockImplementation(initial => {
         const i = index++;
@@ -91,6 +94,7 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
       spyOn(React, 'useLayoutEffect').mockImplementation(effect => { layouts.push(effect); }),
       spyOn(React, 'useEffect').mockImplementation((effect, deps) => {
         if (pendingApiSessionLaunch && deps?.includes(pendingApiSessionLaunch)) effect();
+        if (overrides?.navigation && deps?.includes(overrides.navigation)) layouts.push(effect);
         if (String(effect).includes('mounted.current = ')) closePane = effect();
         if (String(effect).includes('scrollsUp')) listen = effect;
         if (String(effect).includes('restored.current[pane]')) restore = effect;
@@ -101,8 +105,8 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
     Object.assign(globalThis, { window: { innerWidth: 1200 }, localStorage: { getItem, setItem(k: string, v: string) { stored[k] = v; }, removeItem(k: string) { delete stored[k]; } } });
     function Capture() {
       const noop = () => {};
-      const view = SessionsView({ lang: 'en', privacy, presentationMode, privacyRef: { current: privacy }, accounts: [], ...overrides, recommendations: [], navigation: null, pendingApiSessionLaunch,
-        onToast: noop, onActivateClaude: noop, onActivateCodex: noop, onActivateAntigravity: noop, onNavigated: noop, onOpenRelay: noop, onOpenPairing: noop });
+      const view = SessionsView({ lang: 'en', privacy, presentationMode, privacyRef: { current: privacy }, accounts: [], ...overrides, recommendations: [], navigation: overrides?.navigation ?? null, pendingApiSessionLaunch,
+        onToast: overrides?.onToast ?? noop, onActivateClaude: noop, onActivateCodex: noop, onActivateAntigravity: noop, onNavigated: overrides?.onNavigated ?? noop, onOpenRelay: noop, onOpenPairing: noop });
       side = find(view, 'mainTitle')?.props;
       diffDrafts = find(view, 'onCommentLine')?.props.drafts;
       search = find(view, 'aria-label', 'Search sessions')?.props;
@@ -112,7 +116,11 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
       if (!pane) return null;
       const props = pane.props;
       if (beside) other = find(view, 'paneKey', stored['nocap-sessions-split-key'])?.props.chrome;
-      for (const hook of hooks.splice(0, 2)) hook.mockRestore();
+      // Optionally seed ArchivePane's first state (the loaded detail) without starting network effects.
+      if (archiveDetail) {
+        state[index] = archiveDetail;
+        hooks.splice(1, 1)[0].mockRestore();
+      } else for (const hook of hooks.splice(0, 2)) hook.mockRestore();
       unmountSessions();
       for (const effect of layouts) { const cleanup = effect(); if (cleanup) disconnects.push(cleanup); }
       reloadSessions = props.workspace.reloadSessions;
@@ -120,6 +128,7 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
       const connected = props.listedThread ? { ...props, workspace: { ...props.workspace, connected: true }, synchronized: true, snapshot: props.snapshot ?? { thread: props.listedThread, items: [], latest_plan: [] } } : props;
       const withItems = items ? { ...connected, workspace: { ...connected.workspace, watchedTranscript: { ...summary, items } } } : connected;
       const content = (pane.type as React.MemoExoticComponent<any>).type(withItems);
+      paneContent = content;
       approval = find(content, 'approval')?.props;
       unread = find(content, 'unread')?.props.unread;
       if (items) {
@@ -130,14 +139,24 @@ function savedChat(beside?: SessionSummary, inside = false, selected = summary, 
         timeline = find(content, 'selected');
       }
       const field = find(content, 'onSend')!;
+      composerNode = field;
       const viewport = find(content, 'scroll')!.props;
       scroll = viewport.scroll;
       notice = viewport.children.at(-1);
       main = field.props;
-      if (inside) composer = (field.type as React.MemoExoticComponent<any>).type(field.props);
+      if (inside) {
+        // A mounted composer keeps its click guard and updates the deferred
+        // send callback to see the latest target and settings on each render.
+        let i = 0;
+        const layoutStart = layouts.length;
+        const refs = composerRefs && spyOn(React, 'useRef').mockImplementation(value => composerRefs[i++] ??= { current: value });
+        try { composer = (field.type as React.MemoExoticComponent<any>).type(field.props); }
+        finally { refs?.mockRestore(); }
+        if (composerRefs) for (const effect of layouts.slice(layoutStart)) effect();
+      }
       return null;
     }
-    try { renderToStaticMarkup(<Capture/>); return { saved: stored['nocap-sessions-drafts-v1'], side, main, composer, other, closePane, diffButton, diffDrafts, search, open, scroll, listen, restore, retry, reloadSessions, approval, badge, timeline, notice, unread }; }
+    try { renderToStaticMarkup(<Capture/>); return { saved: stored['nocap-sessions-drafts-v1'], side, main, composer, composerNode, paneContent, other, closePane, diffButton, diffDrafts, search, open, scroll, listen, restore, retry, reloadSessions, approval, badge, timeline, notice, unread }; }
     finally {
       for (const hook of hooks) hook.mockRestore();
       for (const [key, descriptor] of globals) if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key);
@@ -204,6 +223,40 @@ test('restoring a missing live chat from the index brings its draft and files ba
   } finally {
     hook.mockRestore(); composerAttachments.remove(id); Object.assign(api, original);
     if (page) Object.defineProperty(globalThis, 'localStorage', page); else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+});
+
+test('a session notification waits for the live index when its native archive has gone away', async () => {
+  const original = { ...api }, calls: string[] = [];
+  const frames = ['requestAnimationFrame', 'cancelAnimationFrame'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
+  const live = { ...thread('writer', { provider: 'codex' }), native_resume_id: 'still-live' };
+  let loaded = false;
+  const real: (...args: any[]) => object = harnessStream.useHarnessStream;
+  const hook = spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({
+    ...real(...args), indexLoaded: loaded, threads: loaded ? [live] : [],
+  }));
+  const props: Partial<React.ComponentProps<typeof SessionsView>> = {
+    navigation: { kind: 'session', provider: 'codex', sessionId: 'missing', resumeId: 'still-live' },
+    onNavigated: () => { calls.push('opened'); props.navigation = null; },
+    onToast: m => calls.push(m),
+  };
+  const render = savedChat(undefined, false, summary, '{}', archive, undefined, props);
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  try {
+    Object.assign(globalThis, { requestAnimationFrame: () => 1, cancelAnimationFrame: () => {} });
+    api.getSessions = async () => [summary];
+    api.getSessionDetail = async () => { calls.push('missing archive'); throw new Error('session_not_found'); };
+    render().reloadSessions();
+    await settle();
+    render(); await settle();
+    expect(calls).toEqual([]);
+    loaded = true;
+    render(); await settle();
+    expect(render().main.paneKey).toBe('live:writer');
+    expect(calls).toEqual(['missing archive', 'opened']);
+  } finally {
+    unmountSessions(); hook.mockRestore(); Object.assign(api, original);
+    for (const [key, saved] of frames) if (saved) Object.defineProperty(globalThis, key, saved); else Reflect.deleteProperty(globalThis, key);
   }
 });
 
@@ -284,9 +337,10 @@ test('a Codex edit keeps the staged CLI and recovers drafts from other edited ch
 // Keep local state and refs across interactions without mounting browser effects.
 function capturePanel(render: () => React.ReactElement) {
   const state: unknown[] = [], refs: { current: unknown }[] = [];
+  const mounted: { deps?: unknown[]; cleanup?: () => void }[] = [];
   return () => {
     let index = 0, ref = 0, view!: React.ReactElement<any>;
-    const effects: (() => void)[] = [];
+    const effects: React.EffectCallback[] = [], dependencies: (unknown[] | undefined)[] = [];
     const hooks = [
       spyOn(React, 'useState').mockImplementation(initial => {
         const i = index++;
@@ -295,12 +349,17 @@ function capturePanel(render: () => React.ReactElement) {
       }),
       spyOn(React, 'useRef').mockImplementation(initial => refs[ref++] ??= { current: initial }),
       spyOn(React, 'useSyncExternalStore').mockImplementation((_, read) => read()),
-      spyOn(React, 'useLayoutEffect').mockImplementation(effect => { effects.push(effect); }),
+      spyOn(React, 'useLayoutEffect').mockImplementation((effect, deps) => { effects.push(effect); dependencies.push(deps); }),
     ];
     function Capture() { view = render(); return null; }
     try { renderToStaticMarkup(<Capture/>); }
     finally { hooks.forEach(h => h.mockRestore()); }
-    return { view, layout: () => effects.map(run => run()) };
+    return { view, layout: () => effects.map(run => run()), commitLayout: () => effects.forEach((run, i) => {
+      const deps = dependencies[i], prev = mounted[i];
+      if (deps && prev?.deps?.length === deps.length && deps.every((d, j) => Object.is(d, prev.deps![j]))) return;
+      prev?.cleanup?.();
+      mounted[i] = { deps, cleanup: run() || undefined };
+    }) };
   };
 }
 
@@ -506,6 +565,116 @@ test('the quota shortcut opens General at account switching and reflects only th
     find(render().view, 'title', 'Settings (⌘,)')!.props.onClick();
     expect(settings().focusAutoFailover).toBe(false);
   } finally { globalThis.fetch = original; load.mockRestore(); usage.mockRestore(); }
+}));
+
+function captureLiveAlerts(render: ReturnType<typeof capturePanel>, privacy = false) {
+  const alerts = find(render().view, 'onOpenHistory')!;
+  const banner = capturePanel(() => (alerts.type as any).type({ ...alerts.props, privacy }));
+  function read() {
+    const effects = spyOn(React, 'useEffect').mockImplementation(effect => effect());
+    try { return banner().view; } finally { effects.mockRestore(); }
+  }
+  read(); // Install the native notification callback.
+  return read;
+}
+
+test('live completion banner opens the exact thread or archive, with an independent dismiss button', () => withApp(render => {
+  const reads: string[] = [];
+  let lookups = 0;
+  const mark = spyOn(api, 'markNotificationsRead').mockImplementation(async ({ id }) => { reads.push(id); return { unread_count: 0 }; });
+  const history = spyOn(api, 'getNotificationHistory').mockImplementation(async () => { lookups++; return { items: [] }; });
+  const item = { id: 'one', action: 'open_thread:abc', title: '✅ Claude · private project', body: 'private prompt' };
+  const archive = { id: 'two', action: 'open_session_chat', session_target: { provider: 'claude' as const, session_id: 'saved', resume_id: 'native', cwd: '/private/project' } };
+  const nav = () => find(render().view, 'onNavigated')?.props.navigation;
+  try {
+    const read = captureLiveAlerts(render);
+    window.__nocapOnLiveNotifications!([item]);
+    const button = find(read(), 'type', 'button')!;
+    expect(button.type).toBe('button');
+    expect(renderToStaticMarkup(button).includes('private prompt')).toBe(true);
+    expect(renderToStaticMarkup(button).includes('Open session')).toBe(true);
+    button.props.onClick();
+    expect(nav()).toEqual({ kind: 'thread', threadId: 'abc' });
+    expect(read()).toBe(null);
+    window.__nocapOnLiveNotifications!([{ ...item, id: 'dismiss', action: 'open_thread:dismissed' }]);
+    find(read(), 'aria-label', 'Dismiss alert')!.props.onClick();
+    expect(nav()).toEqual({ kind: 'thread', threadId: 'abc' });
+    expect(read()).toBe(null);
+
+    const privateBanner = captureLiveAlerts(render, true);
+    window.__nocapOnLiveNotifications!([{ ...item, ...archive }]);
+    const hidden = privateBanner();
+    expect(renderToStaticMarkup(hidden).includes('private')).toBe(false);
+    find(hidden, 'type', 'button')!.props.onClick();
+    expect(nav()).toEqual({ kind: 'session', provider: 'claude', sessionId: 'saved', resumeId: 'native' });
+    expect(reads).toEqual(['one', 'two']);
+    expect(lookups).toBe(0);
+    expect(find(render().view, 'onUnreadCountChange')).toBe(undefined);
+  } finally { history.mockRestore(); mark.mockRestore(); }
+}));
+
+test('old Mac banners recover a missing session target by notification ID once, never by prompt', () => withApp(async render => {
+  const item = { id: 'legacy', action: 'open_session_chat', title: '✅ Chat complete', body: 'same prompt' };
+  const other = { ...item, id: 'different', session_target: { provider: 'claude', session_id: 'wrong' } };
+  let lookups = 0, signal!: AbortSignal, release!: () => void;
+  const history = spyOn(api, 'getNotificationHistory').mockImplementation(async (_category, _limit, requestSignal) => {
+    lookups++;
+    signal = requestSignal;
+    await new Promise<void>(resolve => { release = resolve; });
+    return { items: [other, { ...item, session_target: { provider: 'codex', session_id: 'exact', resume_id: 'resume' } }] };
+  });
+  const mark = spyOn(api, 'markNotificationsRead').mockImplementation(async () => ({ unread_count: 0 }));
+  try {
+    find(render().view, 'onOpenHistory')!.props.onOpenHistory();
+    const before = render();
+    before.commitLayout();
+    expect(!!find(before.view, 'onUnreadCountChange')).toBe(true);
+    const read = captureLiveAlerts(render);
+    window.__nocapOnLiveNotifications!([item]);
+    find(read(), 'type', 'button')!.props.onClick();
+    const closed = render();
+    closed.commitLayout();
+    expect(find(closed.view, 'onUnreadCountChange')).toBe(undefined);
+    expect(signal.aborted).toBe(false);
+    release();
+    await new Promise(resolve => setTimeout(resolve));
+    expect(lookups).toBe(1);
+    expect(find(render().view, 'onNavigated')!.props.navigation).toEqual({ kind: 'session', provider: 'codex', sessionId: 'exact', resumeId: 'resume' });
+    expect(find(render().view, 'onUnreadCountChange')).toBe(undefined);
+  } finally { history.mockRestore(); mark.mockRestore(); }
+}));
+
+test('a missing UUID falls back to Sessions and a slow lookup cannot override a newer click', () => withApp(async render => {
+  const item = { id: 'old', action: 'open_session_chat', title: '✅ Chat complete', body: 'same prompt' };
+  const match = { ...item, id: 'other', session_target: { provider: 'claude', session_id: 'late' } };
+  const history = spyOn(api, 'getNotificationHistory').mockImplementation(async () => ({ items: [match] }));
+  const mark = spyOn(api, 'markNotificationsRead').mockImplementation(async () => ({ unread_count: 0 }));
+  try {
+    const read = captureLiveAlerts(render);
+    const click = (id: string, action = item.action) => {
+      window.__nocapOnLiveNotifications!([{ ...item, id, action }]);
+      find(read(), 'type', 'button')!.props.onClick();
+    };
+    click('old');
+    await new Promise(resolve => setTimeout(resolve));
+    expect(find(render().view, 'onNavigated')!.props.navigation).toBe(null);
+    click('other');
+    click('current', 'open_thread:new');
+    await new Promise(resolve => setTimeout(resolve));
+    expect(find(render().view, 'onNavigated')!.props.navigation).toEqual({ kind: 'thread', threadId: 'new' });
+  } finally { history.mockRestore(); mark.mockRestore(); }
+}));
+
+test('generic live alerts still open history and a history row goes straight to its chat', () => withApp(render => {
+  const read = captureLiveAlerts(render);
+  window.__nocapOnLiveNotifications!([{ id: 'other', title: 'Quota', body: 'Remaining', action: 'open_dashboard' }]);
+  const button = find(read(), 'type', 'button')!;
+  expect(renderToStaticMarkup(button).includes('Alerts')).toBe(true);
+  button.props.onClick();
+  const row = find(render().view, 'onUnreadCountChange')!;
+  row.props.onAction({ action: 'open_session_chat', session_target: { provider: 'antigravity', session_id: 'archive' } });
+  expect(find(render().view, 'onNavigated')!.props.navigation).toEqual({ kind: 'session', provider: 'antigravity', sessionId: 'archive', resumeId: undefined });
+  expect(find(render().view, 'onUnreadCountChange')).toBe(undefined);
 }));
 
 test('notification history refreshes switch results and checks suggestions against the current login', () => withApp(async render => {
@@ -1381,6 +1550,243 @@ test('a message for a running Codex turn waits until Codex reads it, a command t
   } finally { hook.mockRestore(); Object.assign(api, original); }
 });
 
+test('editing a draft dismisses review without claiming the approval changed', () => {
+  const page = Object.getOwnPropertyDescriptor(globalThis, 'Element'), notices: string[] = [];
+  const open = { ...thread('new', { provider: 'claude' }), status: 'needs_approval' as const, active_turn_id: 'turn', pending_approval_count: 1 };
+  const requests = [{ approval_id: 'one', revision: 1 }];
+  const hook = serve([open], false, 'claude', { new: { thread: open, items: [], latest_plan: [], pending_approvals: requests } });
+  try {
+    Object.assign(globalThis, { Element: class {} });
+    const node = savedChat(undefined, false, summary, '{}', live, undefined, { onToast: text => notices.push(text) })().composerNode!;
+    let draft = prompt, gate = node.props.gate;
+    const panel = capturePanel(() => (node.type as any).type({ ...node.props, draft, gate }));
+    const effects = spyOn(React, 'useEffect').mockImplementation(run => run());
+    try {
+      const submit = () => find(panel().view, 'onSubmit')!.props.onSubmit({ preventDefault() {} });
+      const reviewing = () => !!find(panel().view, 'label', 'An approval is pending');
+      submit(); expect(reviewing()).toBe(true);
+      draft += ' including the diff comment';
+      expect(reviewing()).toBe(false);
+      expect(find(panel().view, 'data-composer')!.props.value).toBe(draft);
+      expect(notices).toEqual([]);
+      submit(); expect(reviewing()).toBe(true);
+      gate = { ...gate, requests: [{ ...requests[0], revision: 2 }] };
+      expect(reviewing()).toBe(false);
+      expect(notices).toEqual(['The approval changed. Your draft is saved.']);
+    } finally { effects.mockRestore(); }
+  } finally {
+    hook.mockRestore();
+    if (page) Object.defineProperty(globalThis, 'Element', page); else Reflect.deleteProperty(globalThis, 'Element');
+  }
+});
+
+test('Mac Enter waits for local dictation and steers exactly once with the final words', async () => {
+  const original = { ...api }, page = Object.getOwnPropertyDescriptor(globalThis, 'Element');
+  const open = { ...thread('new', { provider: 'codex' }), status: 'running' as const, active_turn_id: 'turn' };
+  const hook = serve([open], true, 'codex'), calls: string[] = [];
+  const render = savedChat(undefined, true, { ...summary, provider: 'codex' }, '{}', live);
+  let requestId = '', starting = true, stops = 0;
+  const voice = voiceModule.createVoiceController({ postMessage: msg => {
+    requestId = String(msg.requestId);
+    if (msg.action === 'stop') stops++;
+  } },
+    undefined, { current: { ko: true, onLiveDraft() {}, onError() {} } }, () => {});
+  const mic = spyOn(voiceModule, 'useVoice').mockImplementation(() => ({ ...voice, listening: true, nativeStarting: starting, local: !starting, finishing: false, sttSupported: true }));
+  try {
+    Object.assign(globalThis, { Element: class {} });
+    api.steerHarnessTurn = async (_, body) => { calls.push(body.prompt); return { ok: true }; };
+    const oldDraft = savedChat(undefined, true, { ...summary, provider: 'codex' }, JSON.stringify({ [live]: { text: prompt } }), live)().composer;
+    expect(find(oldDraft, 'type', 'submit')!.props.disabled).toBe(true);
+    find(oldDraft, 'onSubmit')!.props.onSubmit({ preventDefault() {} });
+    starting = false;
+    const { composer } = render();
+    const field = find(composer, 'data-composer')!.props;
+    field.ref.current = {};
+    voice.startListening('');
+    voice.receive({ type: 'listening', engine: 'koasr', requestId });
+    const submit = () => find(composer, 'onSubmit')!.props.onSubmit({ preventDefault() {} });
+    expect(find(composer, 'type', 'submit')!.props.disabled).toBe(false);
+    const key = { key: 'Enter', preventDefault() {}, currentTarget: { form: { requestSubmit: submit } } };
+    field.onKeyDown({ ...key, repeat: true });
+    expect(stops).toBe(0);
+    field.onKeyDown(key);
+    submit();
+    expect(stops).toBe(1);
+    voice.receive({ type: 'result', text: '테스트하고 배포', isFinal: false, requestId });
+    expect(calls).toEqual([]);
+    voice.receive({ type: 'end', text: '테스트하고 배포하지 마', requestId });
+    await new Promise(resolve => setTimeout(resolve));
+    expect(calls).toEqual(['테스트하고 배포하지 마']);
+  } finally {
+    hook.mockRestore(); mic.mockRestore(); Object.assign(api, original);
+    if (page) Object.defineProperty(globalThis, 'Element', page); else Reflect.deleteProperty(globalThis, 'Element');
+  }
+});
+
+function macDictationChat(running: boolean, steer: boolean, lang: 'en' | 'ko') {
+  const original = { ...api }, commands: string[] = [], bridge: string[] = [], notices: string[] = [];
+  const open = thread('new', { provider: 'codex' });
+  if (running) Object.assign(open, { status: 'running', active_turn_id: 'work' });
+  const real: (...args: any[]) => object = harnessStream.useHarnessStream;
+  const hook = spyOn(harnessStream, 'useHarnessStream').mockImplementation((...args) => ({
+    ...real(...args), threads: [open], refresh: async () => {},
+    capabilities: [{ provider: 'codex', available: true, supports_steer: steer, supports_interrupt: true }],
+  }));
+  const render = savedChat(undefined, true, { ...summary, provider: 'codex' }, JSON.stringify({ [live]: { text: '초안' } }), live,
+    undefined, { lang, onToast: msg => notices.push(msg) }, []);
+  let now = Date.now();
+  const clock = spyOn(Date, 'now').mockImplementation(() => now);
+  let requestId = '', phase = 'idle';
+  const options = { current: { ko: false, onLiveDraft(_text: string) {}, onError(_text: string) {} } };
+  const controller = voiceModule.createVoiceController({ postMessage: message => {
+    bridge.push(String(message.action)); requestId = String(message.requestId);
+  } }, undefined, options, next => { phase = next; });
+  const mic = spyOn(voiceModule, 'useVoice').mockImplementation(value => {
+    options.current = value;
+    return {
+      ...controller, listening: phase !== 'idle', sttSupported: true, starting: phase === 'starting',
+      nativeStarting: phase === 'starting', finishing: phase === 'finishing' || phase === 'sendPending', sendPending: phase === 'sendPending',
+      // savedChat runs the top-level unmount cleanup on each simulated render.
+      commitForImmediateSend: () => null,
+    };
+  });
+  api.interruptHarnessTurn = async (_, body) => { commands.push('interrupt ' + body.turn_id); return { ok: true }; };
+  api.sendHarnessTurn = async thread_id => { commands.push('send'); return { ok: true, thread_id }; };
+  api.steerHarnessTurn = async (_, body) => { commands.push('steer ' + body.prompt); return { ok: true }; };
+  return {
+    open, render, controller, commands, bridge, notices, get requestId() { return requestId; },
+    advance(ms: number) { now += ms; },
+    restore() {
+      controller.commitForImmediateSend(); clock.mockRestore(); mic.mockRestore(); hook.mockRestore(); Object.assign(api, original);
+    },
+  };
+}
+
+for (const running of [false, true]) test(`Mac dictation Stop keeps the final draft while the chat is ${running ? 'running' : 'idle'}`, async () => {
+  const chat = macDictationChat(running, true, running ? 'en' : 'ko');
+  const { render, controller, commands, bridge } = chat;
+  const record = running ? 'Dictate a steer' : '음성 입력';
+  const engine = running ? undefined : 'koasr';
+  const stopLabel = running ? 'Stop dictation' : '음성 입력 중지', taskLabel = running ? 'Stop' : '중단';
+  try {
+    find(render().composer, 'label', record)!.props.onClick();
+    let requestId = chat.requestId;
+    expect(find(render().composer, 'label', taskLabel)).toBe(undefined);
+    controller.receive({ type: 'listening', engine, requestId });
+    controller.receive({ type: 'result', text: '빌드하고 배포', requestId, isFinal: false });
+    const { composer } = render();
+    expect(find(composer, 'data-composer')!.props.value).toBe('초안 빌드하고 배포');
+    expect(find(composer, 'label', record)).toBe(undefined);
+    expect(find(composer, 'label', taskLabel)).toBe(undefined);
+    expect(find(composer, 'children', running ? 'Done' : '완료')).toBe(undefined);
+    const actions = find(composer, 'data-composer-bar')!.props.children.at(-1).props.children;
+    const labels = React.Children.toArray(actions).flatMap(child => React.isValidElement<{ label?: string; type?: string }>(child)
+      ? [child.props.label ?? child.props.type] : []).filter(Boolean);
+    expect(labels).toEqual([stopLabel, 'submit']);
+    const stop = find(composer, 'label', stopLabel)!.props;
+    expect(stop.children.type.displayName).toBe('Square');
+    stop.onClick();
+    stop.onClick();
+    const finishing = render().composer;
+    expect(find(finishing, 'label', stopLabel)!.props.disabled).toBe(true);
+    expect(find(finishing, 'label', taskLabel)).toBe(undefined);
+    expect(find(finishing, 'type', 'submit')!.props.disabled).toBe(engine !== 'koasr');
+    expect(bridge).toEqual(['start', 'stop']);
+    chat.advance(700); // Finalization can outlast the double-click window.
+    controller.receive({ type: 'end', text: '빌드하고 배포하지 마', requestId });
+    const ready = render().composer;
+    expect(find(ready, 'data-composer')!.props.value).toBe('초안 빌드하고 배포하지 마');
+    expect(find(ready, 'label', stopLabel)).toBe(undefined);
+    expect(!!find(ready, 'label', taskLabel)).toBe(running);
+    if (running) find(ready, 'label', taskLabel)!.props.onClick();
+    expect(commands).toEqual([]);
+
+    chat.advance(1000);
+    find(ready, 'label', record)!.props.onClick();
+    requestId = chat.requestId;
+    controller.receive({ type: 'listening', engine, requestId });
+    controller.receive({ type: 'result', text: '버릴 말', requestId, isFinal: false });
+    find(render().composer, 'children', running ? 'Cancel' : '취소')!.props.onClick();
+    controller.receive({ type: 'end', text: '늦게 온 결과', requestId });
+    const cancelled = render();
+    expect(cancelled.main.draft).toBe('초안 빌드하고 배포하지 마');
+    expect(bridge).toEqual(['start', 'stop', 'start', 'cancel']);
+    expect(commands).toEqual([]);
+    if (running) {
+      chat.advance(1000);
+      const task = find(cancelled.composer, 'label', taskLabel)!.props;
+      expect(!!task.disabled).toBe(false);
+      task.onClick();
+      await new Promise(resolve => setTimeout(resolve));
+      expect(commands).toEqual(['interrupt work']);
+    }
+  } finally {
+    chat.restore();
+  }
+});
+
+for (const change of ['queue', 'stream refresh', 'billing', 'permissions', 'turn', 'epoch', 'stopping'] as const) {
+  test('Mac Send after dictation Stop rechecks the destination · ' + change, async () => {
+    const page = Object.getOwnPropertyDescriptor(globalThis, 'Element');
+    const chat = macDictationChat(true, change !== 'queue', 'en');
+    const { render, controller, open, commands, bridge, notices } = chat;
+    try {
+      Object.assign(globalThis, { Element: class {} });
+      find(render().composer, 'label', change === 'queue' ? 'Dictate message' : 'Dictate a steer')!.props.onClick();
+      const requestId = chat.requestId;
+      controller.receive({ type: 'listening', engine: 'koasr', requestId });
+      controller.receive({ type: 'result', text: '배포', requestId, isFinal: false });
+      find(render().composer, 'label', 'Stop dictation')!.props.onClick();
+      const stopped = render().composer;
+      expect(find(stopped, 'type', 'submit')!.props.disabled).toBe(false);
+      const submit = () => find(stopped, 'onSubmit')!.props.onSubmit({ preventDefault() {} });
+      submit(); submit();
+      const pending = render().composer;
+      expect(find(pending, 'type', 'submit')!.props.disabled).toBe(true);
+      expect(find(pending, 'billingDisabled')!.props.billingDisabled).toBe(true);
+      expect(bridge).toEqual(['start', 'stop']);
+      if (change === 'stream refresh') { open.last_seq++; open.settings = { ...open.settings }; }
+      if (change === 'billing') open.settings = credits;
+      if (change === 'permissions') open.settings = { provider: 'codex', approval_policy: 'never' };
+      if (change === 'turn') open.active_turn_id = 'next';
+      if (change === 'epoch') open.epoch = 'reopened';
+      if (change === 'stopping') open.status = 'stopping';
+      const field = find(render().composer, 'data-composer')!.props.ref;
+      field.current = {};
+      chat.advance(700);
+      controller.receive({ type: 'end', text: '배포하지 마', requestId });
+      field.current = null;
+      await new Promise(resolve => setTimeout(resolve));
+      const ready = render();
+      if (change === 'queue') {
+        expect(readQueues()[live]?.map(q => q.turn.prompt)).toEqual(['초안 배포하지 마']);
+        expect(ready.main.draft).toBe('');
+        expect(find(ready.composer, 'type', 'submit')).toBe(undefined);
+        const stop = find(ready.composer, 'label', 'Stop')!.props;
+        stop.onClick(); // The second click at the old Queue position.
+        expect(commands).toEqual([]);
+        chat.advance(500); stop.onClick();
+        await new Promise(resolve => setTimeout(resolve));
+        expect(commands).toEqual(['interrupt work']);
+      } else {
+        expect(readQueues()[live]).toBe(undefined);
+        if (change === 'stream refresh') {
+          expect(commands).toEqual(['steer 초안 배포하지 마']);
+          expect(ready.main.draft).toBe('');
+        } else {
+          expect(commands).toEqual([]);
+          expect(ready.main.draft).toBe('초안 배포하지 마');
+          expect(notices.at(-1)?.includes('Check your draft')).toBe(true);
+        }
+      }
+    } finally {
+      for (const q of readQueues()[live] ?? []) removeQueued(q.id);
+      chat.restore();
+      if (page) Object.defineProperty(globalThis, 'Element', page); else Reflect.deleteProperty(globalThis, 'Element');
+    }
+  });
+}
+
 test('Enter sends directly to the running turn during a cold or failed probe and on API credits', async () => {
   const original = { ...api }, page = Object.getOwnPropertyDescriptor(globalThis, 'Element');
   const real: (...args: any[]) => object = harnessStream.useHarnessStream;
@@ -1724,6 +2130,71 @@ test('only the unchanged initial prompt replays creation after the thread appear
       expect(render().main.draft).toBe('');
     }
   } finally { hook.mockRestore(); Object.assign(api, original); }
+});
+
+test('a retry replays the lost handoff to the picked CLI even if Codex can resume again', async () => {
+  const source = { ...summary, provider: 'codex' as const }, settings = { provider: 'claude' as const };
+  const original = { ...api }, hook = serve([], true, 'codex');
+  const render = savedChat(undefined, false, source);
+  const creates: Parameters<typeof api.createHarnessThread>[0][] = [], turns: string[] = [];
+  let lookups = 0;
+  try {
+    api.getSessionDetail = async () => ({ summary: source, messages: [], active_run: false, last_run_error: null });
+    api.getHarnessThreads = async () => { lookups++; return []; };
+    api.createHarnessThread = async body => {
+      creates.push(body);
+      if (creates.length === 1) throw new HttpError(409, 'CODEX_ACTIVE_WRITER');
+      if (creates.length === 2) throw new HttpError(504, 'lost');
+      return body.resume_id ? thread('original', { provider: 'codex' }) : thread('handoff', settings);
+    };
+    api.switchHarnessCli = async id => thread(id, settings);
+    api.sendHarnessTurn = async thread_id => { turns.push(thread_id); return { ok: true, thread_id }; };
+    expect(await render().main.onSend({ prompt }, settings)).toBe(false);
+    expect(await render().main.onSend({ prompt }, settings)).toBe(true);
+    expect(creates.map(body => body.provider)).toEqual(['codex', 'claude', 'claude']);
+    expect(creates[0].resume_id).toBe(source.resume_id);
+    expect(creates[1].continue_from).toEqual({ provider: 'codex', session_id: source.id });
+    expect(creates[1].initial_prompt).toBe(prompt);
+    expect(!!creates[1].command_id).toBe(true);
+    expect(creates[2]).toEqual(creates[1]);
+    expect(lookups).toBe(1);
+    expect(turns).toEqual([]);
+  } finally { hook.mockRestore(); Object.assign(api, original); }
+});
+
+test('a Codex writer conflict after the archive pane closes still raises one toast', async () => {
+  const original = { ...api }, source = { ...summary, provider: 'codex' as const };
+  const toasts: string[] = [], hook = serve([], true, 'codex');
+  const render = savedChat(undefined, false, source, '{}', 'codex:past', undefined, { onToast: msg => toasts.push(msg) });
+  try {
+    let rejectCreate!: (reason: Error) => void;
+    api.getSessionDetail = async () => ({ summary: source, messages: [], active_run: false, last_run_error: null });
+    api.createHarnessThread = () => new Promise((_, reject) => { rejectCreate = reject; });
+    const { main, closePane } = render();
+    const sending = main.onSend({ prompt });
+    await new Promise(resolve => setTimeout(resolve));
+    closePane();
+    rejectCreate(new HttpError(409, 'thread native already has an active writer'));
+    expect(await sending).toBe(false);
+    expect(toasts).toEqual(['Another Codex window has this chat open for writing.']);
+  } finally { hook.mockRestore(); Object.assign(api, original); }
+});
+
+test('a healthy linked Codex chat supersedes the old writer error in its archive', () => {
+  const source = { ...summary, provider: 'codex' as const };
+  const detail = { summary: source, messages: [], active_run: false, last_run_error: 'thread native already has an active writer' };
+  const threads: HarnessThreadSummary[] = [], hook = serve(threads, true, 'codex');
+  const render = () => savedChat(undefined, false, source)(false, undefined, false, detail);
+  try {
+    expect(!!find(render().paneContent, 'children', 'Continue in a fork')).toBe(true);
+    const healthy = { ...thread('linked', { provider: 'codex' }), native_resume_id: source.resume_id ?? undefined };
+    // The wire response can explicitly clear an optional error with JSON null.
+    Object.assign(healthy, { last_error: null });
+    threads.push(healthy);
+    const linked = render();
+    expect(linked.composerNode?.props.target?.thread_id).toBe('linked');
+    expect(!!find(linked.paneContent, 'children', 'Continue in a fork')).toBe(false);
+  } finally { hook.mockRestore(); }
 });
 
 test('a stale idle branch steers only its own running turn after a definitive rejection', async () => {

@@ -50,6 +50,7 @@ function applyMutable(snap: StudioSnapshot, index: Map<string, number>, ev: Harn
         thread.status = p.status === 'failed' ? 'error' : thread.pending_approval_count ? 'needs_approval' : 'idle';
         if (terminal === 'completed') {
           thread.last_completed_seq = ev.seq;
+          thread.last_completed_turn_id = p.turn_id;
           if (!thread.settings.api_credit_account_id) {
             thread.native_synced_at = ev.timestamp;
             delete thread.native_synced_message_count;
@@ -121,7 +122,7 @@ export function createCommands() {
   const forget = (scope: string) => { for (const sent of uncertain) if (sent.scope === scope) uncertain.delete(sent); };
   /** Unsent text that moves to another place takes its attempt along, even one that is still on its way. */
   const migrate = (from: string, to: string) => { for (const sent of uncertain) if (sent.scope === from) sent.scope = to; };
-  async function run<T>(scope: string, intent: unknown, send: (id: string) => Promise<T>, route?: TurnRoute) {
+  async function run<T>(scope: string, intent: unknown, send: (id: string) => Promise<T>, route?: TurnRoute, onReplay?: (id: string, turn?: string) => void) {
     const key = JSON.stringify(intent);
     const thread = Array.isArray(intent) && intent[0] === 'turn' && typeof intent[1] === 'string' ? intent[1] : undefined;
     const delivery = route && ('steer' in route || 'flattened' in route) ? route : undefined;
@@ -146,7 +147,10 @@ export function createCommands() {
       }
       finishReceipt(restored.id, true);
       for (const entry of uncertain) if (entry.id === restored.id) uncertain.delete(entry);
-      if (receipt.status === 'accepted') return { ok: true, thread_id: thread, turn_id: receipt.turn_id } as T;
+      if (receipt.status === 'accepted') {
+        onReplay?.(restored.id, receipt.turn_id ?? ('steer' in restored.route ? restored.route.steer : undefined));
+        return { ok: true, thread_id: thread, turn_id: receipt.turn_id } as T;
+      }
       // The server confirmed the previous operation never ran. This explicit retry may proceed.
       prior = undefined;
     }
@@ -211,7 +215,8 @@ const apiCreditRouteEq = (a: HarnessThreadSummary['api_credit_route'], b: Harnes
 const cliSessionsKey = (t: HarnessThreadSummary) => (t.cli_sessions ?? []).map(s => `${s.provider}:${s.native_resume_id ?? ''}:${s.detached ? 1 : 0}`).join();
 const threadMetaEq = (a: HarnessThreadSummary, b: HarnessThreadSummary) =>
   a.epoch === b.epoch && a.status === b.status && a.title === b.title && a.model === b.model && a.active_turn_id === b.active_turn_id &&
-  a.pending_approval_count === b.pending_approval_count && a.last_completed_seq === b.last_completed_seq && a.last_error === b.last_error &&
+  a.pending_approval_count === b.pending_approval_count && a.last_completed_seq === b.last_completed_seq &&
+  a.last_completed_turn_id === b.last_completed_turn_id && a.last_error === b.last_error &&
   a.remote_shared === b.remote_shared && a.cwd === b.cwd && a.native_resume_id === b.native_resume_id && Boolean(a.detached_from_native) === Boolean(b.detached_from_native) && (a.parent_thread_id ?? null) === (b.parent_thread_id ?? null) &&
   (a.interrupted_reason ?? null) === (b.interrupted_reason ?? null) && settingsEq(a.settings, b.settings) && apiCreditRouteEq(a.api_credit_route, b.api_credit_route) &&
   cliSessionsKey(a) === cliSessionsKey(b);

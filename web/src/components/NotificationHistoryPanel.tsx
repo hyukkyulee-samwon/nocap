@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { sessionNotificationRoute } from '../sessionVisibility';
 import type { Lang } from '../i18n';
 import type {
   NotificationCategory,
@@ -116,11 +117,9 @@ function formatDayGroupLabel(iso: string, lang: Lang): string {
 function actionHint(item: NotificationHistoryItem, ko: boolean): string | null {
   if (item.action === 'open_account_switching') return ko ? '계정 자동 전환' : 'Automatic account switching';
   if (item.action.startsWith('switch_account:')) return ko ? '제안한 계정 확인' : 'Review suggested switch';
-  if (item.action.startsWith('open_thread:')) return ko ? '스레드 열기' : 'Open thread';
-  if (item.action === 'open_session_chat' && item.session_target) {
-    return ko ? '앱에서 열기' : 'Open in app';
-  }
-  if (item.action === 'open_sessions') return ko ? '통합 세션 보기' : 'Open Sessions';
+  const route = sessionNotificationRoute(item);
+  if (route?.kind === 'sessions' || route?.kind === 'lookup') return ko ? '통합 세션 보기' : 'Open Sessions';
+  if (route) return ko ? '세션 열기' : 'Open session';
   if (item.action === 'open_update') return ko ? '업데이트 확인' : 'Check update';
   const a = item.action;
   if (a === 'bot_needs_you' || a.startsWith('bot_needs_you:')) return ko ? '결정 대기함 열기' : 'Open Needs You';
